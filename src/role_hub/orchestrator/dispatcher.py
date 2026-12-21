@@ -491,6 +491,12 @@ class RoleHubDispatcher:
             return error_envelope(
                 ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
             ).to_dict()
+        if claim["action"] == "FAILED_TERMINAL":
+            if claim.get("response"):
+                return claim["response"]
+            return error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID, "previous request failed terminally"
+            ).to_dict()
         if claim["action"] in ("REPLAY", "IN_FLIGHT"):
             return ok_envelope({"action": claim["action"], "taskId": claim["task_id"]}).to_dict()
 
@@ -883,6 +889,12 @@ class RoleHubDispatcher:
         if claim["action"] == "CONFLICT":
             return error_envelope(
                 ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
+            ).to_dict()
+        if claim["action"] == "FAILED_TERMINAL":
+            if claim.get("response"):
+                return claim["response"]
+            return error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID, "previous request failed terminally"
             ).to_dict()
         if claim["action"] == "REPLAY" and claim["response"]:
             return claim["response"]

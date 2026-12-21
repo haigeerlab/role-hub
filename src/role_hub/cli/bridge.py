@@ -10,6 +10,7 @@ from typing import Any
 
 from role_hub.adapters.ipc_server import send_ipc_request
 from role_hub.core.models import SCHEMA_VERSION, ErrorCode, error_envelope
+from role_hub.core.parsers import redact_secrets
 
 
 def _exit_code_for_envelope(resp: dict[str, Any]) -> int:
@@ -81,10 +82,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         payload = {"schemaVersion": SCHEMA_VERSION, "action": "status", "project": args.project}
 
+    ipc_timeout = float(args.timeout) + 5.0 if args.cmd == "wait" and args.timeout > 0 else 30.0
     try:
-        resp = send_ipc_request(args.socket, token, payload)
-    except OSError as exc:
-        resp = error_envelope(ErrorCode.ERR_AGY_OFFLINE, f"bridge socket unavailable: {exc}").to_dict()
+        resp = send_ipc_request(args.socket, token, payload, timeout=ipc_timeout)
+    except (OSError, ValueError) as exc:
+        safe_msg = redact_secrets(str(exc), (token,)) if token else redact_secrets(str(exc))
+        resp = error_envelope(ErrorCode.ERR_AGY_OFFLINE, f"bridge socket unavailable: {safe_msg}").to_dict()
     print(json.dumps(resp, ensure_ascii=False))
     return _exit_code_for_envelope(resp)
 
