@@ -6,5 +6,7 @@ model_tier: "fast_low_cost"
 effort: "low"
 timeout_sec: 120
 max_turns_before_restart: 12
+allow_kb_ask: true
+ignore_global_eng_rules: true
 allowed_mcp: []
-allowed_cli: ["gh"]
+allowed_cli: ["gh", "kb"]

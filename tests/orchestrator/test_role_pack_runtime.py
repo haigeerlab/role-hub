@@ -1,0 +1,165 @@
+"""Unit tests verifying tools.yaml, contract.yaml, playbook.md runtime enforcement."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from role_hub.adapters.agy_runner import AgyRunner, build_agy_command
+from role_hub.adapters.github import GitHubAdapter
+from role_hub.adapters.store import RoleHubStore
+from role_hub.adapters.telegram import TelegramAdapter
+from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
+from role_hub.orchestrator.regression import RegressionCoordinator
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class _CapturingAgy(AgyRunner):
+    def __init__(self) -> None:
+        super().__init__(agy_bin="agy")
+        self.calls: list[dict[str, Any]] = []
+
+    async def arun_role(self, prompt: str, schema_path: str | Path, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"prompt": prompt, "schema_path": schema_path, **kwargs})
+        role = kwargs.get("expected_role", "qa")
+        return {
+            "ok": True,
+            "error_code": None,
+            "structured_output": {
+                "schemaVersion": 1,
+                "role": role,
+                "status": "PASS",
+                "summary": "ok",
+                "artifacts": [],
+                "checklistItems": [],
+                "signoffAction": "NONE",
+                "headSha": "a" * 40,
+                "needsOwner": False,
+                "ownerReason": None,
+            },
+            "conversation_id": "conv-rp",
+            "usage": {},
+        }
+
+
+class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.roles_copy = self.root / "roles"
+        shutil.copytree(REPO_ROOT / "roles", self.roles_copy)
+        self.store = RoleHubStore(self.root / "state.db")
+        self.agy = _CapturingAgy()
+        self.proj = ProjectConfig(
+            project_id="pilot",
+            tg_chat_id=-1001,
+            repo="haigeerlab/pilot",
+            local_path=str(self.root),
+            worktree_root=str(self.root / "wt"),
+            owner_tg_ids=frozenset({1}),
+        )
+        self.dispatcher = RoleHubDispatcher(
+            store=self.store,
+            projects={"pilot": self.proj},
+            telegram=TelegramAdapter("fake-tok", http_post=lambda u, p, t: {"ok": True, "result": {"message_id": 1}}),
+            github=GitHubAdapter(runner=lambda a, t: subprocess.CompletedProcess(a, 0, stdout="[]", stderr="")),
+            agy_runner=self.agy,
+            roles_dir=self.roles_copy,
+            sandbox_root=self.root / "sandbox",
+            schema_path=REPO_ROOT / "schemas" / "role_result.schema.json",
+            regression=RegressionCoordinator(self.store, debounce_sec=0.01),
+        )
+
+    async def asyncTearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_build_agy_command_optional_model(self) -> None:
+        no_model = build_agy_command("hi", "s.json", mode="plan", effort="high", timeout_sec=120)
+        self.assertNotIn("--model", no_model)
+        blank_model = build_agy_command("hi", "s.json", model="   ")
+        self.assertNotIn("--model", blank_model)
+        with_model = build_agy_command("hi", "s.json", model="flagship-v1")
+        idx = with_model.index("--model")
+        self.assertEqual(with_model[idx + 1], "flagship-v1")
+
+    def _make_task(self, issue_id: int, from_role: str, to_role: str) -> str:
+        return self.store.create_task(
+            project_id="pilot",
+            issue_id=issue_id,
+            from_role=from_role,
+            to_role=to_role,
+            mode="tg_mention",
+            payload={},
+        )
+
+    async def test_designer_scope_isolation_and_playbook_injection(self) -> None:
+        (self.roles_copy / "designer" / "playbook.md").write_text("Step 1: Search Mobbin refs.\n", encoding="utf-8")
+        # Override check_runner since we only inspect prompt & agy kwargs here
+        self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        task_id = self._make_task(1, "owner", "designer")
+        await self.dispatcher.execute_task(
+            self.proj, task_id, "designer", 1, "design export modal", mode="accept-edits"
+        )
+        call = self.agy.calls[-1]
+        self.assertEqual(call["mode"], "accept-edits")
+        self.assertEqual(call["effort"], "medium")
+        self.assertEqual(call["timeout_sec"], 300)
+        self.assertIsNone(call["model"])
+        self.assertIn("### Scope Boundary", call["prompt"])
+        self.assertIn("Step 1: Search Mobbin refs.", call["prompt"])
+        self.assertIn("do not invoke engineering knowledge-base tools", call["prompt"])
+        self.assertNotIn("Query kb:ask", call["prompt"])
+        self.assertIn("Allowed MCP: mobbin_mobbin, stitch_StitchMCP, playwright", call["prompt"])
+
+    async def test_architect_and_product_strict_plan_floor_and_kb_ask(self) -> None:
+        self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+
+        t_arch = self._make_task(2, "owner", "architect")
+        await self.dispatcher.execute_task(self.proj, t_arch, "architect", 2, "review PR", mode="accept-edits")
+        arch = self.agy.calls[-1]
+        self.assertEqual(arch["mode"], "plan")
+        self.assertEqual(arch["effort"], "high")
+        self.assertEqual(arch["timeout_sec"], 300)
+        self.assertNotIn("### Scope Boundary", arch["prompt"])
+        self.assertIn("Query kb:ask", arch["prompt"])
+        self.assertIn("arch-harness", arch["prompt"])
+        self.assertIn("delegate", arch["prompt"])
+
+        t_prod = self._make_task(3, "owner", "product")
+        await self.dispatcher.execute_task(self.proj, t_prod, "product", 3, "draft PRD", mode="accept-edits")
+        prod = self.agy.calls[-1]
+        self.assertEqual(prod["mode"], "plan")
+        self.assertEqual(prod["effort"], "low")
+        self.assertEqual(prod["timeout_sec"], 120)
+        self.assertIn("### Scope Boundary", prod["prompt"])
+        self.assertIn("Query kb:ask", prod["prompt"])
+
+    async def test_dev_hotfix_rotation_qa_readonly_and_model_forwarding(self) -> None:
+        self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+
+        # dev-hotfix has max_turns_before_restart: 1 -> turn_count=1 must rotate to fresh session
+        self.store.upsert_session("pilot", 4, "dev-hotfix", "conv-old", 1, "ACTIVE")
+        t_hf = self._make_task(4, "owner", "dev-hotfix")
+        await self.dispatcher.execute_task(self.proj, t_hf, "dev-hotfix", 4, "fix bug", mode="accept-edits")
+        hf = self.agy.calls[-1]
+        self.assertIsNone(hf["conversation_id"])
+        self.assertEqual(hf["timeout_sec"], 600)
+
+        # qa collaborator readonly-repro stays plan even though tools.yaml sets accept-edits
+        t_qa = self._make_task(5, "collaborator", "qa")
+        await self.dispatcher.execute_task(self.proj, t_qa, "qa", 5, "repro bug", mode="plan")
+        qa = self.agy.calls[-1]
+        self.assertEqual(qa["mode"], "plan")
+
+        # optional model field in tools.yaml is forwarded cleanly
+        tools_file = self.roles_copy / "qa" / "tools.yaml"
+        tools_file.write_text(tools_file.read_text(encoding="utf-8") + 'model: "custom-qa-model"\n', encoding="utf-8")
+        t_qa2 = self._make_task(6, "owner", "qa")
+        await self.dispatcher.execute_task(self.proj, t_qa2, "qa", 6, "verify staging", mode="accept-edits")
+        self.assertEqual(self.agy.calls[-1]["model"], "custom-qa-model")

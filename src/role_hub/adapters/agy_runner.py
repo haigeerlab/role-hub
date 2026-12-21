@@ -41,6 +41,7 @@ def build_agy_command(
     mode: str = "plan",
     effort: str = "medium",
     timeout_sec: int = 300,
+    model: str | None = None,
     conversation_id: str | None = None,
     sandbox: bool = True,
 ) -> list[str]:
@@ -60,6 +61,8 @@ def build_agy_command(
         "--print-timeout",
         f"{max(1, int(timeout_sec))}s",
     ]
+    if model and model.strip():
+        argv.extend(["--model", model.strip()])
     if sandbox:
         argv.append("--sandbox")
     if conversation_id:
@@ -237,6 +240,7 @@ class AgyRunner:
         mode: str = "plan",
         effort: str = "medium",
         timeout_sec: int = 300,
+        model: str | None = None,
         conversation_id: str | None = None,
         readonly_gh_token: str | None = None,
         on_start: Any | None = None,
@@ -250,6 +254,7 @@ class AgyRunner:
             mode=mode,
             effort=effort,
             timeout_sec=timeout_sec,
+            model=model,
             conversation_id=conversation_id,
             sandbox=True,
         )
