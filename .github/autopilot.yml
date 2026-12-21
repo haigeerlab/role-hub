@@ -1,7 +1,7 @@
 version: 1
 enabled: true
 profile: lite
-forge: local
+forge: github
 template: service
 takeover:
   design: reviewer
