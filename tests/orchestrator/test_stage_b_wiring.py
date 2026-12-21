@@ -291,3 +291,100 @@ class TestStageBWiring(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(replay["ok"])
         self.assertEqual(replay["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+
+    def test_doctor_accepts_optional_doctor_subcommand(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        from role_hub.cli import doctor
+
+        repo = self.root / "doc-repo"
+        repo.mkdir()
+        (repo / "CONSTRAINTS.md").write_text("# rules\n", encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = doctor.main(["doctor", "--offline", "--repo", str(repo), "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["data"]["ok"])
+
+    def test_bridge_wait_timeout_and_truncated_response_redaction(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        from role_hub.cli import bridge
+        from role_hub.core.models import ok_envelope
+
+        tok_file = self.root / "bridge.token"
+        tok_file.write_text("tok-secret", encoding="utf-8")
+        buf = io.StringIO()
+        with patch("role_hub.cli.bridge.send_ipc_request") as mock_send, redirect_stdout(buf):
+            mock_send.return_value = ok_envelope({"taskId": "tsk_1", "status": "PASS"}).to_dict()
+            rc = bridge.main(
+                ["--token-file", str(tok_file), "wait", "--task-id", "tsk_1", "--timeout", "180"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_send.call_args.kwargs["timeout"], 185.0)
+
+        err_buf = io.StringIO()
+        with (
+            patch(
+                "role_hub.cli.bridge.send_ipc_request",
+                side_effect=json.JSONDecodeError("bad tok-secret", "", 0),
+            ),
+            redirect_stdout(err_buf),
+        ):
+            rc2 = bridge.main(["--token-file", str(tok_file), "status", "--project", "pilot"])
+        self.assertEqual(rc2, 1)
+        out = err_buf.getvalue()
+        self.assertNotIn("tok-secret", out)
+        self.assertEqual(json.loads(out)["error"]["code"], ErrorCode.ERR_AGY_OFFLINE.value)
+
+    async def test_failed_terminal_replay_blocks_guard3_and_bridge_send(self) -> None:
+        from role_hub.core.models import IdemState
+        from role_hub.core.parsers import compute_request_hash
+
+        # Guard 3: @qa mention
+        tg_key = "tg:-1001:88"
+        tg_hash = compute_request_hash({"chat_id": -1001, "message_id": 88, "text": "@qa check"})
+        self.store.claim_idempotency_key(tg_key, tg_hash)
+        self.store.complete_idempotency_key(tg_key, IdemState.FAILED_TERMINAL, response=None)
+        res_tg = await self.dispatcher.handle_tg_update(
+            {
+                "update_id": 9010,
+                "message": {"message_id": 88, "chat": {"id": -1001}, "from": {"id": 1}, "text": "@qa check"},
+            }
+        )
+        self.assertFalse(res_tg["ok"])
+        self.assertEqual(res_tg["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+        self.assertEqual(self.store.count_active_tasks(), 0)
+
+        # Bridge send
+        br_key = "bridge:pilot:1:k88"
+        br_hash = compute_request_hash(
+            {
+                "project": "pilot",
+                "issue": 1,
+                "to": "qa",
+                "mode": "async_fire",
+                "message": "check",
+                "artifacts": [],
+            }
+        )
+        self.store.claim_idempotency_key(br_key, br_hash)
+        self.store.complete_idempotency_key(br_key, IdemState.FAILED_TERMINAL, response=None)
+        res_br = await self.dispatcher.handle_bridge_request(
+            {
+                "action": "send",
+                "project": "pilot",
+                "issue": 1,
+                "to": "qa",
+                "mode": "async_fire",
+                "message": "check",
+                "artifacts": [],
+                "idempotencyKey": br_key,
+            }
+        )
+        self.assertFalse(res_br["ok"])
+        self.assertEqual(res_br["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+        self.assertEqual(self.store.count_active_tasks(), 0)

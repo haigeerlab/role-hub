@@ -168,13 +168,16 @@ def run_doctor(
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "doctor":
+        raw_argv = raw_argv[1:]
     parser = argparse.ArgumentParser(description="role-hub environment doctor")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--config", default=None)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     result = run_doctor(
         repo_root=Path(args.repo),

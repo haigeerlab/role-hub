@@ -212,7 +212,7 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
 
         with patch(
             "role_hub.cli.mcp_server.send_ipc_request",
-            side_effect=json.JSONDecodeError("Expecting value", "tok-secret", 0),
+            side_effect=json.JSONDecodeError("Expecting tok-secret", "", 0),
         ):
             truncated = handle_jsonrpc_message(
                 {"jsonrpc": "2.0", "id": 502, "method": "tools/call", "params": {"name": "role_hub_status"}},
