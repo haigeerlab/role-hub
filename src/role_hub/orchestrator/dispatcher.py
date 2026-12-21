@@ -57,8 +57,11 @@ from role_hub.core.state_machine import evaluate_transition, is_closure_authoriz
 DEFAULT_SECURITY_GLOBS = (
     "CONSTRAINTS.md",
     "**/*auth*",
+    "**/*auth*/**",
     "**/*security*",
+    "**/*security*/**",
     "**/*secret*",
+    "**/*secret*/**",
     ".github/workflows/**",
 )
 

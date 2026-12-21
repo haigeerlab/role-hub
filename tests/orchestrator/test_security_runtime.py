@@ -18,8 +18,10 @@ from role_hub.cli.doctor import STATIC_ROLES, run_doctor
 from role_hub.core.models import (
     ROLE_RESULT_JSON_SCHEMA,
     ErrorCode,
+    SignoffRecord,
     SignoffStatus,
 )
+from role_hub.core.signoff import match_glob_patterns
 from role_hub.orchestrator.dispatcher import (
     DEFAULT_SECURITY_GLOBS,
     ProjectConfig,
@@ -293,3 +295,48 @@ class TestSecurityRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(patrol_msgs), 1)
         self.assertIn("待安全审计：#21", patrol_msgs[0])
         self.assertNotIn("待安全审计：#21, #22", patrol_msgs[0])
+
+    def test_default_security_globs_match_directory_paths(self) -> None:
+        example_cfg = load_projects_config(REPO_ROOT / "templates" / "projects.example.yaml")
+        self.assertEqual(example_cfg["pilot-app"].security_globs, DEFAULT_SECURITY_GLOBS)
+
+        for path in (
+            "src/auth/login.py",
+            "auth/session.py",
+            "src/security/guard.py",
+            "src/secrets/vault.py",
+            "src/app/auth_guard.py",
+            "CONSTRAINTS.md",
+            ".github/workflows/ci.yml",
+        ):
+            self.assertEqual(match_glob_patterns([path], DEFAULT_SECURITY_GLOBS), [path], path)
+
+        for path in ("README.md", "src/core/models.py"):
+            self.assertEqual(match_glob_patterns([path], DEFAULT_SECURITY_GLOBS), [], path)
+
+        task_id = self.store.create_task(
+            project_id="pilot",
+            issue_id=9,
+            from_role="owner",
+            to_role="security",
+            mode="tg_mention",
+            payload={},
+        )
+        self.store.upsert_signoff(
+            SignoffRecord(
+                project_id="pilot",
+                issue_id=9,
+                role_id="security",
+                task_id=task_id,
+                deploy_sha=SHA1,
+                status=SignoffStatus.PASS,
+                generation=1,
+            )
+        )
+        with patch(
+            "role_hub.orchestrator.dispatcher.get_changed_files",
+            return_value=["src/auth/login.py"],
+        ):
+            invalidated = self.dispatcher.sync_signoff_invalidation(self.proj, 9, SHA1, SHA2)
+        self.assertEqual(invalidated, ["security"])
+        self.assertEqual(self.store.get_signoffs("pilot", 9)["security"].status, SignoffStatus.STALE)

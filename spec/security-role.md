@@ -58,7 +58,7 @@
 - `src/role_hub/cli/doctor.py`：`STATIC_ROLES` 加入 `"security"`。
 - `src/role_hub/cli/mcp_server.py`：`VALID_ROLES` 加入 `"security"`。
 - `src/role_hub/orchestrator/dispatcher.py`：
-  - `ProjectConfig` 与 `load_projects_config` 增加 `security_globs`（默认值 `("CONSTRAINTS.md", "**/*auth*", "**/*security*", "**/*secret*", ".github/workflows/**")`）；
+  - `ProjectConfig` 与 `load_projects_config` 增加 `security_globs`（默认值 `("CONSTRAINTS.md", "**/*auth*", "**/*auth*/**", "**/*security*", "**/*security*/**", "**/*secret*", "**/*secret*/**", ".github/workflows/**")`）；
   - `sync_signoff_invalidation` 透传 `security_globs=proj.security_globs`；
   - `/override-close` followup 继承列表加入 `"needs:security"`；
   - `check.py` 调用分支中为 `RoleId.SECURITY.value` 透传 `--changed-files`（与 `architect` 对齐）；
