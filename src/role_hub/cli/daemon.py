@@ -6,7 +6,9 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import stat
+import sys
 from pathlib import Path
 
 from role_hub.adapters.agy_runner import AgyRunner, inspect_live_process, kill_process_group
@@ -15,6 +17,7 @@ from role_hub.adapters.ipc_server import BridgeIpcServer, generate_and_save_clie
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import ErrorCode, error_envelope
+from role_hub.core.parsers import redact_secrets
 from role_hub.orchestrator.dispatcher import RoleHubDispatcher, load_projects_config
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
@@ -28,6 +31,10 @@ def _read_tg_token(state_dir: Path) -> str:
     if token_file.is_file() and stat.S_IMODE(token_file.stat().st_mode) == 0o600:
         return token_file.read_text(encoding="utf-8").strip()
     return ""
+
+
+def _log_stderr(message: str, secrets: tuple[str, ...]) -> None:
+    print(f"[role-hubd] {redact_secrets(message, secrets)}", file=sys.stderr, flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,31 +77,44 @@ def main(argv: list[str] | None = None) -> int:
     )
     scheduler = RoleHubScheduler(dispatcher, regression)
     token = generate_and_save_client_token(state_dir / "bridge.token")
+    secrets = (tg_token, token)
     ipc = BridgeIpcServer(state_dir / "bridge.sock", token, dispatcher.handle_bridge_request)
 
     async def _run() -> None:
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
         await ipc.start()
+        _log_stderr(f"started projects={','.join(sorted(projects))}", secrets)
         tick = 0
         try:
-            while True:
+            while not stop_event.is_set():
                 offset = store.get_tg_cursor(dispatcher.bot_id) + 1
                 try:
                     updates = await telegram.aget_updates(offset=offset, timeout=2)
                     for upd in updates:
                         await dispatcher.handle_tg_update(upd)
-                except RuntimeError:
-                    pass
+                except RuntimeError as exc:
+                    _log_stderr(f"get_updates failed: {exc}", secrets)
                 await dispatcher.flush_outbox_once()
                 if tick % 15 == 0:
                     await scheduler.tick_health_probe()
                     for proj in projects.values():
                         try:
                             await scheduler.tick_deploy_poll(proj)
-                        except RuntimeError:
-                            pass
+                        except RuntimeError as exc:
+                            _log_stderr(f"deploy_poll({proj.project_id}) failed: {exc}", secrets)
                 tick += 1
-                await asyncio.sleep(2.0)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
         finally:
+            _log_stderr("stopping", secrets)
             await ipc.stop()
             store.close()
 

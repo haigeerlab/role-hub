@@ -273,12 +273,17 @@ class RoleHubDispatcher:
         parsed, err_code, err_msg = validate_tg_update(raw_update)
         if err_code is not None or parsed is None:
             self._audit("tg_invalid", code=err_code.value if err_code else "ERR_CONTRACT_INVALID", detail=err_msg)
+            if isinstance(raw_update, dict):
+                uid = raw_update.get("update_id")
+                if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                    self.store.advance_tg_cursor(self.bot_id, uid)
             return error_envelope(err_code or ErrorCode.ERR_CONTRACT_INVALID, err_msg or "invalid update").to_dict()
 
         chat_id = parsed["chat_id"]
         thread_id = parsed["thread_id"]
         chat_projs = self._projects_for_chat(chat_id)
         if not chat_projs:
+            self.store.advance_tg_cursor(self.bot_id, parsed["update_id"])
             return ok_envelope({"action": "ignore", "reason": "unbound chat"}).to_dict()
 
         idem_key = f"tg:{chat_id}:{parsed['message_id']}"
@@ -318,7 +323,13 @@ class RoleHubDispatcher:
                 return error_envelope(
                     ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
                 ).to_dict()
-            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+            if claim["action"] == "FAILED_TERMINAL":
+                if claim.get("response"):
+                    return claim["response"]
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "previous request failed terminally"
+                ).to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT"):
                 if claim.get("response"):
                     return claim["response"]
                 return ok_envelope({"action": claim["action"]}).to_dict()
@@ -413,7 +424,13 @@ class RoleHubDispatcher:
                 return error_envelope(
                     ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
                 ).to_dict()
-            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+            if claim["action"] == "FAILED_TERMINAL":
+                if claim.get("response"):
+                    return claim["response"]
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "previous request failed terminally"
+                ).to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT"):
                 if claim.get("response"):
                     return claim["response"]
                 return ok_envelope({"action": claim["action"]}).to_dict()
