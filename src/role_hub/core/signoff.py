@@ -59,6 +59,7 @@ def evaluate_signoff_invalidation(
     ui_globs: tuple[str, ...] | list[str],
     arch_globs: tuple[str, ...] | list[str],
     *,
+    security_globs: tuple[str, ...] | list[str] = (),
     has_issue_code_change: bool = False,
 ) -> list[str]:
     """Determine which active signoff roles become STALE after a new commit."""
@@ -72,6 +73,11 @@ def evaluate_signoff_invalidation(
     if arch is not None and arch.status == SignoffStatus.PASS:
         if match_glob_patterns(changed_files, arch_globs):
             invalidated.append(RoleId.ARCHITECT.value)
+
+    security = signoffs.get(RoleId.SECURITY.value)
+    if security is not None and security.status == SignoffStatus.PASS:
+        if match_glob_patterns(changed_files, security_globs):
+            invalidated.append(RoleId.SECURITY.value)
 
     qa = signoffs.get(RoleId.QA.value)
     if qa is not None and qa.status == SignoffStatus.PASS:
@@ -134,6 +140,18 @@ def check_qa_close_guard(
             missing.append("signoff:arch (stale generation)")
         for item_id in unchecked_checklists:
             if item_id.startswith("ARCH-"):
+                missing.append(f"unchecked [{item_id}]")
+
+    if "needs:security" in labels:
+        sec_sig = trusted_signoffs.get(RoleId.SECURITY.value)
+        if sec_sig is None or sec_sig.status != SignoffStatus.PASS:
+            missing.append("signoff:security (missing or invalidated)")
+        elif deploy_sha and sec_sig.deploy_sha != deploy_sha:
+            missing.append("signoff:security (deploy_sha mismatch)")
+        elif sec_sig.generation != current_generation:
+            missing.append("signoff:security (stale generation)")
+        for item_id in unchecked_checklists:
+            if item_id.startswith("SEC-"):
                 missing.append(f"unchecked [{item_id}]")
 
     if missing:

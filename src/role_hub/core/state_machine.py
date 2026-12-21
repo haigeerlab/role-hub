@@ -104,6 +104,44 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
             grant_signoff_role=RoleId.ARCHITECT.value,
         )
 
+    if etype == "security_signoff":
+        if event.actor != RoleId.SECURITY.value:
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_AUTH_DENIED,
+                error_message="only security can grant signoff:security",
+            )
+        if (
+            not issue.is_open
+            or stage not in (StageLabel.IN_DEV.value, StageLabel.IN_STAGING.value)
+            or "needs:security" not in issue.labels
+        ):
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_CONTRACT_INVALID,
+                error_message="security_signoff requires needs:security issue in stage:in-dev or stage:in-staging",
+            )
+        if stage == StageLabel.IN_STAGING.value and event.task_generation != issue.generation:
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_SIGNOFF_INVALIDATED,
+                error_message="stale generation rejected for security_signoff",
+            )
+        if any(not item.checked and item.prefix == "SEC" for item in event.checklist_items) or any(
+            i.startswith("SEC-") for i in event.unchecked_items
+        ):
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_SIGNOFF_MISSING,
+                error_message="unchecked [SEC-N] items block signoff:security",
+            )
+        return TransitionDecision(
+            allowed=True,
+            labels_to_add=("signoff:security",),
+            grant_signoff_role=RoleId.SECURITY.value,
+            close_issue=False,
+        )
+
     if etype == "deploy_staging":
         if not issue.is_open or stage not in (StageLabel.IN_DEV.value, StageLabel.CHANGES_REQUESTED.value):
             return TransitionDecision(
@@ -133,7 +171,12 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
         return TransitionDecision(allowed=True, labels_to_add=add, labels_to_remove=rem)
 
     if etype == "request_changes":
-        if event.actor not in (RoleId.DESIGNER.value, RoleId.QA.value, RoleId.PRODUCT.value):
+        if event.actor not in (
+            RoleId.DESIGNER.value,
+            RoleId.QA.value,
+            RoleId.PRODUCT.value,
+            RoleId.SECURITY.value,
+        ):
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_AUTH_DENIED,
@@ -157,6 +200,12 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
                 error_message="designer cannot reject issue without ui-change",
             )
+        if event.actor == RoleId.SECURITY.value and "needs:security" not in issue.labels:
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_CONTRACT_INVALID,
+                error_message="security cannot reject issue without needs:security",
+            )
         unchecked = [item for item in event.checklist_items if not item.checked]
         if not unchecked:
             return TransitionDecision(
@@ -175,6 +224,10 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
             revoke_roles = (RoleId.QA.value,)
             if "signoff:qa" in issue.labels:
                 extra_rem.append("signoff:qa")
+        elif event.actor == RoleId.SECURITY.value:
+            revoke_roles = (RoleId.SECURITY.value,)
+            if "signoff:security" in issue.labels:
+                extra_rem.append("signoff:security")
         return TransitionDecision(
             allowed=True,
             labels_to_add=add,
@@ -348,7 +401,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_message="override_close requires a non-empty reason",
             )
         followup_labels = ["type:followup", "needs:qa", "stage:in-staging"]
-        for carry in ("ui-change", "needs:arch"):
+        for carry in ("ui-change", "needs:arch", "needs:security"):
             if carry in issue.labels:
                 followup_labels.append(carry)
         return TransitionDecision(

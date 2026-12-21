@@ -75,6 +75,40 @@ class TestSignoff(unittest.TestCase):
             [],
         )
 
+        sec_sigs = {
+            **sigs,
+            "security": SignoffRecord("p", 1, "security", "t4", SHA1, SignoffStatus.PASS, 1),
+        }
+        self.assertEqual(
+            evaluate_signoff_invalidation(
+                sec_sigs,
+                ["src/auth_login.py"],
+                ["**/*.tsx"],
+                ["**/schema/**"],
+                security_globs=("**/*auth*", "CONSTRAINTS.md"),
+            ),
+            ["security", "qa"],
+        )
+        self.assertEqual(
+            evaluate_signoff_invalidation(
+                sec_sigs,
+                ["src/utils/format.py"],
+                ["**/*.tsx"],
+                ["**/schema/**"],
+                security_globs=("**/*auth*", "CONSTRAINTS.md"),
+            ),
+            ["qa"],
+        )
+        self.assertEqual(
+            evaluate_signoff_invalidation(
+                sec_sigs,
+                ["src/auth_login.py"],
+                ["**/*.tsx"],
+                ["**/schema/**"],
+            ),
+            ["qa"],
+        )
+
     def test_qa_close_guard(self) -> None:
         sigs = {
             "qa": SignoffRecord("p", 1, "qa", "t3", SHA1, SignoffStatus.PASS, 2),
@@ -123,6 +157,64 @@ class TestSignoff(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertTrue(any("deploy_sha" in m for m in missing3))
         self.assertTrue(any("stale generation" in m for m in missing3))
+
+        # needs:security guard checks
+        sec_sigs = {
+            **sigs,
+            "security": SignoffRecord("p", 1, "security", "t4", SHA1, SignoffStatus.PASS, 2),
+        }
+        ok_sec, err_sec, missing_sec = check_qa_close_guard(
+            frozenset({"ui-change", "needs:arch", "needs:security"}),
+            sec_sigs,
+            [],
+            deploy_sha=SHA1,
+            current_generation=2,
+            task_generation=2,
+        )
+        self.assertTrue(ok_sec)
+        self.assertIsNone(err_sec)
+        self.assertEqual(missing_sec, [])
+
+        ok_sec_miss, err_sec_miss, missing_sec_miss = check_qa_close_guard(
+            frozenset({"needs:security"}),
+            {"qa": SignoffRecord("p", 1, "qa", "t3", SHA1, SignoffStatus.PASS, 2)},
+            ["SEC-1"],
+            deploy_sha=SHA1,
+            current_generation=2,
+            task_generation=2,
+        )
+        self.assertFalse(ok_sec_miss)
+        self.assertEqual(err_sec_miss, ErrorCode.ERR_SIGNOFF_MISSING)
+        self.assertIn("signoff:security (missing or invalidated)", missing_sec_miss)
+        self.assertIn("unchecked [SEC-1]", missing_sec_miss)
+
+        ok_sec_sha, _, missing_sec_sha = check_qa_close_guard(
+            frozenset({"needs:security"}),
+            {
+                "qa": SignoffRecord("p", 1, "qa", "t3", SHA1, SignoffStatus.PASS, 2),
+                "security": SignoffRecord("p", 1, "security", "t4", SHA2, SignoffStatus.PASS, 2),
+            },
+            [],
+            deploy_sha=SHA1,
+            current_generation=2,
+            task_generation=2,
+        )
+        self.assertFalse(ok_sec_sha)
+        self.assertIn("signoff:security (deploy_sha mismatch)", missing_sec_sha)
+
+        ok_sec_gen, _, missing_sec_gen = check_qa_close_guard(
+            frozenset({"needs:security"}),
+            {
+                "qa": SignoffRecord("p", 1, "qa", "t3", SHA1, SignoffStatus.PASS, 2),
+                "security": SignoffRecord("p", 1, "security", "t4", SHA1, SignoffStatus.PASS, 1),
+            },
+            [],
+            deploy_sha=SHA1,
+            current_generation=2,
+            task_generation=2,
+        )
+        self.assertFalse(ok_sec_gen)
+        self.assertIn("signoff:security (stale generation)", missing_sec_gen)
 
 
 class TestStateMachine(unittest.TestCase):
@@ -173,6 +265,65 @@ class TestStateMachine(unittest.TestCase):
             ErrorCode.ERR_SIGNOFF_MISSING,
         )
         self.assertTrue(evaluate_transition(indev, TransitionEvent("arch_signoff", "architect")).allowed)
+
+        # Security signoff (in-dev and in-staging, never closes)
+        sec_indev = IssueSnapshot("p", 1, frozenset({"stage:in-dev", "needs:security"}), generation=1)
+        sec_staging = IssueSnapshot(
+            "p",
+            1,
+            frozenset({"stage:in-staging", "needs:security", "signoff:security"}),
+            deploy_sha=SHA1,
+            generation=2,
+        )
+        self.assertEqual(
+            evaluate_transition(sec_indev, TransitionEvent("security_signoff", "qa")).error_code,
+            ErrorCode.ERR_AUTH_DENIED,
+        )
+        self.assertFalse(
+            evaluate_transition(
+                IssueSnapshot("p", 1, frozenset({"stage:prep", "needs:security"})),
+                TransitionEvent("security_signoff", "security"),
+            ).allowed
+        )
+        self.assertFalse(
+            evaluate_transition(
+                IssueSnapshot("p", 1, frozenset({"stage:in-dev"})),
+                TransitionEvent("security_signoff", "security"),
+            ).allowed
+        )
+        self.assertEqual(
+            evaluate_transition(
+                sec_staging, TransitionEvent("security_signoff", "security", task_generation=1)
+            ).error_code,
+            ErrorCode.ERR_SIGNOFF_INVALIDATED,
+        )
+        self.assertEqual(
+            evaluate_transition(
+                sec_indev,
+                TransitionEvent(
+                    "security_signoff",
+                    "security",
+                    checklist_items=(ChecklistItem("SEC-1", "SEC", 1, False, "auth"),),
+                ),
+            ).error_code,
+            ErrorCode.ERR_SIGNOFF_MISSING,
+        )
+        self.assertEqual(
+            evaluate_transition(
+                sec_staging,
+                TransitionEvent("security_signoff", "security", task_generation=2, unchecked_items=("SEC-2",)),
+            ).error_code,
+            ErrorCode.ERR_SIGNOFF_MISSING,
+        )
+        s_sig_dev = evaluate_transition(sec_indev, TransitionEvent("security_signoff", "security", task_generation=0))
+        self.assertTrue(s_sig_dev.allowed)
+        self.assertEqual(s_sig_dev.labels_to_add, ("signoff:security",))
+        self.assertEqual(s_sig_dev.grant_signoff_role, "security")
+        self.assertFalse(s_sig_dev.close_issue)
+        s_sig_stg = evaluate_transition(sec_staging, TransitionEvent("security_signoff", "security", task_generation=2))
+        self.assertTrue(s_sig_stg.allowed)
+        self.assertEqual(s_sig_stg.grant_signoff_role, "security")
+        self.assertFalse(s_sig_stg.close_issue)
 
         # Deploy staging guards
         self.assertFalse(
@@ -241,6 +392,19 @@ class TestStateMachine(unittest.TestCase):
         )
         self.assertTrue(rej_q.allowed)
         self.assertIn("signoff:qa", rej_q.labels_to_remove)
+        sec_item = (ChecklistItem("SEC-1", "SEC", 1, False, "Auth — missing check"),)
+        self.assertEqual(
+            evaluate_transition(
+                staging, TransitionEvent("request_changes", "security", task_generation=2, checklist_items=sec_item)
+            ).error_code,
+            ErrorCode.ERR_CONTRACT_INVALID,
+        )
+        rej_s = evaluate_transition(
+            sec_staging, TransitionEvent("request_changes", "security", task_generation=2, checklist_items=sec_item)
+        )
+        self.assertTrue(rej_s.allowed)
+        self.assertEqual(rej_s.revoke_signoff_roles, ("security",))
+        self.assertIn("signoff:security", rej_s.labels_to_remove)
 
         # Dev fix resubmit
         changes = IssueSnapshot("p", 1, frozenset({"stage:changes-requested"}))
@@ -324,7 +488,9 @@ class TestStateMachine(unittest.TestCase):
             evaluate_transition(staging, TransitionEvent("cancel", "owner")).close_reason, CloseReason.CANCELLED
         )
 
-        p0_staging = IssueSnapshot("p", 1, frozenset({"stage:in-staging", "priority:p0", "ui-change", "needs:arch"}))
+        p0_staging = IssueSnapshot(
+            "p", 1, frozenset({"stage:in-staging", "priority:p0", "ui-change", "needs:arch", "needs:security"})
+        )
         self.assertEqual(
             evaluate_transition(p0_staging, TransitionEvent("override_close", "qa", reason="hot")).error_code,
             ErrorCode.ERR_AUTH_DENIED,
@@ -340,6 +506,7 @@ class TestStateMachine(unittest.TestCase):
         self.assertIn("type:followup", ov.followup_labels)
         self.assertIn("ui-change", ov.followup_labels)
         self.assertIn("needs:arch", ov.followup_labels)
+        self.assertIn("needs:security", ov.followup_labels)
 
         closed_ready = IssueSnapshot("p", 1, frozenset({"status:ready-for-prod"}), is_open=False)
         self.assertEqual(
@@ -543,6 +710,32 @@ class TestRouting(unittest.TestCase):
             collaborator_tg_ids=collabs,
         )
         self.assertEqual(des.target_role, "designer")
+
+        # Security mention aliases & collaborator block (AB-01)
+        for alias in ("@security", "@安全", "@安全审计"):
+            owner_sec = parse_tg_intent(
+                from_id=1,
+                from_is_bot=False,
+                text=f"{alias} 审计鉴权变更",
+                thread_id=None,
+                owner_tg_ids=owners,
+                collaborator_tg_ids=collabs,
+            )
+            self.assertEqual(owner_sec.action, "mention")
+            self.assertEqual(owner_sec.target_role, "security")
+            self.assertIsNone(owner_sec.lane)
+
+            collab_sec = parse_tg_intent(
+                from_id=2,
+                from_is_bot=False,
+                text=f"{alias} 审计鉴权变更",
+                thread_id=None,
+                owner_tg_ids=owners,
+                collaborator_tg_ids=collabs,
+            )
+            self.assertEqual(collab_sec.action, "auth_denied")
+            self.assertEqual(collab_sec.error_code, ErrorCode.ERR_AUTH_DENIED)
+            self.assertEqual(collab_sec.target_role, "security")
 
     def test_conflict_routing(self) -> None:
         self.assertEqual(evaluate_conflict_routing(["a.py"], ["b.py"]), ("proceed", [], None))
