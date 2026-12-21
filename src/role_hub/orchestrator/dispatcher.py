@@ -50,7 +50,7 @@ from role_hub.core.parsers import (
     validate_role_result,
     validate_tg_update,
 )
-from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent
+from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
 
@@ -70,6 +70,8 @@ class ProjectConfig:
     owner_tg_ids: frozenset[int] = field(default_factory=frozenset)
     collaborator_tg_ids: frozenset[int] = field(default_factory=frozenset)
     feature_topic_ids: frozenset[int] = field(default_factory=frozenset)
+    default_thread_id: int | None = None
+    topic_ids: frozenset[int] = field(default_factory=frozenset)
 
 
 def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
@@ -80,13 +82,25 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
     if not isinstance(items, list):
         raise ValueError("projects.yaml missing 'projects' list")
     out: dict[str, ProjectConfig] = {}
+    seen_chat_topics: dict[tuple[int, int], str] = {}
     for entry in items:
         if not isinstance(entry, dict):
             continue
         pid = str(entry["project_id"])
+        chat_id = int(entry["tg_chat_id"])
+        raw_default_tid = entry.get("default_thread_id")
+        default_tid = int(raw_default_tid) if raw_default_tid is not None else None
+        topic_ids = frozenset(int(x) for x in entry.get("topic_ids", ()))
+        for tid in topic_ids | ({default_tid} if default_tid is not None else set()):
+            prev = seen_chat_topics.get((chat_id, tid))
+            if prev is not None and prev != pid:
+                raise ValueError(
+                    f"duplicate static topic_id {tid} in chat {chat_id} claimed by '{prev}' and '{pid}'"
+                )
+            seen_chat_topics[(chat_id, tid)] = pid
         out[pid] = ProjectConfig(
             project_id=pid,
-            tg_chat_id=int(entry["tg_chat_id"]),
+            tg_chat_id=chat_id,
             repo=str(entry["repo"]),
             local_path=str(entry["local_path"]),
             worktree_root=str(entry["worktree_root"]),
@@ -100,6 +114,8 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             owner_tg_ids=frozenset(int(x) for x in entry.get("owner_tg_ids", ())),
             collaborator_tg_ids=frozenset(int(x) for x in entry.get("collaborator_tg_ids", ())),
             feature_topic_ids=frozenset(int(x) for x in entry.get("feature_topic_ids", ())),
+            default_thread_id=default_tid,
+            topic_ids=topic_ids,
         )
     return out
 
@@ -166,12 +182,19 @@ class RoleHubDispatcher:
         self._memos_root = memos_root
         self._check_runner = check_runner
         self._regression = regression
-        self.paused = False
+        self._paused_projects: set[str] = set()
         self.last_agy_health: dict[str, Any] = {"ok": True, "error_code": None, "checked_at": 0}
         self._task_events: dict[str, asyncio.Event] = {}
         self._workspace_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._audit_log: list[dict[str, Any]] = []
+
+    @property
+    def paused(self) -> bool:
+        return bool(self._paused_projects)
+
+    def is_project_paused(self, project_id: str) -> bool:
+        return project_id in self._paused_projects
 
     def _audit(self, event: str, **details: Any) -> None:
         safe = {k: redact_secrets(str(v)) if isinstance(v, str) else v for k, v in details.items()}
@@ -180,11 +203,20 @@ class RoleHubDispatcher:
     def get_audit_log(self) -> list[dict[str, Any]]:
         return list(self._audit_log)
 
-    def _project_for_chat(self, chat_id: int) -> ProjectConfig | None:
-        for proj in self.projects.values():
-            if proj.tg_chat_id == chat_id:
-                return proj
-        return None
+    def _projects_for_chat(self, chat_id: int) -> list[ProjectConfig]:
+        return [proj for proj in self.projects.values() if proj.tg_chat_id == chat_id]
+
+    def _is_multi_project_chat(self, chat_id: int) -> bool:
+        return len(self._projects_for_chat(chat_id)) > 1
+
+    def _static_topic_map_for_chat(self, chat_id: int) -> dict[int, str]:
+        mapping: dict[int, str] = {}
+        for proj in self._projects_for_chat(chat_id):
+            for tid in proj.topic_ids:
+                mapping[tid] = proj.project_id
+            if proj.default_thread_id is not None:
+                mapping[proj.default_thread_id] = proj.project_id
+        return mapping
 
     def _get_workspace_lock(self, project_id: str, workspace_path: str) -> asyncio.Lock:
         key = (project_id, workspace_path)
@@ -201,14 +233,37 @@ class RoleHubDispatcher:
             self._task_events[task_id] = evt
         return evt
 
+    def _enqueue_raw_tg_message(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        payload: dict[str, Any] = {"chat_id": chat_id, "text": redact_secrets(text)}
+        if thread_id is not None:
+            payload["thread_id"] = thread_id
+        return self.store.enqueue_outbox("telegram", "send_message", payload)
+
+    def _format_projects_summary(self, chat_id: int) -> tuple[list[str], list[dict[str, Any]], str]:
+        chat_projs = self._projects_for_chat(chat_id)
+        pids = [p.project_id for p in chat_projs]
+        bindings = self.store.list_topic_bindings(chat_id)
+        lines = [f"本群已注册项目：{', '.join(pids)}"]
+        if bindings:
+            b_str = ", ".join(f"topic={b['thread_id']}→{b['project_id']}({b['lane']})" for b in bindings)
+            lines.append(f"动态绑定：{b_str}")
+        else:
+            lines.append("动态绑定：无（在 Topic 内发送 /bind <project_id> [feature|hotfix]）")
+        return pids, bindings, "\n".join(lines)
+
     def _enqueue_tg_alert(self, proj: ProjectConfig, text: str, *, thread_id: int | None = None) -> int:
+        safe_text = redact_secrets(text)
+        prefix = f"[{proj.project_id}] "
+        if self._is_multi_project_chat(proj.tg_chat_id) and not safe_text.startswith(f"[{proj.project_id}]"):
+            safe_text = f"{prefix}{safe_text}"
+        effective_thread = thread_id if thread_id is not None else proj.default_thread_id
         payload: dict[str, Any] = {
             "project_id": proj.project_id,
             "chat_id": proj.tg_chat_id,
-            "text": redact_secrets(text),
+            "text": safe_text,
         }
-        if thread_id is not None:
-            payload["thread_id"] = thread_id
+        if effective_thread is not None:
+            payload["thread_id"] = effective_thread
         return self.store.enqueue_outbox("telegram", "send_message", payload)
 
     # --- Guarded TG update ingestion ---
@@ -220,23 +275,106 @@ class RoleHubDispatcher:
             self._audit("tg_invalid", code=err_code.value if err_code else "ERR_CONTRACT_INVALID", detail=err_msg)
             return error_envelope(err_code or ErrorCode.ERR_CONTRACT_INVALID, err_msg or "invalid update").to_dict()
 
-        proj = self._project_for_chat(parsed["chat_id"])
-        if proj is None:
+        chat_id = parsed["chat_id"]
+        thread_id = parsed["thread_id"]
+        chat_projs = self._projects_for_chat(chat_id)
+        if not chat_projs:
             return ok_envelope({"action": "ignore", "reason": "unbound chat"}).to_dict()
 
-        # Guard 2: Action-level authorization & mention routing
+        idem_key = f"tg:{chat_id}:{parsed['message_id']}"
+        req_hash = compute_request_hash(
+            {"chat_id": chat_id, "message_id": parsed["message_id"], "text": parsed["text"]}
+        )
+
+        dyn_row = self.store.get_topic_binding(chat_id, thread_id) if thread_id is not None else None
+        dyn_binding = (str(dyn_row["project_id"]), str(dyn_row["lane"])) if dyn_row is not None else None
+        resolved_pid, bound_lane, _route_reason = resolve_chat_project(
+            chat_projects=[p.project_id for p in chat_projs],
+            thread_id=thread_id,
+            text=parsed["text"],
+            static_topic_map=self._static_topic_map_for_chat(chat_id),
+            dynamic_binding=dyn_binding,
+        )
+
+        if resolved_pid is None:
+            union_owners = frozenset().union(*(p.owner_tg_ids for p in chat_projs))
+            union_collabs = frozenset().union(*(p.collaborator_tg_ids for p in chat_projs))
+            pre_route = parse_tg_intent(
+                from_id=parsed["from_id"],
+                from_is_bot=parsed["from_is_bot"],
+                text=parsed["text"],
+                thread_id=thread_id,
+                owner_tg_ids=union_owners,
+                collaborator_tg_ids=union_collabs,
+            )
+            claim = self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id,
+                update_id=parsed["update_id"],
+                idem_key=idem_key,
+                request_hash=req_hash,
+                task_spec=None,
+            )
+            if claim["action"] == "CONFLICT":
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
+                ).to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+                if claim.get("response"):
+                    return claim["response"]
+                return ok_envelope({"action": claim["action"]}).to_dict()
+            if pre_route.action == "auth_denied":
+                self._audit("auth_denied", project="*", user=parsed["from_id"], reason=pre_route.reason)
+                self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                return error_envelope(ErrorCode.ERR_AUTH_DENIED, pre_route.reason).to_dict()
+            if pre_route.action == "ignore":
+                self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED)
+                return ok_envelope({"action": "ignore", "reason": pre_route.reason}).to_dict()
+            if pre_route.action == "command" and pre_route.command == "/projects":
+                pids, bindings, summary = self._format_projects_summary(chat_id)
+                self._enqueue_raw_tg_message(chat_id, summary, thread_id=thread_id)
+                res = ok_envelope({"projects": pids, "bindings": bindings}).to_dict()
+                self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
+                return res
+            if pre_route.action == "command" and pre_route.command == "/bind":
+                pids = [p.project_id for p in chat_projs]
+                self._enqueue_raw_tg_message(
+                    chat_id,
+                    f"用法：/bind <project_id> [feature|hotfix]，可选项目：{', '.join(pids)}",
+                    thread_id=thread_id,
+                )
+                err = error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/bind requires a valid project_id bound to this chat"
+                ).to_dict()
+                self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=err)
+                return err
+
+            pids = [p.project_id for p in chat_projs]
+            self._enqueue_raw_tg_message(
+                chat_id,
+                f"当前群绑定了多个项目（{', '.join(pids)}），请先在本 Topic 执行 /bind <project_id> "
+                "或用 [<project_id>] 指定项目。",
+                thread_id=thread_id,
+            )
+            err = error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID, "ambiguous multi-project chat: bind topic first"
+            ).to_dict()
+            self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=err)
+            return err
+
+        proj = self.projects[resolved_pid]
+        effective_feature_topics = proj.feature_topic_ids | (
+            {thread_id} if (thread_id is not None and bound_lane == "dev-feature") else set()
+        )
+
+        # Guard 2: Action-level authorization & mention routing (strictly scoped to resolved project!)
         route = parse_tg_intent(
             from_id=parsed["from_id"],
             from_is_bot=parsed["from_is_bot"],
             text=parsed["text"],
-            thread_id=parsed["thread_id"],
+            thread_id=thread_id,
             owner_tg_ids=proj.owner_tg_ids,
             collaborator_tg_ids=proj.collaborator_tg_ids,
-            feature_topic_ids=proj.feature_topic_ids,
-        )
-        idem_key = f"tg:{parsed['chat_id']}:{parsed['message_id']}"
-        req_hash = compute_request_hash(
-            {"chat_id": parsed["chat_id"], "message_id": parsed["message_id"], "text": parsed["text"]}
+            feature_topic_ids=effective_feature_topics,
         )
 
         if route.action == "auth_denied":
@@ -262,22 +400,42 @@ class RoleHubDispatcher:
             self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED)
             return ok_envelope({"action": "ignore", "reason": route.reason}).to_dict()
 
-        # Commands execute immediately (0 Token)
+        # Commands execute immediately (0 Token) with strict idempotency replay guard
         if route.action == "command":
-            self.store.enqueue_task_and_advance_tg_cursor(
+            claim = self.store.enqueue_task_and_advance_tg_cursor(
                 bot_id=self.bot_id,
                 update_id=parsed["update_id"],
                 idem_key=idem_key,
                 request_hash=req_hash,
                 task_spec=None,
             )
-            res = await self._handle_command(proj, route.command or "", route.args)
-            self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
+            if claim["action"] == "CONFLICT":
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
+                ).to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+                if claim.get("response"):
+                    return claim["response"]
+                return ok_envelope({"action": claim["action"]}).to_dict()
+            res = await self._handle_command(
+                proj,
+                route.command or "",
+                route.args,
+                thread_id=thread_id,
+                from_id=parsed["from_id"],
+            )
+            self.store.complete_idempotency_key(
+                idem_key,
+                IdemState.SUCCEEDED if res.get("ok") else IdemState.FAILED_TERMINAL,
+                response=res,
+            )
             return res
 
         # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
-        if self.paused:
-            self._enqueue_tg_alert(proj, "系统已处于 /pause 暂停状态，消息已记录但不派发新 AI 任务。")
+        if self.is_project_paused(proj.project_id):
+            self._enqueue_tg_alert(
+                proj, "系统已处于 /pause 暂停状态，消息已记录但不派发新 AI 任务。", thread_id=thread_id
+            )
             self.store.enqueue_task_and_advance_tg_cursor(
                 bot_id=self.bot_id,
                 update_id=parsed["update_id"],
@@ -292,7 +450,7 @@ class RoleHubDispatcher:
                     "payload": {"text": parsed["text"], "paused": True},
                 },
             )
-            return ok_envelope({"action": "queued_paused"}).to_dict()
+            return ok_envelope({"action": "queued_paused", "project": proj.project_id}).to_dict()
 
         claim = self.store.enqueue_task_and_advance_tg_cursor(
             bot_id=self.bot_id,
@@ -328,33 +486,93 @@ class RoleHubDispatcher:
                 0,
                 parsed["text"],
                 mode="plan" if route.lane == "readonly-repro" else "accept-edits",
+                reply_thread_id=thread_id,
             )
         )
         self._background_tasks.add(bg)
         bg.add_done_callback(self._background_tasks.discard)
         return ok_envelope(
-            {"action": "queued", "taskId": task_id, "targetRole": route.target_role, "lane": route.lane}
+            {
+                "action": "queued",
+                "project": proj.project_id,
+                "taskId": task_id,
+                "targetRole": route.target_role,
+                "lane": route.lane,
+            }
         ).to_dict()
 
-    async def _handle_command(self, proj: ProjectConfig, cmd: str, args: tuple[str, ...]) -> dict[str, Any]:
+    async def _handle_command(
+        self,
+        proj: ProjectConfig,
+        cmd: str,
+        args: tuple[str, ...],
+        *,
+        thread_id: int | None = None,
+        from_id: int | None = None,
+    ) -> dict[str, Any]:
+        if cmd == "/projects":
+            pids, bindings, summary = self._format_projects_summary(proj.tg_chat_id)
+            self._enqueue_raw_tg_message(proj.tg_chat_id, summary, thread_id=thread_id)
+            return ok_envelope({"projects": pids, "bindings": bindings}).to_dict()
+        if cmd == "/bind":
+            if thread_id is None:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/bind must be executed inside a Topic thread"
+                ).to_dict()
+            if not args or args[0] != proj.project_id:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/bind requires a valid project_id bound to this chat"
+                ).to_dict()
+            static_map = self._static_topic_map_for_chat(proj.tg_chat_id)
+            static_owner = static_map.get(thread_id)
+            if static_owner is not None and static_owner != proj.project_id:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID,
+                    f"topic {thread_id} is statically assigned to '{static_owner}'",
+                ).to_dict()
+            existing_dyn = self.store.get_topic_binding(proj.tg_chat_id, thread_id)
+            if existing_dyn is not None and str(existing_dyn["project_id"]) != proj.project_id:
+                existing_proj = self.projects.get(str(existing_dyn["project_id"]))
+                if existing_proj is not None and from_id not in existing_proj.owner_tg_ids:
+                    return error_envelope(
+                        ErrorCode.ERR_AUTH_DENIED,
+                        f"cannot overwrite topic {thread_id} bound to '{existing_proj.project_id}'",
+                    ).to_dict()
+            lane_arg = args[1].lower() if len(args) >= 2 else "hotfix"
+            if lane_arg == "feature":
+                lane = "dev-feature"
+            elif lane_arg == "hotfix":
+                lane = "dev-hotfix"
+            else:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/bind optional lane must be 'feature' or 'hotfix'"
+                ).to_dict()
+            self.store.upsert_topic_binding(proj.tg_chat_id, thread_id, proj.project_id, lane)
+            self._enqueue_tg_alert(
+                proj, f"已将本 Topic ({thread_id}) 绑定至 {proj.project_id}（默认泳道：{lane}）。", thread_id=thread_id
+            )
+            return ok_envelope(
+                {"bound": True, "project": proj.project_id, "threadId": thread_id, "lane": lane}
+            ).to_dict()
         if cmd == "/status":
             cursor = self.store.get_project_cursor(proj.project_id)
             return ok_envelope(
                 {
-                    "paused": self.paused,
+                    "project": proj.project_id,
+                    "paused": self.is_project_paused(proj.project_id),
                     "agyHealth": self.last_agy_health,
                     "activeTasks": self.store.count_active_tasks(),
                     "lastGreenSha": cursor["last_green_sha"],
                 }
             ).to_dict()
         if cmd == "/pause":
-            self.paused = True
+            self._paused_projects.add(proj.project_id)
             self._audit("paused", project=proj.project_id)
-            return ok_envelope({"paused": True}).to_dict()
+            return ok_envelope({"project": proj.project_id, "paused": True}).to_dict()
         if cmd == "/resume":
-            self.paused = False
+            self._paused_projects.discard(proj.project_id)
             self._audit("resumed", project=proj.project_id)
-            return ok_envelope({"paused": False}).to_dict()
+            return ok_envelope({"project": proj.project_id, "paused": False}).to_dict()
         if cmd == "/approve":
             if args and args[0].lstrip("#").isdigit():
                 issue_id = int(args[0].lstrip("#"))
@@ -574,9 +792,10 @@ class RoleHubDispatcher:
         if action == "status":
             pid = req.get("project")
             last_green = self.store.get_project_cursor(pid)["last_green_sha"] if pid else None
+            paused_val = self.is_project_paused(pid) if pid else self.paused
             return ok_envelope(
                 {
-                    "paused": self.paused,
+                    "paused": paused_val,
                     "agyHealth": self.last_agy_health,
                     "activeTasks": self.store.count_active_tasks(),
                     "lastGreenSha": last_green,
@@ -703,6 +922,7 @@ class RoleHubDispatcher:
         artifact_index_yaml: str = "{}",
         cwd_override: str | Path | None = None,
         mirror_to_tg: bool = False,
+        reply_thread_id: int | None = None,
     ) -> dict[str, Any]:
         evt = self._get_task_event(task_id)
         pair_key = f"{role_id}:developer"
@@ -712,7 +932,9 @@ class RoleHubDispatcher:
             if idem_key:
                 self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
             self._enqueue_tg_alert(
-                proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 已达 2 轮熔断，请 owner /approve 裁决。"
+                proj,
+                f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 已达 2 轮熔断，请 owner /approve 裁决。",
+                thread_id=reply_thread_id,
             )
             evt.set()
             return {"ok": False, "error_code": ErrorCode.ERR_CIRCUIT_OPEN.value}
@@ -769,6 +991,7 @@ class RoleHubDispatcher:
                     self._enqueue_tg_alert(
                         proj,
                         f"{err_str}: 角色 {role_id} 执行失败，已暂停受影响任务。可用 /retry 或 /fallback 处理。",
+                        thread_id=reply_thread_id,
                     )
                 evt.set()
                 return run_res
@@ -847,6 +1070,8 @@ class RoleHubDispatcher:
                         result={"checkError": redact_secrets(chk.stdout or chk.stderr)},
                         error_code=ErrorCode.ERR_CONTRACT_INVALID,
                     )
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     evt.set()
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
 
@@ -865,7 +1090,9 @@ class RoleHubDispatcher:
             )
             if new_cb.is_open:
                 self._enqueue_tg_alert(
-                    proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 连续 2 轮阻断，等待 owner /approve。"
+                    proj,
+                    f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 连续 2 轮阻断，等待 owner /approve。",
+                    thread_id=reply_thread_id,
                 )
 
             if parsed_res.checklist_items:
@@ -910,6 +1137,8 @@ class RoleHubDispatcher:
                             "repo": proj.repo,
                             "issue_id": issue_id,
                             "labels": [signoff_label],
+                            "role_id": role_id,
+                            "generation": generation,
                         },
                     )
                 self.store.enqueue_outbox(
@@ -949,6 +1178,8 @@ class RoleHubDispatcher:
                             "repo": proj.repo,
                             "issue_id": issue_id,
                             "labels": ["status:ready-for-prod"],
+                            "generation": generation,
+                            "require_closure": True,
                         },
                     )
                     self.store.enqueue_outbox(
@@ -964,6 +1195,8 @@ class RoleHubDispatcher:
                     )
                 else:
                     self.store.complete_task(task_id, TaskStatus.FAIL, error_code=decision.error_code)
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     evt.set()
                     return {
                         "ok": False,
@@ -977,7 +1210,7 @@ class RoleHubDispatcher:
                     role_id,
                     f"#{issue_id} {final_status.value}\n产物：{art_str}\n摘要：{parsed_res.summary}",
                 )
-                self._enqueue_tg_alert(proj, formatted)
+                self._enqueue_tg_alert(proj, formatted, thread_id=reply_thread_id)
             self.store.complete_task(task_id, final_status, result=run_res["structured_output"])
             if idem_key:
                 self.store.complete_idempotency_key(
@@ -1037,6 +1270,24 @@ class RoleHubDispatcher:
                                 continue
                         await self.github.aclose_issue(payload["repo"], issue_id)
                     elif action == "add_label":
+                        if pid and "generation" in payload:
+                            cursor = self.store.get_project_cursor(pid)
+                            if int(payload["generation"]) != int(cursor["current_generation"]):
+                                self.store.mark_outbox_sent(eid)
+                                skipped += 1
+                                continue
+                        if pid and payload.get("role_id"):
+                            sigs = self.store.get_signoffs(pid, issue_id)
+                            role_sig = sigs.get(str(payload["role_id"]))
+                            if role_sig is None or role_sig.status != SignoffStatus.PASS:
+                                self.store.mark_outbox_sent(eid)
+                                skipped += 1
+                                continue
+                        if pid and payload.get("require_closure"):
+                            if not self.store.has_issue_closure(pid, issue_id):
+                                self.store.mark_outbox_sent(eid)
+                                skipped += 1
+                                continue
                         await self.github.aadd_labels(payload["repo"], issue_id, payload["labels"])
                     elif action == "remove_label":
                         await self.github.aremove_labels(payload["repo"], issue_id, payload["labels"])

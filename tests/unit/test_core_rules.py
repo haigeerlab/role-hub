@@ -27,7 +27,9 @@ from role_hub.core.models import (
 from role_hub.core.routing import (
     classify_tg_user,
     evaluate_conflict_routing,
+    extract_explicit_project_tag,
     parse_tg_intent,
+    resolve_chat_project,
 )
 from role_hub.core.signoff import (
     check_qa_close_guard,
@@ -551,6 +553,102 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(
             evaluate_conflict_routing(["a.py"], ["a.py"], is_p0=True),
             ("proceed_with_rebase_notice", ["a.py"], ErrorCode.ERR_WORKTREE_CONFLICT),
+        )
+
+    def test_multi_project_chat_routing(self) -> None:
+        self.assertEqual(
+            extract_explicit_project_tag("[live-saas-fe] @designer hi", ["role-hub", "live-saas-fe"]),
+            "live-saas-fe",
+        )
+        self.assertEqual(
+            extract_explicit_project_tag("/bind role-hub feature", ["role-hub", "live-saas-fe"]),
+            "role-hub",
+        )
+        self.assertEqual(
+            extract_explicit_project_tag("/status live-saas-fe", ["role-hub", "live-saas-fe"]),
+            "live-saas-fe",
+        )
+        self.assertIsNone(extract_explicit_project_tag("[unknown] @designer hi", ["role-hub", "live-saas-fe"]))
+
+        # Empty / single-project backward compat
+        self.assertEqual(
+            resolve_chat_project(chat_projects=[], thread_id=1, text="@qa hi", static_topic_map={}),
+            (None, None, "unbound_chat"),
+        )
+        self.assertEqual(
+            resolve_chat_project(
+                chat_projects=["solo"],
+                thread_id=10,
+                text="@qa hi",
+                static_topic_map={},
+                dynamic_binding=("solo", "dev-feature"),
+            ),
+            ("solo", "dev-feature", "single_project_chat"),
+        )
+
+        # Multi-project priority: explicit -> dynamic -> static -> fail-closed
+        projs = ["role-hub", "live-saas-fe"]
+        self.assertEqual(
+            resolve_chat_project(
+                chat_projects=projs,
+                thread_id=10,
+                text="[live-saas-fe] @qa hi",
+                static_topic_map={10: "role-hub"},
+                dynamic_binding=("role-hub", "dev-feature"),
+            ),
+            ("live-saas-fe", None, "explicit_project_tag"),
+        )
+        self.assertEqual(
+            resolve_chat_project(
+                chat_projects=projs,
+                thread_id=10,
+                text="@qa hi",
+                static_topic_map={10: "live-saas-fe"},
+                dynamic_binding=("role-hub", "dev-feature"),
+            ),
+            ("role-hub", "dev-feature", "dynamic_topic_binding"),
+        )
+        self.assertEqual(
+            resolve_chat_project(
+                chat_projects=projs,
+                thread_id=20,
+                text="@qa hi",
+                static_topic_map={20: "live-saas-fe"},
+            ),
+            ("live-saas-fe", None, "static_topic_binding"),
+        )
+        self.assertEqual(
+            resolve_chat_project(
+                chat_projects=projs,
+                thread_id=99,
+                text="@qa hi",
+                static_topic_map={20: "live-saas-fe"},
+            ),
+            (None, None, "ambiguous_multi_project_chat"),
+        )
+
+        # /bind owner-only, /projects collaborator-allowed
+        self.assertEqual(
+            parse_tg_intent(
+                from_id=2,
+                from_is_bot=False,
+                text="/bind role-hub",
+                thread_id=10,
+                owner_tg_ids={1},
+                collaborator_tg_ids={2},
+            ).error_code,
+            ErrorCode.ERR_AUTH_DENIED,
+        )
+        self.assertEqual(
+            parse_tg_intent(
+                from_id=2,
+                from_is_bot=False,
+                text="/projects",
+                thread_id=10,
+                owner_tg_ids={1},
+                collaborator_tg_ids={2},
+            ).command,
+            "/projects",
         )
 
 

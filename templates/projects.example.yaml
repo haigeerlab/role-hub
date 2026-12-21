@@ -13,3 +13,6 @@ projects:
     owner_tg_ids: [100000001]
     collaborator_tg_ids: [100000002]
     feature_topic_ids: []
+    # Optional fields for binding multiple projects inside one TG supergroup:
+    default_thread_id: null
+    topic_ids: []

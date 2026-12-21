@@ -17,6 +17,7 @@ from role_hub.adapters.agy_runner import AgyRunner
 from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import ok_envelope
+from role_hub.core.parsers import redact_secrets
 from role_hub.orchestrator.dispatcher import load_projects_config
 
 STATIC_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa")
@@ -100,7 +101,7 @@ def run_doctor(
             projects = load_projects_config(cfg_file)
             checks["projects_config"] = {"ok": True, "status": "PASS", "projectCount": len(projects)}
         except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
-            checks["projects_config"] = {"ok": False, "status": "FAIL", "error": str(exc)[:200]}
+            checks["projects_config"] = {"ok": False, "status": "FAIL", "error": redact_secrets(str(exc))[:200]}
     else:
         checks["projects_config"] = {"ok": offline, "status": "SKIPPED" if offline else "BLOCKED"}
 
@@ -139,7 +140,7 @@ def run_doctor(
                 "status": "PASS" if gh_res.get("ok") else "BLOCKED",
             }
         except Exception as exc:
-            checks["gh_auth"] = {"ok": False, "status": "FAIL", "error": str(exc)[:200]}
+            checks["gh_auth"] = {"ok": False, "status": "FAIL", "error": redact_secrets(str(exc))[:200]}
 
         runner = agy_runner if agy_runner is not None else AgyRunner()
         health = runner.check_health()

@@ -12,9 +12,9 @@ from role_hub.core.models import (
 )
 
 OWNER_ONLY_COMMANDS = frozenset(
-    {"/approve", "/deployed", "/retry", "/fallback", "/cancel", "/override-close", "/pause", "/resume"}
+    {"/approve", "/deployed", "/retry", "/fallback", "/cancel", "/override-close", "/pause", "/resume", "/bind"}
 )
-COLLABORATOR_COMMANDS = frozenset({"/status"})
+COLLABORATOR_COMMANDS = frozenset({"/status", "/projects"})
 ALL_COMMANDS = OWNER_ONLY_COMMANDS | COLLABORATOR_COMMANDS
 
 MENTION_ALIASES: dict[str, tuple[str, str | None]] = {
@@ -36,6 +36,63 @@ MENTION_ALIASES: dict[str, tuple[str, str | None]] = {
 
 _MENTION_RE = re.compile(r"@[\w\u4e00-\u9fff-]+")
 _COMMAND_RE = re.compile(r"^(/[a-z-]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", re.DOTALL)
+_PROJECT_TAG_RE = re.compile(r"\[([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]")
+
+
+def extract_explicit_project_tag(
+    text: str,
+    project_ids: frozenset[str] | set[str] | tuple[str, ...] | list[str],
+) -> str | None:
+    """Extract an explicit project_id from `[<project_id>]` or `/bind|/status <project_id>`."""
+    allowed = set(project_ids)
+    stripped = text.strip()
+    cmd_match = _COMMAND_RE.match(stripped)
+    if cmd_match:
+        cmd = cmd_match.group(1).lower()
+        raw_args = (cmd_match.group(2) or "").strip()
+        if cmd in ("/bind", "/status") and raw_args:
+            first = raw_args.split()[0]
+            if first in allowed:
+                return first
+    for match in _PROJECT_TAG_RE.findall(stripped):
+        if match in allowed:
+            return match
+    return None
+
+
+def resolve_chat_project(
+    *,
+    chat_projects: tuple[str, ...] | list[str],
+    thread_id: int | None,
+    text: str,
+    static_topic_map: dict[int, str],
+    dynamic_binding: tuple[str, str] | None = None,
+) -> tuple[str | None, str | None, str]:
+    """Resolve target (project_id, bound_lane, reason) for single- or multi-project chats.
+
+    Priority in multi-project chats:
+    1) explicit `[<project_id>]` tag or `/bind|/status <project_id>`
+    2) dynamic SQLite `topic_bindings` entry
+    3) static `topic_ids` / `default_thread_id` mapping
+    4) Fail-Closed (`None`, `None`, `"ambiguous_multi_project_chat"`)
+    """
+    if not chat_projects:
+        return None, None, "unbound_chat"
+    if len(chat_projects) == 1:
+        pid = chat_projects[0]
+        lane = dynamic_binding[1] if (dynamic_binding and dynamic_binding[0] == pid) else None
+        return pid, lane, "single_project_chat"
+
+    explicit = extract_explicit_project_tag(text, chat_projects)
+    if explicit is not None:
+        return explicit, None, "explicit_project_tag"
+    if dynamic_binding is not None and dynamic_binding[0] in chat_projects:
+        return dynamic_binding[0], dynamic_binding[1], "dynamic_topic_binding"
+    if thread_id is not None and thread_id in static_topic_map:
+        mapped = static_topic_map[thread_id]
+        if mapped in chat_projects:
+            return mapped, None, "static_topic_binding"
+    return None, None, "ambiguous_multi_project_chat"
 
 
 def classify_tg_user(

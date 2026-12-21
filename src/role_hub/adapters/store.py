@@ -165,6 +165,15 @@ CREATE TABLE IF NOT EXISTS managed_worktrees (
   updated_at    INTEGER NOT NULL,
   PRIMARY KEY (project_id, worktree_path)
 );
+
+CREATE TABLE IF NOT EXISTS topic_bindings (
+  tg_chat_id  INTEGER NOT NULL,
+  thread_id   INTEGER NOT NULL,
+  project_id  TEXT NOT NULL,
+  lane        TEXT NOT NULL DEFAULT 'dev-hotfix',
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (tg_chat_id, thread_id)
+);
 """
 
 
@@ -726,6 +735,7 @@ class RoleHubStore:
                 task_id: str | None = None
                 action = "PROCEED"
                 err_code: ErrorCode | None = None
+                parsed_resp: dict[str, Any] | None = None
                 inserted_new_key = False
                 try:
                     if task_spec is not None:
@@ -739,12 +749,14 @@ class RoleHubStore:
                     inserted_new_key = True
                 except sqlite3.IntegrityError:
                     row = conn.execute(
-                        "SELECT request_hash, task_id, state FROM idempotency_keys WHERE idem_key = ?",
+                        "SELECT request_hash, task_id, state, response_json FROM idempotency_keys WHERE idem_key = ?",
                         (idem_key,),
                     ).fetchone()
                     if row is not None:
                         action, err_code = evaluate_idempotency_claim(row["state"], row["request_hash"], request_hash)
                         task_id = task_id or row["task_id"]
+                        if row["response_json"]:
+                            parsed_resp = json.loads(row["response_json"])
 
                 if action == "PROCEED":
                     if not inserted_new_key:
@@ -782,7 +794,7 @@ class RoleHubStore:
                     (bot_id, update_id, now),
                 )
                 conn.execute("COMMIT")
-                return {"action": action, "error_code": err_code, "task_id": task_id}
+                return {"action": action, "error_code": err_code, "task_id": task_id, "response": parsed_resp}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1126,3 +1138,50 @@ class RoleHubStore:
             )
 
         self._call(_op)
+
+    # --- 13. Dynamic multi-project topic bindings ---
+    def upsert_topic_binding(
+        self,
+        tg_chat_id: int,
+        thread_id: int,
+        project_id: str,
+        lane: str = "dev-hotfix",
+    ) -> None:
+        def _op() -> None:
+            self._conn_or_raise().execute(
+                "INSERT INTO topic_bindings (tg_chat_id, thread_id, project_id, lane, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(tg_chat_id, thread_id) DO UPDATE SET "
+                "project_id = excluded.project_id, lane = excluded.lane, updated_at = excluded.updated_at",
+                (tg_chat_id, thread_id, project_id, lane, _now_ts()),
+            )
+
+        self._call(_op)
+
+    def get_topic_binding(self, tg_chat_id: int, thread_id: int) -> dict[str, Any] | None:
+        def _op() -> dict[str, Any] | None:
+            row = (
+                self._conn_or_raise()
+                .execute(
+                    "SELECT * FROM topic_bindings WHERE tg_chat_id = ? AND thread_id = ?",
+                    (tg_chat_id, thread_id),
+                )
+                .fetchone()
+            )
+            return dict(row) if row is not None else None
+
+        return self._call(_op)
+
+    def list_topic_bindings(self, tg_chat_id: int) -> list[dict[str, Any]]:
+        def _op() -> list[dict[str, Any]]:
+            rows = (
+                self._conn_or_raise()
+                .execute(
+                    "SELECT * FROM topic_bindings WHERE tg_chat_id = ? ORDER BY thread_id ASC",
+                    (tg_chat_id,),
+                )
+                .fetchall()
+            )
+            return [dict(row) for row in rows]
+
+        return self._call(_op)

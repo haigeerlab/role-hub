@@ -46,15 +46,14 @@ class RoleHubScheduler:
         if not health.get("ok"):
             code = health.get("error_code", "ERR_AGY_OFFLINE")
             for proj in self._dispatcher.projects.values():
-                self._dispatcher.store.enqueue_outbox(
-                    "telegram",
-                    "send_message",
-                    {
-                        "project_id": proj.project_id,
-                        "chat_id": proj.tg_chat_id,
-                        "text": f"{code}: agy 探活失败，请检查本机进程或执行 /retry、/fallback。",
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "project_id": proj.project_id,
+                    "chat_id": proj.tg_chat_id,
+                    "text": f"{code}: agy 探活失败，请检查本机进程或执行 /retry、/fallback。",
+                }
+                if proj.default_thread_id is not None:
+                    payload["thread_id"] = proj.default_thread_id
+                self._dispatcher.store.enqueue_outbox("telegram", "send_message", payload)
         return health
 
     async def tick_deploy_poll(self, proj: ProjectConfig) -> dict[str, Any] | None:
@@ -97,10 +96,13 @@ class RoleHubScheduler:
             changes_requested=changes_req,
             owner_pending=owner_pending,
         )
-        self._dispatcher.store.enqueue_outbox(
-            "telegram",
-            "send_message",
-            {"project_id": proj.project_id, "chat_id": proj.tg_chat_id, "text": card},
-        )
+        patrol_payload: dict[str, Any] = {
+            "project_id": proj.project_id,
+            "chat_id": proj.tg_chat_id,
+            "text": card,
+        }
+        if proj.default_thread_id is not None:
+            patrol_payload["thread_id"] = proj.default_thread_id
+        self._dispatcher.store.enqueue_outbox("telegram", "send_message", patrol_payload)
         self._dispatcher.store.set_last_patrol_date(proj.project_id, today)
         return True

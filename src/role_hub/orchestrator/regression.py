@@ -12,7 +12,14 @@ from role_hub.core.state_machine import should_advance_last_green_sha
 from role_hub.orchestrator.dispatcher import ProjectConfig
 
 
-def format_deploy_card(short_sha: str, prs: list[int], issues: list[int], labels: list[str]) -> str:
+def format_deploy_card(
+    short_sha: str,
+    prs: list[int],
+    issues: list[int],
+    labels: list[str],
+    *,
+    project_label: str | None = None,
+) -> str:
     """Zero-token Telegram deployment broadcast card (CONTRACTS.md 2.3)."""
     pr_str = ", ".join(f"#{p}" for p in prs) if prs else "N/A"
     iss_str = ", ".join(f"#{i}" for i in issues) if issues else "N/A"
@@ -20,8 +27,13 @@ def format_deploy_card(short_sha: str, prs: list[int], issues: list[int], labels
     mentions = ["@qa"]
     if "ui-change" in labels:
         mentions.insert(0, "@designer")
+    header = (
+        f"🚀 [{project_label}] 测试环境已就绪（{short_sha}）"
+        if project_label
+        else f"🚀 测试环境已就绪（{short_sha}）"
+    )
     return (
-        f"🚀 测试环境已就绪（{short_sha}）\n"
+        f"{header}\n"
         f"本次合入：PR {pr_str} → 关联工单：{iss_str}\n"
         f"命中标签：{lbl_str}\n"
         f"建议走查：{' '.join(mentions)}（回复后开工，未 @ 不消耗 Token）"
@@ -101,18 +113,27 @@ class RegressionCoordinator:
         if prev_timer is not None and not prev_timer.done():
             prev_timer.cancel()
 
-        card = format_deploy_card(deploy_sha[:7], prs or [], merged, labels or ["needs:qa"])
+        card = format_deploy_card(
+            deploy_sha[:7],
+            prs or [],
+            merged,
+            labels or ["needs:qa"],
+            project_label=proj.project_id if proj.default_thread_id is not None else None,
+        )
 
         async def _fire() -> None:
             await asyncio.sleep(self._debounce_sec)
             cursor = self._store.get_project_cursor(proj.project_id)
             if int(cursor["current_generation"]) != gen:
                 return
-            self._store.enqueue_outbox(
-                "telegram",
-                "send_message",
-                {"project_id": proj.project_id, "chat_id": proj.tg_chat_id, "text": card},
-            )
+            outbox_payload: dict[str, Any] = {
+                "project_id": proj.project_id,
+                "chat_id": proj.tg_chat_id,
+                "text": card,
+            }
+            if proj.default_thread_id is not None:
+                outbox_payload["thread_id"] = proj.default_thread_id
+            self._store.enqueue_outbox("telegram", "send_message", outbox_payload)
             if self._on_start_batch is not None:
                 res = self._on_start_batch(proj, deploy_sha, gen, merged)
                 if asyncio.iscoroutine(res):

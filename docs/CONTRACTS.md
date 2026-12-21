@@ -140,6 +140,11 @@ projects:
 3. **无 `@` 即挂机**：消息既不含 `@<role>` Mention 也不以受控 `/` 指令开头时，直接丢弃（0 Token）。
 4. **幂等占坑与游标推进**：严格遵循全局契约纪律第 3 条（`tg:<chat_id>:<message_id>` 同键同载荷去重/回放、同键异载荷报 `ERR_CONTRACT_INVALID`）；**先将任务可靠持久化入队，再推进 Bot 级 `tg_last_update_id`**（离线补收受限于 Telegram 平台保留窗口，消息可见性与 Topic 路由在 Day-0 `G0-3` 中实证）。
 5. **双泳道路由**：`topic_bindings` 中已显式绑定为某需求 `#ID` 的 Topic 内 `@developer` → `dev-feature`；其余新 Bug Topic 或显式 `@热修开发` → `dev-hotfix`。
+6. **单群多项目（Topic 绑定，按需启用）**：同一 `tg_chat_id` 可配置多个项目（通过可选字段 `default_thread_id` 与 `topic_ids` 做静态映射，同群静态 Topic ID 冲突启动即 Fail-Closed 报错）。运行态支持 0 Token 指令：
+   - `/projects`：列出当前群已注册项目与动态 Topic 绑定关系；
+   - `/bind <project_id> [feature|hotfix]`（仅目标项目 `owner` 可执行）：将当前 Topic 动态绑定至指定项目及默认开发泳道（写入 SQLite `topic_bindings` 表）。
+   - 多项目群消息解析优先级：显式 `[<project_id>]` 标签或 `/bind|/status <project_id>` → 动态 `topic_bindings` → 静态 `topic_ids`/`default_thread_id` → 未绑定且含 `@`/指令时 **Fail-Closed 提示绑定**（不猜测、不调 LLM；普通闲聊静默丢弃；陌生人静默返回 `ERR_AUTH_DENIED` 不泄漏项目列表）。
+   - 多项目群出站告警/播报默认落入对应项目的 `default_thread_id` 并附 `[<project_id>]` 前缀。
 
 ### 2.3 出站消息极简模板（防群刷屏）
 
