@@ -1,15 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace /ABS/PATH/TO/... with local absolute paths and prepend your ~/.local/bin (where agy lives) to PATH. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>io.haigeerlab.role-hub</string>
+  <key>WorkingDirectory</key>
+  <string>/ABS/PATH/TO/role-hub</string>
   <key>ProgramArguments</key>
   <array>
     <string>role-hubd</string>
     <string>--config</string>
-    <string>projects.yaml</string>
+    <string>/ABS/PATH/TO/.role-hub/projects.yaml</string>
+    <string>--state-dir</string>
+    <string>/ABS/PATH/TO/.role-hub</string>
+    <string>--roles-dir</string>
+    <string>/ABS/PATH/TO/role-hub/roles</string>
+    <string>--schema</string>
+    <string>/ABS/PATH/TO/role-hub/schemas/role_result.schema.json</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

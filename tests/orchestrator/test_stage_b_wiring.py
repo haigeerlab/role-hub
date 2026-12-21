@@ -256,3 +256,38 @@ class TestStageBWiring(unittest.IsolatedAsyncioTestCase):
         res = gh.check_auth()
         self.assertTrue(res["ok"])
         self.assertEqual(seen[0], ["gh", "auth", "status", "--active", "--hostname", "github.com"])
+
+    async def test_poison_pill_unbound_advance_cursor_and_failed_terminal_replay(self) -> None:
+        poison = await self.dispatcher.handle_tg_update(
+            {
+                "update_id": 9001,
+                "message": {"message_id": 1, "chat": {"id": -1001}, "forum_topic_created": {"name": "New"}},
+            }
+        )
+        self.assertFalse(poison["ok"])
+        self.assertEqual(self.store.get_tg_cursor("main-bot"), 9001)
+
+        unbound = await self.dispatcher.handle_tg_update(
+            {
+                "update_id": 9002,
+                "message": {"message_id": 2, "chat": {"id": -9999}, "from": {"id": 1}, "text": "hello"},
+            }
+        )
+        self.assertEqual(unbound["data"]["action"], "ignore")
+        self.assertEqual(self.store.get_tg_cursor("main-bot"), 9002)
+
+        from role_hub.core.models import IdemState
+        from role_hub.core.parsers import compute_request_hash
+
+        idem_key = "tg:-1001:55"
+        req_hash = compute_request_hash({"chat_id": -1001, "message_id": 55, "text": "/status"})
+        self.store.claim_idempotency_key(idem_key, req_hash)
+        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=None)
+        replay = await self.dispatcher.handle_tg_update(
+            {
+                "update_id": 9003,
+                "message": {"message_id": 55, "chat": {"id": -1001}, "from": {"id": 1}, "text": "/status"},
+            }
+        )
+        self.assertFalse(replay["ok"])
+        self.assertEqual(replay["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)

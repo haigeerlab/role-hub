@@ -716,6 +716,23 @@ class RoleHubStore:
 
         return self._call(_op)
 
+    def advance_tg_cursor(self, bot_id: str, update_id: int) -> None:
+        """Advance Bot-level TG update cursor for terminally discarded updates (poison-pill/unbound)."""
+
+        def _op() -> None:
+            conn = self._conn_or_raise()
+            now = _now_ts()
+            conn.execute(
+                "INSERT INTO tg_bot_cursors (bot_id, last_update_id, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(bot_id) DO UPDATE SET "
+                "last_update_id = MAX(tg_bot_cursors.last_update_id, excluded.last_update_id), "
+                "updated_at = excluded.updated_at",
+                (bot_id, update_id, now),
+            )
+            conn.commit()
+
+        self._call(_op)
+
     def enqueue_task_and_advance_tg_cursor(
         self,
         *,
