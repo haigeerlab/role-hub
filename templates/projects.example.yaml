@@ -10,6 +10,7 @@ projects:
     deploy_workflow: "deploy-staging.yml"
     ui_globs: ["apps/*/src/**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"]
     arch_globs: ["package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"]
+    security_globs: ["CONSTRAINTS.md", "**/*auth*", "**/*security*", "**/*secret*", ".github/workflows/**"]
     owner_tg_ids: [100000001]
     collaborator_tg_ids: [100000002]
     feature_topic_ids: []

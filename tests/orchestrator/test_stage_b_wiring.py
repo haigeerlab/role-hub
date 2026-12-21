@@ -105,7 +105,7 @@ class TestStageBWiring(unittest.IsolatedAsyncioTestCase):
         repo.mkdir()
         (repo / "CONSTRAINTS.md").write_text("# rules\n", encoding="utf-8")
         roles_dir = repo / "roles"
-        for role in ("product", "designer", "architect", "dev-hotfix", "qa"):
+        for role in ("product", "designer", "architect", "dev-hotfix", "qa", "security"):
             rdir = roles_dir / role
             rdir.mkdir(parents=True)
             (rdir / "persona.md").write_text("p\n", encoding="utf-8")

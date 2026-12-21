@@ -20,7 +20,7 @@ from role_hub.core.models import ok_envelope
 from role_hub.core.parsers import redact_secrets
 from role_hub.orchestrator.dispatcher import load_projects_config
 
-STATIC_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa")
+STATIC_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa", "security")
 REQUIRED_ROLE_FILES = ("persona.md", "contract.yaml", "tools.yaml", "check.py")
 
 

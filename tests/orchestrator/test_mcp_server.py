@@ -94,6 +94,19 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 "send",
             ),
             ("role_hub_wait", {"task_id": "tsk_1", "timeout": 30}, "wait"),
+            (
+                "role_hub_send",
+                {
+                    "project": "pilot",
+                    "issue": 4,
+                    "to": "security",
+                    "mode": "async_fire",
+                    "message": "audit auth flow",
+                    "artifacts": ["docs/SECURITY.md"],
+                    "idempotency_key": "bridge:pilot:4:sec1",
+                },
+                "send",
+            ),
         ]
         for idx, (tool_name, args, exp_action) in enumerate(cases, start=1):
             resp = await asyncio.to_thread(

@@ -14,7 +14,7 @@ from role_hub.core.parsers import redact_secrets
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "role-hub", "version": "0.1.0"}
-VALID_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa")
+VALID_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa", "security")
 VALID_MODES = ("sync_wait", "async_fire")
 
 MCP_TOOLS: list[dict[str, Any]] = [
