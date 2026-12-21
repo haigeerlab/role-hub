@@ -27,11 +27,11 @@ ARTIFACT_BEGIN = "<!-- role-hub:artifact-index:begin -->"
 ARTIFACT_END = "<!-- role-hub:artifact-index:end -->"
 _YAML_FENCE_RE = re.compile(r"```(?:yaml|yml)\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
-CHECKLIST_LINE_RE = re.compile(r"^- \[( |x)\] \[(UI|QA|ARCH|PM)-([1-9][0-9]*)\] (.+?) — (.+)$")
-CHECKLIST_ID_RE = re.compile(r"^(UI|QA|ARCH|PM)-([1-9][0-9]*)$")
+CHECKLIST_LINE_RE = re.compile(r"^- \[( |x)\] \[(UI|QA|ARCH|PM|SEC)-([1-9][0-9]*)\] (.+?) — (.+)$")
+CHECKLIST_ID_RE = re.compile(r"^(UI|QA|ARCH|PM|SEC)-([1-9][0-9]*)$")
 
 SIGNOFF_MARKER_RE = re.compile(
-    r"<!--\s*role-hub:signoff\s+role=(architect|designer|qa)\s+sha=([0-9a-f]{40})\s+status=(PASS|STALE|REVOKED)\s*-->"
+    r"<!--\s*role-hub:signoff\s+role=(architect|designer|qa|security)\s+sha=([0-9a-f]{40})\s+status=(PASS|STALE|REVOKED)\s*-->"
 )
 
 FORBIDDEN_AUTO_CLOSE_RE = re.compile(

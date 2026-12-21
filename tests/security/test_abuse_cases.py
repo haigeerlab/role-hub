@@ -100,6 +100,24 @@ class TestSecurityAbuseCases(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp["error"]["code"], ErrorCode.ERR_AUTH_DENIED.value)
         self.assertEqual(self.store.fetch_due_outbox(), [])
 
+    async def test_ab01_collaborator_security_mention_denied(self) -> None:
+        for idx, text in enumerate(("@security audit #12", "@安全 查权限", "@安全审计 检查密钥"), start=10):
+            resp = await self.dispatcher.handle_tg_update(
+                {
+                    "update_id": idx,
+                    "message": {
+                        "message_id": idx,
+                        "chat": {"id": -1001},
+                        "from": {"id": 2},
+                        "text": text,
+                    },
+                }
+            )
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"]["code"], ErrorCode.ERR_AUTH_DENIED.value)
+        self.assertEqual(self.store.fetch_due_outbox(), [])
+        self.assertEqual(self.store.count_active_tasks(), 0)
+
     def test_ab02_shell_and_sql_injection_neutralized(self) -> None:
         captured: list[list[str]] = []
         gh = GitHubAdapter(

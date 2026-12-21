@@ -54,6 +54,17 @@ from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, re
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
 
+DEFAULT_SECURITY_GLOBS = (
+    "CONSTRAINTS.md",
+    "**/*auth*",
+    "**/*auth*/**",
+    "**/*security*",
+    "**/*security*/**",
+    "**/*secret*",
+    "**/*secret*/**",
+    ".github/workflows/**",
+)
+
 
 @dataclass(frozen=True)
 class ProjectConfig:
@@ -67,6 +78,7 @@ class ProjectConfig:
     deploy_workflow: str = "deploy-staging.yml"
     ui_globs: tuple[str, ...] = ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md")
     arch_globs: tuple[str, ...] = ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md")
+    security_globs: tuple[str, ...] = DEFAULT_SECURITY_GLOBS
     owner_tg_ids: frozenset[int] = field(default_factory=frozenset)
     collaborator_tg_ids: frozenset[int] = field(default_factory=frozenset)
     feature_topic_ids: frozenset[int] = field(default_factory=frozenset)
@@ -111,6 +123,7 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             arch_globs=tuple(
                 entry.get("arch_globs", ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"))
             ),
+            security_globs=tuple(entry.get("security_globs", DEFAULT_SECURITY_GLOBS)),
             owner_tg_ids=frozenset(int(x) for x in entry.get("owner_tg_ids", ())),
             collaborator_tg_ids=frozenset(int(x) for x in entry.get("collaborator_tg_ids", ())),
             feature_topic_ids=frozenset(int(x) for x in entry.get("feature_topic_ids", ())),
@@ -630,7 +643,12 @@ class RoleHubDispatcher:
         if cmd == "/approve":
             if args and args[0].lstrip("#").isdigit():
                 issue_id = int(args[0].lstrip("#"))
-                for pair in ("designer:developer", "qa:developer", "architect:developer"):
+                for pair in (
+                    "designer:developer",
+                    "qa:developer",
+                    "architect:developer",
+                    "security:developer",
+                ):
                     self.store.save_circuit(proj.project_id, issue_id, pair, 0, False, "owner approved")
             return ok_envelope({"approved": True, "args": list(args)}).to_dict()
         if cmd == "/deployed":
@@ -685,7 +703,11 @@ class RoleHubDispatcher:
                 {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "reason": "override_close"},
             )
             if decision.create_followup_issue:
-                carry = [lb for lb in decision.followup_labels if lb in ("ui-change", "needs:arch")]
+                carry = [
+                    lb
+                    for lb in decision.followup_labels
+                    if lb in ("ui-change", "needs:arch", "needs:security")
+                ]
                 carry_str = ", ".join(carry) if carry else "N/A"
                 self.store.enqueue_outbox(
                     "github",
@@ -809,6 +831,7 @@ class RoleHubDispatcher:
             changed,
             proj.ui_globs,
             proj.arch_globs,
+            security_globs=proj.security_globs,
             has_issue_code_change=bool(changed),
         )
         for role_id in invalidated:
@@ -1201,7 +1224,7 @@ class RoleHubDispatcher:
                                 diff_file = res_file / "test.diff"
                                 diff_file.write_text(diff_text, encoding="utf-8")
                                 cmd_args.extend(["--diff", str(diff_file)])
-                        elif role_id == RoleId.ARCHITECT.value:
+                        elif role_id in (RoleId.ARCHITECT.value, RoleId.SECURITY.value):
                             cf_file = res_file / "changed_files.txt"
                             cf_file.write_text("\n".join(changed_files or []), encoding="utf-8")
                             cmd_args.extend(["--changed-files", str(cf_file)])
@@ -1276,7 +1299,7 @@ class RoleHubDispatcher:
             # Persist trusted signoff & outbox event atomically when granted (only signoff-bearing roles)
             if (
                 parsed_res.signoff_action == SignoffAction.GRANT
-                and role_id in (RoleId.ARCHITECT.value, RoleId.DESIGNER.value, RoleId.QA.value)
+                and role_id in ROLE_SIGNOFF_LABELS
                 and parsed_res.status.value == "PASS"
                 and deploy_sha
             ):

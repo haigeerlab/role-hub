@@ -15,6 +15,7 @@ def format_daily_patrol_card(
     qa_pending: list[int],
     changes_requested: list[int],
     owner_pending: list[int],
+    security_pending: list[int] | None = None,
 ) -> str:
     def _fmt(ids: list[int]) -> str:
         return ", ".join(f"#{i}" for i in ids) if ids else "无"
@@ -22,6 +23,7 @@ def format_daily_patrol_card(
     return (
         "📋 每日工单巡检（0 Token）\n"
         f"待设计走查：{_fmt(design_pending)}\n"
+        f"待安全审计：{_fmt(security_pending or [])}\n"
         f"待测试回归：{_fmt(qa_pending)}\n"
         f"待修复打回：{_fmt(changes_requested)}\n"
         f"待你拍板 / 熔断：{_fmt(owner_pending)}"
@@ -75,6 +77,7 @@ class RoleHubScheduler:
             return False
         issues = await self._dispatcher.github.alist_issues(proj.repo, state="open")
         design_pending: list[int] = []
+        security_pending: list[int] = []
         qa_pending: list[int] = []
         changes_req: list[int] = []
         owner_pending: list[int] = []
@@ -86,12 +89,15 @@ class RoleHubScheduler:
             if "stage:in-staging" in labels:
                 if "ui-change" in labels and "signoff:design" not in labels:
                     design_pending.append(num)
+                if "needs:security" in labels and "signoff:security" not in labels:
+                    security_pending.append(num)
                 if "needs:qa" in labels and "signoff:qa" not in labels:
                     qa_pending.append(num)
             if "priority:p0" in labels:
                 owner_pending.append(num)
         card = format_daily_patrol_card(
             design_pending=design_pending,
+            security_pending=security_pending,
             qa_pending=qa_pending,
             changes_requested=changes_req,
             owner_pending=owner_pending,

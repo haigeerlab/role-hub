@@ -1,0 +1,13 @@
+schemaVersion: 1
+role_id: "security"
+display_name: "安全审计"
+required_labels_any: ["needs:security"]
+inputs:
+  - "artifact-index.prd"
+  - "artifact-index.adr"
+  - "artifact-index.openapi"
+outputs: []
+allowed_write_labels: ["signoff:security", "stage:changes-requested"]
+forbidden_actions: ["close_issue", "edit_business_code", "merge_pr"]
+checklist_prefix: "SEC"
+pre_submit_check: "roles/security/check.py"

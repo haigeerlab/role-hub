@@ -25,6 +25,8 @@ def format_deploy_card(
     iss_str = ", ".join(f"#{i}" for i in issues) if issues else "N/A"
     lbl_str = ", ".join(sorted(set(labels))) if labels else "needs:qa"
     mentions = ["@qa"]
+    if "needs:security" in labels:
+        mentions.insert(0, "@security")
     if "ui-change" in labels:
         mentions.insert(0, "@designer")
     header = (

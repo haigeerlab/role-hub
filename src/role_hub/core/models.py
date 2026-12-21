@@ -18,6 +18,7 @@ class RoleId(str, Enum):
     DEV_FEATURE = "dev-feature"
     DEV_HOTFIX = "dev-hotfix"
     QA = "qa"
+    SECURITY = "security"
 
 
 HEADLESS_ROLES = frozenset(
@@ -27,6 +28,7 @@ HEADLESS_ROLES = frozenset(
         RoleId.ARCHITECT.value,
         RoleId.DEV_HOTFIX.value,
         RoleId.QA.value,
+        RoleId.SECURITY.value,
     }
 )
 
@@ -134,12 +136,14 @@ ROLE_DISPLAY_NAMES: dict[str, str] = {
     RoleId.DEV_FEATURE.value: "主开发",
     RoleId.DEV_HOTFIX.value: "热修值班",
     RoleId.QA.value: "测试",
+    RoleId.SECURITY.value: "安全审计",
 }
 
 ROLE_SIGNOFF_LABELS: dict[str, str] = {
     RoleId.ARCHITECT.value: "signoff:arch",
     RoleId.DESIGNER.value: "signoff:design",
     RoleId.QA.value: "signoff:qa",
+    RoleId.SECURITY.value: "signoff:security",
 }
 
 ROLE_CHECKLIST_PREFIXES: dict[str, str] = {
@@ -147,6 +151,7 @@ ROLE_CHECKLIST_PREFIXES: dict[str, str] = {
     RoleId.DESIGNER.value: "UI",
     RoleId.ARCHITECT.value: "ARCH",
     RoleId.QA.value: "QA",
+    RoleId.SECURITY.value: "SEC",
 }
 
 ROLE_RESULT_JSON_SCHEMA: dict[str, Any] = {
@@ -173,7 +178,7 @@ ROLE_RESULT_JSON_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "required": ["id", "checked", "text"],
                 "properties": {
-                    "id": {"type": "string", "pattern": "^(UI|QA|ARCH|PM)-[1-9][0-9]*$"},
+                    "id": {"type": "string", "pattern": "^(UI|QA|ARCH|PM|SEC)-[1-9][0-9]*$"},
                     "checked": {"type": "boolean"},
                     "text": {"type": "string"},
                 },

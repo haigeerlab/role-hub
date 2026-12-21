@@ -1,0 +1,12 @@
+schemaVersion: 1
+role_id: "security"
+agy_mode: "plan"
+sandbox: true
+model_tier: "flagship_reasoning"
+effort: "high"
+timeout_sec: 300
+max_turns_before_restart: 12
+allow_kb_ask: true
+ignore_global_eng_rules: false
+allowed_mcp: []
+allowed_cli: ["gh", "git", "arch-harness", "kb", "delegate"]

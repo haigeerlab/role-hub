@@ -12,7 +12,7 @@
   ],
   "properties": {
     "schemaVersion": { "type": "integer", "const": 1 },
-    "role": { "type": "string", "enum": ["architect", "designer", "dev-hotfix", "product", "qa"] },
+    "role": { "type": "string", "enum": ["architect", "designer", "dev-hotfix", "product", "qa", "security"] },
     "status": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "STALE", "SKIPPED"] },
     "summary": { "type": "string", "maxLength": 400 },
     "artifacts": { "type": "array", "items": { "type": "string" } },
@@ -22,7 +22,7 @@
         "type": "object",
         "required": ["id", "checked", "text"],
         "properties": {
-          "id": { "type": "string", "pattern": "^(UI|QA|ARCH|PM)-[1-9][0-9]*$" },
+          "id": { "type": "string", "pattern": "^(UI|QA|ARCH|PM|SEC)-[1-9][0-9]*$" },
           "checked": { "type": "boolean" },
           "text": { "type": "string" }
         },

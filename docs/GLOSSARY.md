@@ -40,7 +40,7 @@
 | `dev-hotfix` | 内部泳道 | 热修值班（后台） | 后台按需冷启短命 Worker + 干净 `main` Worktree | V1 启用 |
 | `qa` | 顶层角色 | 测试 | 提前写验收矩阵 + 合后测试环境回归 + **唯一终审关单人** | V1 启用 |
 | `devops` | 预留角色槽位 | 运维 | CI/部署/监控与基础设施维护 | V2 预留 |
-| `security` | 预留角色槽位 | 安全审计 | 专项安全评审与合规检查 | V2 预留 |
+| `security` | 顶层角色 | 安全审计 | 只读专项安全评审与合规检查（`needs:security` 触发） | V2 启用 |
 
 ---
 
@@ -64,6 +64,7 @@
 | `needs:qa` | **所有工单必带**；决定最终必须经 `qa` 回归并关单 | 建单默认自动打 |
 | `ui-change` | 涉及前端页面、交互、视觉或 Design Token 改动；触发 `designer` 出稿与部署后 UI 走查 | `owner` / `product` / `designer` |
 | `needs:arch` | 涉及 API/数据模型变更、跨端共用组件、重依赖、鉴权/状态机/核心性能链路；触发 `architect` 出契约与审 PR | `owner` / `product` / `architect` / 网关 Diff 预检 |
+| `needs:security` | 涉及鉴权、隔离、权限、用户输入、路径/命令执行、密钥或工作流安全边界；触发 `security` 只读安全审计 | `owner` / `product` / `architect` |
 | `priority:p0` | 线上紧急故障；允许 `dev-hotfix` 在同文件冲突时按高优合入并提醒 `dev-feature` `rebase` | 仅 `owner` |
 
 ### 3.3 流程阶段标签
@@ -73,13 +74,14 @@
 | `stage:prep` | 需求/原型/设计/架构/用例准备中 | 网关 / `product` |
 | `stage:in-dev` | 已进入 `dev-feature` 或 `dev-hotfix` 编码 | 网关 |
 | `stage:in-staging` | PR 已合入测试分支并部署测试环境完成，待回归/走查 | 网关（部署成功后自动） |
-| `stage:changes-requested` | 存在未勾选的 `[UI-N]` 或 `[QA-N]` 问题清单，待开发修复 | `designer` / `qa` |
+| `stage:changes-requested` | 存在未勾选的 `[UI-N]`、`[QA-N]` 或 `[SEC-N]` 问题清单，待开发修复 | `designer` / `qa` / `security` |
 
 ### 3.4 角色签收标签（前置齐备后 `qa` 方可关单）
 
 | 标签名 | 含义 | 唯一写入者 | 失效条件 |
 | :--- | :--- | :--- | :--- |
 | `signoff:arch` | 架构契约与 PR 代码审查通过 | `architect` | 后续新推提交改动架构/契约/依赖边界时自动撤销 |
+| `signoff:security` | 专项安全审计与红线检查全部 `[SEC-N]` 通过 | `security` | 后续新推提交改动 `security_globs` 命中文件时自动撤销 |
 | `signoff:design` | 测试环境 UI 视觉走查全部 `[UI-N]` 通过 | `designer` | 后续新推提交改动前端 UI/样式/Token 文件时自动撤销 |
 | `signoff:qa` | 测试环境回归全部通过（且 3 步假阳性自查通过） | `qa` | 回归未通过或有新代码合入当前工单时不可复用 |
 
@@ -134,6 +136,7 @@
 | `[QA-N]` | `qa` | 功能回归失败、边界异常、Console/Network 报错 |
 | `[ARCH-N]` | `architect` | 越层依赖、契约违背、安全/性能红线阻塞项 |
 | `[PM-N]` | `product` | 与 PRD 验收标准不符的业务逻辑缺失 |
+| `[SEC-N]` | `security` | 鉴权/隔离越界、注入/逃逸风险、明文密钥/本机路径泄露与安全合规阻断项 |
 
 ### 5.2 统一结果状态枚举
 

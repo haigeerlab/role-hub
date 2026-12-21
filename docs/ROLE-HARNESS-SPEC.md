@@ -135,7 +135,7 @@
 
 ---
 
-## 五、轻量护栏包 4 & 5：`roles/product/` 与 `roles/dev-hotfix/`
+## 五、轻量护栏包 4–6：`roles/product/`、`roles/dev-hotfix/` 与 `roles/security/`
 
 ### 5.1 `roles/product/`（产品）
 
@@ -152,11 +152,22 @@
   3. 禁止 `signoff:*` 写入与 `close_issue`。
 - **配置要点**：`agy_mode: "accept-edits"`、`sandbox: true`、`model_tier: "balanced_coding"`、`effort: "medium"`（复杂故障升 `high`）、`timeout_sec: 600`。
 
+### 5.3 `roles/security/`（专项安全审计 · 只读把关）
+
+- **职责与触发**：仅在命中 `needs:security` 时介入，聚焦鉴权、隔离、权限、用户输入、路径/命令执行、密钥与工作流安全边界，严格只读。
+- **`roles/security/check.py` 门禁**：
+  1. 严禁 `signoffAction == "REQUEST_CLOSE"`；
+  2. `checklistItems` ID 必须匹配 `^SEC-[1-9][0-9]*$`，且 `GRANT` 时不得存在未勾选项；
+  3. `changed_files` 仅允许只读文档路径（复用 `architect/check.py` 同款严格前缀/后缀/traversal 防护，禁止修改业务代码、`.github/`、`.harness/`、`src/`、`roles/`）；
+  4. 严禁 `summary`、`ownerReason`、`checklistItems[].text` 包含明文密钥/Token 或本机绝对路径（`/Users/...`、`/home/...`、TG/GH/API Token、Bearer、PEM 私钥），且报错输出严禁回显命中明文；
+  5. `GRANT` 时必须满足 `status == "PASS"`。
+- **配置要点**：`agy_mode: "plan"`（只读）、`sandbox: true`、`model_tier: "flagship_reasoning"`、`effort: "high"`、`timeout_sec: 300`、`allowed_write_labels: ["signoff:security", "stage:changes-requested"]`。
+
 ---
 
 ## 六、新角色 4 步扩展指南（V1 静态注册，V2 热加载）
 
-**V1 减法策略**：启动时按固定 5 角色注册表静态加载 `roles/<role_id>/` 并经 `role-hub doctor` 校验（避免 V1 引入动态热加载复杂度）；待 V2 确需新增 `devops` 或 `security` 时，按以下 4 步扩展：
+**V1 减法策略**：启动时按静态注册表加载 `roles/<role_id>/` 并经 `role-hub doctor` 校验（避免引入动态热加载复杂度；`security` 护栏包已按下列 4 步启用，登记 `needs:security` / `signoff:security` 与 `[SEC-N]`）；后续新增 `devops` 等角色时，继续按以下 4 步扩展：
 
 1. **新建声明式目录**：复制 `roles/architect/` 为 `roles/<new_role>/`，填写 `persona.md`、`contract.yaml`、`tools.yaml` 与 `check.py`。
 2. **配置发声身份**：默认复用主 Bot + 角色显示名前缀（或按需在 `@BotFather` 创建专属 Bot，Token 仅存环境变量/钥匙串）。

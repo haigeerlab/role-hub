@@ -6,8 +6,13 @@ import unittest
 from typing import Any
 
 from role_hub.core.models import (
+    HEADLESS_ROLES,
+    ROLE_CHECKLIST_PREFIXES,
+    ROLE_DISPLAY_NAMES,
+    ROLE_SIGNOFF_LABELS,
     ErrorCode,
     ResultStatus,
+    RoleId,
     SignoffAction,
     error_envelope,
     ok_envelope,
@@ -110,19 +115,58 @@ class TestModelsAndParsers(unittest.TestCase):
             self.assertIsNone(parsed)
             self.assertEqual(err_code, ErrorCode.ERR_CONTRACT_INVALID)
 
+    def test_security_role_constants_and_schema(self) -> None:
+        self.assertEqual(RoleId.SECURITY.value, "security")
+        self.assertIn("security", HEADLESS_ROLES)
+        self.assertEqual(ROLE_DISPLAY_NAMES["security"], "安全审计")
+        self.assertEqual(ROLE_SIGNOFF_LABELS["security"], "signoff:security")
+        self.assertEqual(ROLE_CHECKLIST_PREFIXES["security"], "SEC")
+
+        sec_ok = {
+            "schemaVersion": 1,
+            "role": "security",
+            "status": "PASS",
+            "summary": "security audit passed",
+            "artifacts": ["docs/reqs/1/05-security.md"],
+            "checklistItems": [{"id": "SEC-1", "checked": True, "text": "Auth — ok"}],
+            "signoffAction": "GRANT",
+            "headSha": VALID_SHA,
+            "needsOwner": False,
+            "ownerReason": None,
+        }
+        res, err, msg = validate_role_result(sec_ok)
+        self.assertIsNone(err, msg)
+        assert res is not None
+        self.assertEqual(res.role, "security")
+        self.assertEqual(res.checklist_items[0].item_id, "SEC-1")
+        self.assertEqual(res.checklist_items[0].prefix, "SEC")
+
+        sec_zero = dict(sec_ok, checklistItems=[{"id": "SEC-0", "checked": True, "text": "bad"}])
+        self.assertEqual(validate_role_result(sec_zero)[1], ErrorCode.ERR_CONTRACT_INVALID)
+
     def test_checklists_signoff_marker_and_refs(self) -> None:
-        text = "- [ ] [UI-1] Header — wrong spacing\n- [x] [QA-2] Export — button works\n- [ ] bad line\n"
+        text = (
+            "- [ ] [UI-1] Header — wrong spacing\n"
+            "- [x] [QA-2] Export — button works\n"
+            "- [ ] [SEC-3] Auth — missing rate limit\n"
+            "- [x] [SEC-0] Auth — invalid zero id\n"
+            "- [ ] bad line\n"
+        )
         items = parse_checklist_lines(text)
-        self.assertEqual(len(items), 2)
+        self.assertEqual(len(items), 3)
         self.assertEqual(items[0].item_id, "UI-1")
         self.assertFalse(items[0].checked)
         self.assertEqual(items[1].item_id, "QA-2")
         self.assertTrue(items[1].checked)
+        self.assertEqual(items[2].item_id, "SEC-3")
+        self.assertFalse(items[2].checked)
         none_val: Any = None
         self.assertEqual(parse_checklist_lines(none_val), [])
 
         marker = format_signoff_marker("designer", VALID_SHA, "PASS")
         self.assertEqual(parse_signoff_marker(marker), {"role": "designer", "sha": VALID_SHA, "status": "PASS"})
+        sec_marker = format_signoff_marker("security", VALID_SHA, "PASS")
+        self.assertEqual(parse_signoff_marker(sec_marker), {"role": "security", "sha": VALID_SHA, "status": "PASS"})
         self.assertIsNone(parse_signoff_marker("plain text"))
         self.assertIsNone(parse_signoff_marker(none_val))
 

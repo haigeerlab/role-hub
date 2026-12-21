@@ -32,6 +32,9 @@ MENTION_ALIASES: dict[str, tuple[str, str | None]] = {
     "@开发": (RoleId.DEVELOPER.value, None),
     "@热修开发": (RoleId.DEV_HOTFIX.value, RoleId.DEV_HOTFIX.value),
     "@hotfix": (RoleId.DEV_HOTFIX.value, RoleId.DEV_HOTFIX.value),
+    "@security": (RoleId.SECURITY.value, None),
+    "@安全": (RoleId.SECURITY.value, None),
+    "@安全审计": (RoleId.SECURITY.value, None),
 }
 
 _MENTION_RE = re.compile(r"@[\w\u4e00-\u9fff-]+")
@@ -176,6 +179,7 @@ def parse_tg_intent(
             RoleId.ARCHITECT.value,
             RoleId.DESIGNER.value,
             RoleId.PRODUCT.value,
+            RoleId.SECURITY.value,
         ):
             return RouteDecision(
                 action="auth_denied",
