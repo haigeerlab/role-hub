@@ -1,0 +1,47 @@
+name: Feature Request
+description: Standard role-hub feature issue with artifact index block
+labels: ["type:feature", "needs:qa", "stage:prep"]
+body:
+  - type: textarea
+    id: artifact-index
+    attributes:
+      label: Artifact Index
+      value: |
+        <!-- role-hub:artifact-index:begin -->
+        ```yaml
+        schemaVersion: 1
+        prd: "N/A"
+        prototype: "N/A"
+        design_canvas: "N/A"
+        design_doc: "N/A"
+        tokens: "N/A"
+        adr: "N/A"
+        openapi: "N/A"
+        test_plan: "N/A"
+        test_routes: []
+        test_ids: []
+        prs: []
+        ```
+        <!-- role-hub:artifact-index:end -->
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Non-Goals
+      placeholder: State objective and explicit non-goals.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Routing Flags
+      options:
+        - label: Involves UI / visual / Token changes (`ui-change`)
+        - label: Involves API / schema / shared boundary / heavy dep (`needs:arch`)
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria (Given-When-Then)
+    validations:
+      required: true

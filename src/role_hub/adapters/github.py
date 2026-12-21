@@ -1,0 +1,172 @@
+"""GitHub CLI adapter with strict argv-list execution and --body-file safety (C06, AB-02)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from role_hub.core.parsers import redact_secrets
+
+RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _default_runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        shell=False,
+        check=False,
+    )
+
+
+class GitHubAdapter:
+    """Thin gh CLI wrapper separating read-only queries from gateway-authorized mutations."""
+
+    def __init__(self, *, gh_bin: str = "gh", runner: RunnerFn | None = None) -> None:
+        self._gh_bin = gh_bin
+        self._runner = runner or _default_runner
+
+    def _run(self, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        argv = [self._gh_bin, *args]
+        proc = self._runner(argv, timeout)
+        if proc.returncode != 0:
+            err = redact_secrets((proc.stderr or proc.stdout or "").strip())
+            raise RuntimeError(f"gh command failed (rc={proc.returncode}): {err}")
+        return proc
+
+    def _write_temp_body(self, body: str) -> Path:
+        fd, raw_path = tempfile.mkstemp(prefix="role-hub-gh-body-", suffix=".md")
+        path = Path(raw_path)
+        try:
+            os.chmod(path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return path
+
+    # --- Read-only operations ---
+    def check_auth(self) -> dict[str, Any]:
+        proc = self._runner([self._gh_bin, "auth", "status"], 10.0)
+        return {
+            "ok": proc.returncode == 0,
+            "summary": redact_secrets((proc.stdout or proc.stderr or "").strip()[:240]),
+        }
+
+    def get_issue(self, repo: str, issue_id: int) -> dict[str, Any]:
+        proc = self._run(["issue", "view", str(issue_id), "--repo", repo, "--json", "number,title,body,state,labels"])
+        return json.loads(proc.stdout)
+
+    async def aget_issue(self, repo: str, issue_id: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_issue, repo, issue_id)
+
+    def list_issues(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+        proc = self._run(
+            [
+                "issue",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                state,
+                "--limit",
+                str(limit),
+                "--json",
+                "number,title,state,labels",
+            ]
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, list) else []
+
+    async def alist_issues(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_issues, repo, state=state, limit=limit)
+
+    def list_deploy_runs(self, repo: str, workflow: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        proc = self._run(
+            [
+                "run",
+                "list",
+                "--repo",
+                repo,
+                "--workflow",
+                workflow,
+                "--limit",
+                str(limit),
+                "--json",
+                "databaseId,headSha,status,conclusion,createdAt,updatedAt",
+            ]
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, list) else []
+
+    async def alist_deploy_runs(self, repo: str, workflow: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_deploy_runs, repo, workflow, limit=limit)
+
+    # --- Gateway-authorized write operations (--body-file prevents command injection) ---
+    def comment_issue(self, repo: str, issue_id: int, body: str) -> None:
+        body_path = self._write_temp_body(body)
+        try:
+            self._run(["issue", "comment", str(issue_id), "--repo", repo, "--body-file", str(body_path)])
+        finally:
+            body_path.unlink(missing_ok=True)
+
+    async def acomment_issue(self, repo: str, issue_id: int, body: str) -> None:
+        await asyncio.to_thread(self.comment_issue, repo, issue_id, body)
+
+    def create_issue(self, repo: str, title: str, body: str, labels: list[str] | tuple[str, ...] = ()) -> str:
+        body_path = self._write_temp_body(body)
+        try:
+            args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", str(body_path)]
+            for lbl in labels:
+                args.extend(["--label", lbl])
+            proc = self._run(args)
+            return proc.stdout.strip()
+        finally:
+            body_path.unlink(missing_ok=True)
+
+    async def acreate_issue(self, repo: str, title: str, body: str, labels: list[str] | tuple[str, ...] = ()) -> str:
+        return await asyncio.to_thread(self.create_issue, repo, title, body, labels)
+
+    def add_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
+        if not labels:
+            return
+        args = ["issue", "edit", str(issue_id), "--repo", repo]
+        for lbl in labels:
+            args.extend(["--add-label", lbl])
+        self._run(args)
+
+    async def aadd_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
+        await asyncio.to_thread(self.add_labels, repo, issue_id, labels)
+
+    def remove_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
+        if not labels:
+            return
+        args = ["issue", "edit", str(issue_id), "--repo", repo]
+        for lbl in labels:
+            args.extend(["--remove-label", lbl])
+        self._run(args)
+
+    async def aremove_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
+        await asyncio.to_thread(self.remove_labels, repo, issue_id, labels)
+
+    def close_issue(self, repo: str, issue_id: int) -> None:
+        self._run(["issue", "close", str(issue_id), "--repo", repo])
+
+    async def aclose_issue(self, repo: str, issue_id: int) -> None:
+        await asyncio.to_thread(self.close_issue, repo, issue_id)
+
+    def reopen_issue(self, repo: str, issue_id: int) -> None:
+        self._run(["issue", "reopen", str(issue_id), "--repo", repo])
+
+    async def areopen_issue(self, repo: str, issue_id: int) -> None:
+        await asyncio.to_thread(self.reopen_issue, repo, issue_id)

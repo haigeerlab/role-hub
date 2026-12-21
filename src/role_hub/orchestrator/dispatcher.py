@@ -1,0 +1,821 @@
+"""Unified event dispatcher enforcing 5 hard guards, /pause, outbox, and closure guard."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from role_hub.adapters.agy_runner import AgyRunner
+from role_hub.adapters.git_worktree import (
+    cleanup_sandbox_dir,
+    create_sandbox_dir,
+    get_dirty_files,
+)
+from role_hub.adapters.github import GitHubAdapter
+from role_hub.adapters.memos import append_conflict_memo
+from role_hub.adapters.store import RoleHubStore
+from role_hub.adapters.telegram import TelegramAdapter
+from role_hub.core.circuit import evaluate_circuit_event, evaluate_session_rotation
+from role_hub.core.models import (
+    CloseReason,
+    ErrorCode,
+    IdemState,
+    IssueSnapshot,
+    RoleId,
+    SignoffAction,
+    SignoffRecord,
+    SignoffStatus,
+    TaskStatus,
+    TransitionEvent,
+    error_envelope,
+    ok_envelope,
+)
+from role_hub.core.parsers import (
+    compute_request_hash,
+    format_signoff_marker,
+    redact_secrets,
+    validate_role_result,
+    validate_tg_update,
+)
+from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent
+from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    project_id: str
+    tg_chat_id: int
+    repo: str
+    local_path: str
+    worktree_root: str
+    staging_branch: str = "main"
+    staging_url: str = ""
+    deploy_workflow: str = "deploy-staging.yml"
+    ui_globs: tuple[str, ...] = ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md")
+    arch_globs: tuple[str, ...] = ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md")
+    owner_tg_ids: frozenset[int] = field(default_factory=frozenset)
+    collaborator_tg_ids: frozenset[int] = field(default_factory=frozenset)
+    feature_topic_ids: frozenset[int] = field(default_factory=frozenset)
+
+
+def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
+    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schemaVersion") != 1:
+        raise ValueError("projects.yaml must have schemaVersion: 1")
+    items = raw.get("projects")
+    if not isinstance(items, list):
+        raise ValueError("projects.yaml missing 'projects' list")
+    out: dict[str, ProjectConfig] = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        pid = str(entry["project_id"])
+        out[pid] = ProjectConfig(
+            project_id=pid,
+            tg_chat_id=int(entry["tg_chat_id"]),
+            repo=str(entry["repo"]),
+            local_path=str(entry["local_path"]),
+            worktree_root=str(entry["worktree_root"]),
+            staging_branch=str(entry.get("staging_branch", "main")),
+            staging_url=str(entry.get("staging_url", "")),
+            deploy_workflow=str(entry.get("deploy_workflow", "deploy-staging.yml")),
+            ui_globs=tuple(entry.get("ui_globs", ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"))),
+            arch_globs=tuple(
+                entry.get("arch_globs", ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"))
+            ),
+            owner_tg_ids=frozenset(int(x) for x in entry.get("owner_tg_ids", ())),
+            collaborator_tg_ids=frozenset(int(x) for x in entry.get("collaborator_tg_ids", ())),
+            feature_topic_ids=frozenset(int(x) for x in entry.get("feature_topic_ids", ())),
+        )
+    return out
+
+
+def assemble_role_prompt(
+    *,
+    persona_text: str,
+    constraints_text: str,
+    artifact_index_yaml: str,
+    trigger_message: str,
+    contract_summary: str,
+    issue_id: int,
+    deploy_sha: str | None = None,
+) -> str:
+    """Deterministic 4-segment prompt assembly (never dumps full chat history)."""
+    sha_line = f"Target SHA: {deploy_sha}\n" if deploy_sha else ""
+    return (
+        "## 1. Immutable DNA\n"
+        f"{persona_text.strip()}\n\n"
+        f"{constraints_text.strip()}\n\n"
+        "## 2. Structured Task Payload\n"
+        f"Issue: #{issue_id}\n{sha_line}"
+        f"Artifact Index:\n{artifact_index_yaml.strip()}\n\n"
+        f"Trigger:\n{trigger_message.strip()}\n\n"
+        "## 3. Contract & Output Schema\n"
+        f"{contract_summary.strip()}\n"
+        "Return strict JSON matching role_result.schema.json.\n\n"
+        "## 4. On-Demand Experience\n"
+        "Query kb:ask only when uncertain about historical decisions or past pitfalls.\n"
+    )
+
+
+class RoleHubDispatcher:
+    """Single orchestration core handling TG, IPC, deploy events, and outbox delivery."""
+
+    def __init__(
+        self,
+        *,
+        store: RoleHubStore,
+        projects: dict[str, ProjectConfig],
+        telegram: TelegramAdapter,
+        github: GitHubAdapter,
+        agy_runner: AgyRunner,
+        roles_dir: str | Path,
+        sandbox_root: str | Path,
+        schema_path: str | Path,
+        bot_id: str = "main-bot",
+        max_concurrency: int = 2,
+        memos_root: str | Path | None = None,
+        check_runner: Callable[[Path, Path, Path], subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
+        self.store = store
+        self.projects = projects
+        self.telegram = telegram
+        self.github = github
+        self.agy_runner = agy_runner
+        self.roles_dir = Path(roles_dir)
+        self.sandbox_root = Path(sandbox_root)
+        self.schema_path = Path(schema_path)
+        self.bot_id = bot_id
+        self.max_concurrency = max(1, min(3, int(max_concurrency)))
+        self._semaphore = asyncio.Semaphore(self.max_concurrency)
+        self._memos_root = memos_root
+        self._check_runner = check_runner
+        self.paused = False
+        self.last_agy_health: dict[str, Any] = {"ok": True, "error_code": None, "checked_at": 0}
+        self._task_events: dict[str, asyncio.Event] = {}
+        self._workspace_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._audit_log: list[dict[str, Any]] = []
+
+    def _audit(self, event: str, **details: Any) -> None:
+        safe = {k: redact_secrets(str(v)) if isinstance(v, str) else v for k, v in details.items()}
+        self._audit_log.append({"ts": int(time.time()), "event": event, **safe})
+
+    def get_audit_log(self) -> list[dict[str, Any]]:
+        return list(self._audit_log)
+
+    def _project_for_chat(self, chat_id: int) -> ProjectConfig | None:
+        for proj in self.projects.values():
+            if proj.tg_chat_id == chat_id:
+                return proj
+        return None
+
+    def _get_workspace_lock(self, project_id: str, workspace_path: str) -> asyncio.Lock:
+        key = (project_id, workspace_path)
+        lock = self._workspace_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._workspace_locks[key] = lock
+        return lock
+
+    def _get_task_event(self, task_id: str) -> asyncio.Event:
+        evt = self._task_events.get(task_id)
+        if evt is None:
+            evt = asyncio.Event()
+            self._task_events[task_id] = evt
+        return evt
+
+    def _enqueue_tg_alert(self, proj: ProjectConfig, text: str, *, thread_id: int | None = None) -> int:
+        payload: dict[str, Any] = {
+            "project_id": proj.project_id,
+            "chat_id": proj.tg_chat_id,
+            "text": redact_secrets(text),
+        }
+        if thread_id is not None:
+            payload["thread_id"] = thread_id
+        return self.store.enqueue_outbox("telegram", "send_message", payload)
+
+    # --- Guarded TG update ingestion ---
+    async def handle_tg_update(self, raw_update: Any) -> dict[str, Any]:
+        """Process one Telegram Update through Guards 1..5."""
+        # Guard 1: Fail-Closed schema validation
+        parsed, err_code, err_msg = validate_tg_update(raw_update)
+        if err_code is not None or parsed is None:
+            self._audit("tg_invalid", code=err_code.value if err_code else "ERR_CONTRACT_INVALID", detail=err_msg)
+            return error_envelope(err_code or ErrorCode.ERR_CONTRACT_INVALID, err_msg or "invalid update").to_dict()
+
+        proj = self._project_for_chat(parsed["chat_id"])
+        if proj is None:
+            return ok_envelope({"action": "ignore", "reason": "unbound chat"}).to_dict()
+
+        # Guard 2: Action-level authorization & mention routing
+        route = parse_tg_intent(
+            from_id=parsed["from_id"],
+            from_is_bot=parsed["from_is_bot"],
+            text=parsed["text"],
+            thread_id=parsed["thread_id"],
+            owner_tg_ids=proj.owner_tg_ids,
+            collaborator_tg_ids=proj.collaborator_tg_ids,
+            feature_topic_ids=proj.feature_topic_ids,
+        )
+        idem_key = f"tg:{parsed['chat_id']}:{parsed['message_id']}"
+        req_hash = compute_request_hash(
+            {"chat_id": parsed["chat_id"], "message_id": parsed["message_id"], "text": parsed["text"]}
+        )
+
+        if route.action == "auth_denied":
+            self._audit("auth_denied", project=proj.project_id, user=parsed["from_id"], reason=route.reason)
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id,
+                update_id=parsed["update_id"],
+                idem_key=idem_key,
+                request_hash=req_hash,
+                task_spec=None,
+            )
+            self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+            return error_envelope(ErrorCode.ERR_AUTH_DENIED, route.reason).to_dict()
+
+        if route.action == "ignore":
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id,
+                update_id=parsed["update_id"],
+                idem_key=idem_key,
+                request_hash=req_hash,
+                task_spec=None,
+            )
+            self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED)
+            return ok_envelope({"action": "ignore", "reason": route.reason}).to_dict()
+
+        # Commands execute immediately (0 Token)
+        if route.action == "command":
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id,
+                update_id=parsed["update_id"],
+                idem_key=idem_key,
+                request_hash=req_hash,
+                task_spec=None,
+            )
+            res = await self._handle_command(proj, route.command or "", route.args)
+            self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
+            return res
+
+        # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
+        if self.paused:
+            self._enqueue_tg_alert(proj, "系统已处于 /pause 暂停状态，消息已记录但不派发新 AI 任务。")
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id,
+                update_id=parsed["update_id"],
+                idem_key=idem_key,
+                request_hash=req_hash,
+                task_spec={
+                    "project_id": proj.project_id,
+                    "issue_id": 0,
+                    "from_role": route.permission.value,
+                    "to_role": route.target_role or "qa",
+                    "mode": "tg_mention",
+                    "payload": {"text": parsed["text"], "paused": True},
+                },
+            )
+            return ok_envelope({"action": "queued_paused"}).to_dict()
+
+        claim = self.store.enqueue_task_and_advance_tg_cursor(
+            bot_id=self.bot_id,
+            update_id=parsed["update_id"],
+            idem_key=idem_key,
+            request_hash=req_hash,
+            task_spec={
+                "project_id": proj.project_id,
+                "issue_id": 0,
+                "from_role": route.permission.value,
+                "to_role": route.target_role or "qa",
+                "mode": "tg_mention",
+                "payload": {
+                    "text": parsed["text"],
+                    "lane": route.lane,
+                    "requires_owner_approval": route.requires_owner_approval,
+                },
+            },
+        )
+        if claim["action"] == "CONFLICT":
+            return error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
+            ).to_dict()
+        if claim["action"] in ("REPLAY", "IN_FLIGHT"):
+            return ok_envelope({"action": claim["action"], "taskId": claim["task_id"]}).to_dict()
+
+        task_id = str(claim["task_id"])
+        bg = asyncio.create_task(
+            self.execute_task(
+                proj,
+                task_id,
+                route.target_role or "qa",
+                0,
+                parsed["text"],
+                mode="plan" if route.lane == "readonly-repro" else "accept-edits",
+            )
+        )
+        self._background_tasks.add(bg)
+        bg.add_done_callback(self._background_tasks.discard)
+        return ok_envelope(
+            {"action": "queued", "taskId": task_id, "targetRole": route.target_role, "lane": route.lane}
+        ).to_dict()
+
+    async def _handle_command(self, proj: ProjectConfig, cmd: str, args: tuple[str, ...]) -> dict[str, Any]:
+        if cmd == "/status":
+            cursor = self.store.get_project_cursor(proj.project_id)
+            return ok_envelope(
+                {
+                    "paused": self.paused,
+                    "agyHealth": self.last_agy_health,
+                    "activeTasks": self.store.count_active_tasks(),
+                    "lastGreenSha": cursor["last_green_sha"],
+                }
+            ).to_dict()
+        if cmd == "/pause":
+            self.paused = True
+            self._audit("paused", project=proj.project_id)
+            return ok_envelope({"paused": True}).to_dict()
+        if cmd == "/resume":
+            self.paused = False
+            self._audit("resumed", project=proj.project_id)
+            return ok_envelope({"paused": False}).to_dict()
+        if cmd == "/approve":
+            if args and args[0].lstrip("#").isdigit():
+                issue_id = int(args[0].lstrip("#"))
+                for pair in ("designer:developer", "qa:developer", "architect:developer"):
+                    self.store.save_circuit(proj.project_id, issue_id, pair, 0, False, "owner approved")
+            return ok_envelope({"approved": True, "args": list(args)}).to_dict()
+        if cmd == "/cancel" and args and args[0].lstrip("#").isdigit():
+            issue_id = int(args[0].lstrip("#"))
+            self.store.record_issue_closure(proj.project_id, issue_id, CloseReason.CANCELLED)
+            self.store.retire_sessions_for_issue(proj.project_id, issue_id)
+            self.store.enqueue_outbox(
+                "github",
+                "close_issue",
+                {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "reason": "cancelled"},
+            )
+            return ok_envelope({"cancelled": issue_id}).to_dict()
+        return ok_envelope({"command": cmd, "args": list(args)}).to_dict()
+
+    # --- Dual-lane conflict pre-check ---
+    def check_hotfix_conflict(
+        self,
+        proj: ProjectConfig,
+        issue_id: int,
+        target_files: list[str],
+        *,
+        is_p0: bool = False,
+        dirty_files_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        dirty = dirty_files_override if dirty_files_override is not None else get_dirty_files(proj.local_path)
+        decision, overlap, err_code = evaluate_conflict_routing(target_files, dirty, is_p0=is_p0)
+        if decision == "defer_memo":
+            memo_path = append_conflict_memo(
+                proj.project_id,
+                issue_id=issue_id,
+                overlapping_files=overlap,
+                memos_root=self._memos_root,
+            )
+            self._enqueue_tg_alert(
+                proj,
+                f"ERR_WORKTREE_CONFLICT: #{issue_id} 与主开发脏文件重叠 "
+                f"({', '.join(overlap)})，已落盘备忘录待收尾处理。",
+            )
+            return {
+                "decision": decision,
+                "overlap": overlap,
+                "error_code": err_code.value if err_code else None,
+                "memo_path": str(memo_path),
+            }
+        if decision == "proceed_with_rebase_notice":
+            self._enqueue_tg_alert(
+                proj,
+                f"P0 热修 #{issue_id} 命中冲突文件 ({', '.join(overlap)})，高优放行；请 dev-feature 择机 rebase。",
+            )
+        return {"decision": decision, "overlap": overlap, "error_code": err_code.value if err_code else None}
+
+    # --- Unauthorized closure guard (sole source: SQLite issue_closures) ---
+    async def audit_and_reopen_unauthorized_closure(self, proj: ProjectConfig, issue_id: int) -> bool:
+        """Reopen an Issue closed outside gateway SQLite issue_closures authorization."""
+        if is_closure_authorized(self.store.has_issue_closure(proj.project_id, issue_id)):
+            return False
+        self._audit("unauthorized_closure_reopen", project=proj.project_id, issue_id=issue_id)
+        await self.github.areopen_issue(proj.repo, issue_id)
+        await self.github.aadd_labels(proj.repo, issue_id, ["stage:in-staging"])
+        await self.github.acomment_issue(
+            proj.repo,
+            issue_id,
+            "检测到未经网关 `issue_closures` 授权的关单事件，已自动重开并恢复 `stage:in-staging`。",
+        )
+        self._enqueue_tg_alert(proj, f"告警：#{issue_id} 被未授权关闭，已自动重开并恢复 stage:in-staging。")
+        return True
+
+    # --- IPC bridge handler ---
+    async def handle_bridge_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        action = req["action"]
+        if action == "status":
+            pid = req.get("project")
+            last_green = self.store.get_project_cursor(pid)["last_green_sha"] if pid else None
+            return ok_envelope(
+                {
+                    "paused": self.paused,
+                    "agyHealth": self.last_agy_health,
+                    "activeTasks": self.store.count_active_tasks(),
+                    "lastGreenSha": last_green,
+                }
+            ).to_dict()
+
+        if action == "inbox":
+            items = self.store.list_inbox(
+                req["project"],
+                issue_id=req.get("issue"),
+                unread_only=bool(req.get("unreadOnly", False)),
+                mark_read=bool(req.get("markRead", False)),
+            )
+            return ok_envelope({"items": items}).to_dict()
+
+        if action == "wait":
+            task_id = req["taskId"]
+            timeout = int(req.get("timeout", 180))
+            task = self.store.get_task(task_id)
+            if task is None:
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown taskId: {task_id}").to_dict()
+            if task["status"] not in ("QUEUED", "RUNNING"):
+                return ok_envelope(
+                    {
+                        "taskId": task_id,
+                        "fromRole": task["to_role"],
+                        "status": task["status"],
+                        "result": task["result"],
+                    }
+                ).to_dict()
+            evt = self._get_task_event(task_id)
+            try:
+                await asyncio.wait_for(evt.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                # WAIT_TIMEOUT must NOT cancel the background task (G0-2 / FLOWS-AND-STATES 5).
+                return error_envelope(
+                    ErrorCode.ERR_TIMEOUT,
+                    f"bridge wait timed out after {timeout}s; task continues in background",
+                    retryable=True,
+                    details={"timeoutKind": "WAIT_TIMEOUT", "taskId": task_id},
+                ).to_dict()
+            done = self.store.get_task(task_id) or {}
+            return ok_envelope(
+                {
+                    "taskId": task_id,
+                    "fromRole": done.get("to_role"),
+                    "status": done.get("status"),
+                    "result": done.get("result"),
+                }
+            ).to_dict()
+
+        # action == "send"
+        proj = self.projects.get(req["project"])
+        if proj is None:
+            return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown project: {req['project']}").to_dict()
+        idem_key = req["idempotencyKey"]
+        req_hash = compute_request_hash(
+            {
+                "project": req["project"],
+                "issue": req["issue"],
+                "to": req["to"],
+                "mode": req["mode"],
+                "message": req["message"],
+                "artifacts": req.get("artifacts", []),
+            }
+        )
+        claim = self.store.claim_idempotency_key(idem_key, req_hash)
+        if claim["action"] == "CONFLICT":
+            return error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID, "idempotency key reused with different payload"
+            ).to_dict()
+        if claim["action"] == "REPLAY" and claim["response"]:
+            return claim["response"]
+        if claim["action"] == "IN_FLIGHT":
+            return error_envelope(
+                ErrorCode.ERR_LOCK_BUSY, "duplicate request still in flight", details={"taskId": claim["task_id"]}
+            ).to_dict()
+
+        task_id = self.store.create_task(
+            project_id=proj.project_id,
+            issue_id=req["issue"],
+            from_role="dev-feature",
+            to_role=req["to"],
+            mode=req["mode"],
+            payload={"message": req["message"], "artifacts": req.get("artifacts", [])},
+        )
+        self.store.complete_idempotency_key(idem_key, IdemState.IN_PROGRESS, task_id=task_id)
+        bg = asyncio.create_task(
+            self.execute_task(proj, task_id, req["to"], req["issue"], req["message"], idem_key=idem_key)
+        )
+        self._background_tasks.add(bg)
+        bg.add_done_callback(self._background_tasks.discard)
+        resp = ok_envelope(
+            {
+                "taskId": task_id,
+                "mode": req["mode"],
+                "status": "QUEUED",
+                "sessionState": "FRESH",
+            }
+        ).to_dict()
+        return resp
+
+    # --- Execute role task with Guards 4 & 5 ---
+    async def execute_task(
+        self,
+        proj: ProjectConfig,
+        task_id: str,
+        role_id: str,
+        issue_id: int,
+        message: str,
+        *,
+        mode: str = "plan",
+        generation: int = 0,
+        deploy_sha: str | None = None,
+        issue_labels: frozenset[str] = frozenset(),
+        idem_key: str | None = None,
+    ) -> dict[str, Any]:
+        evt = self._get_task_event(task_id)
+        pair_key = f"{role_id}:developer"
+        circuit = self.store.get_circuit(proj.project_id, issue_id, pair_key)
+        if circuit.get("is_open"):
+            self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CIRCUIT_OPEN)
+            if idem_key:
+                self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+            self._enqueue_tg_alert(
+                proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 已达 2 轮熔断，请 owner /approve 裁决。"
+            )
+            evt.set()
+            return {"ok": False, "error_code": ErrorCode.ERR_CIRCUIT_OPEN.value}
+
+        async with self._semaphore:
+            if not self.store.try_mark_task_running(task_id):
+                self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_LOCK_BUSY)
+                evt.set()
+                return {"ok": False, "error_code": ErrorCode.ERR_LOCK_BUSY.value}
+
+            sess = self.store.get_session(proj.project_id, issue_id, role_id)
+            conv_id: str | None = sess["conversation_id"] if sess and sess["status"] == "ACTIVE" else None
+            turn_count = int(sess["turn_count"]) if sess else 0
+            if evaluate_session_rotation(turn_count) != "KEEP":
+                self.store.upsert_session(proj.project_id, issue_id, role_id, None, 0, "RETIRED")
+                conv_id = None
+                turn_count = 0
+
+            sandbox_dir = create_sandbox_dir(self.sandbox_root, task_id)
+            try:
+                persona_file = self.roles_dir / role_id / "persona.md"
+                persona_text = persona_file.read_text(encoding="utf-8") if persona_file.exists() else f"Role: {role_id}"
+                prompt = assemble_role_prompt(
+                    persona_text=persona_text,
+                    constraints_text="",
+                    artifact_index_yaml="{}",
+                    trigger_message=message,
+                    contract_summary=f"Role={role_id}",
+                    issue_id=issue_id,
+                    deploy_sha=deploy_sha,
+                )
+                run_res = await self.agy_runner.arun_role(
+                    prompt,
+                    self.schema_path,
+                    cwd=proj.local_path,
+                    empty_gh_config_dir=sandbox_dir,
+                    mode=mode,
+                    conversation_id=conv_id,
+                    on_start=lambda fp: self.store.update_task_fingerprint(task_id, fp),
+                )
+            finally:
+                cleanup_sandbox_dir(sandbox_dir, self.sandbox_root, task_id)
+
+            if not run_res.get("ok"):
+                err_str = str(run_res.get("error_code") or ErrorCode.ERR_AGY_OFFLINE.value)
+                self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=err_str)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
+                if err_str in (ErrorCode.ERR_AGY_OFFLINE.value, ErrorCode.ERR_QUOTA_EXCEEDED.value):
+                    self.last_agy_health = {"ok": False, "error_code": err_str, "checked_at": int(time.time())}
+                    self._enqueue_tg_alert(
+                        proj,
+                        f"{err_str}: 角色 {role_id} 执行失败，已暂停受影响任务。可用 /retry 或 /fallback 处理。",
+                    )
+                evt.set()
+                return run_res
+
+            # Validate structured role output (Fail-Closed)
+            parsed_res, val_err, val_msg = validate_role_result(run_res["structured_output"])
+            if val_err is not None or parsed_res is None:
+                self.store.complete_task(task_id, TaskStatus.FAIL, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                evt.set()
+                return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value, "message": val_msg}
+
+            # Mandatory role check.py gate (C02)
+            check_script = self.roles_dir / role_id / "check.py"
+            if check_script.exists():
+                res_file = create_sandbox_dir(self.sandbox_root, f"{task_id}-chk")
+                try:
+                    rj = res_file / "result.json"
+                    rj.write_text(json.dumps(run_res["structured_output"]), encoding="utf-8")
+                    if self._check_runner is not None:
+                        chk = self._check_runner(check_script, rj, Path(proj.local_path))
+                    else:
+                        chk = await asyncio.to_thread(
+                            subprocess.run,
+                            [
+                                sys.executable,
+                                str(check_script),
+                                "--result",
+                                str(rj),
+                                "--workspace",
+                                str(proj.local_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            shell=False,
+                            check=False,
+                        )
+                finally:
+                    cleanup_sandbox_dir(res_file, self.sandbox_root, f"{task_id}-chk")
+                if chk.returncode != 0:
+                    self.store.complete_task(
+                        task_id,
+                        TaskStatus.FAIL,
+                        result={"checkError": redact_secrets(chk.stdout or chk.stderr)},
+                        error_code=ErrorCode.ERR_CONTRACT_INVALID,
+                    )
+                    evt.set()
+                    return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+
+            new_conv = run_res.get("conversation_id") or conv_id
+            self.store.upsert_session(proj.project_id, issue_id, role_id, new_conv, turn_count + 1, "ACTIVE")
+
+            # Update circuit breaker
+            outcome = (
+                "PASS"
+                if parsed_res.status.value == "PASS"
+                else ("FAIL" if parsed_res.status.value == "FAIL" else "OTHER")
+            )
+            new_cb = evaluate_circuit_event(int(circuit["round_count"]), outcome=outcome, summary=parsed_res.summary)
+            self.store.save_circuit(
+                proj.project_id, issue_id, pair_key, new_cb.round_count, new_cb.is_open, new_cb.last_summary
+            )
+            if new_cb.is_open:
+                self._enqueue_tg_alert(
+                    proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 连续 2 轮阻断，等待 owner /approve。"
+                )
+
+            # Persist trusted signoff & outbox event atomically when granted
+            if parsed_res.signoff_action == SignoffAction.GRANT and parsed_res.status.value == "PASS" and deploy_sha:
+                rec = SignoffRecord(
+                    project_id=proj.project_id,
+                    issue_id=issue_id,
+                    role_id=role_id,
+                    task_id=task_id,
+                    deploy_sha=deploy_sha,
+                    status=SignoffStatus.PASS,
+                    generation=generation,
+                )
+                self.store.upsert_signoff(rec)
+                self.store.enqueue_outbox(
+                    "github",
+                    "comment",
+                    {
+                        "project_id": proj.project_id,
+                        "repo": proj.repo,
+                        "issue_id": issue_id,
+                        "role_id": role_id,
+                        "deploy_sha": deploy_sha,
+                        "generation": generation,
+                        "body": format_signoff_marker(role_id, deploy_sha, "PASS"),
+                    },
+                )
+            elif parsed_res.signoff_action == SignoffAction.REQUEST_CLOSE and role_id == RoleId.QA.value:
+                decision = evaluate_transition(
+                    IssueSnapshot(
+                        proj.project_id, issue_id, issue_labels, deploy_sha=deploy_sha, generation=generation
+                    ),
+                    TransitionEvent(
+                        "qa_close",
+                        role_id,
+                        target_sha=deploy_sha,
+                        task_generation=generation,
+                        trusted_signoffs=self.store.get_signoffs(proj.project_id, issue_id),
+                        unchecked_items=tuple(self.store.get_unchecked_checklists(proj.project_id, issue_id)),
+                    ),
+                )
+                if decision.allowed:
+                    self.store.record_issue_closure(proj.project_id, issue_id, CloseReason.QA_PASS, task_id=task_id)
+                    self.store.enqueue_outbox(
+                        "github",
+                        "close_issue",
+                        {
+                            "project_id": proj.project_id,
+                            "repo": proj.repo,
+                            "issue_id": issue_id,
+                            "generation": generation,
+                            "deploy_sha": deploy_sha,
+                        },
+                    )
+                else:
+                    self.store.complete_task(task_id, TaskStatus.FAIL, error_code=decision.error_code)
+                    evt.set()
+                    return {
+                        "ok": False,
+                        "error_code": decision.error_code.value if decision.error_code else "ERR_SIGNOFF_MISSING",
+                    }
+
+            final_status = TaskStatus(parsed_res.status.value)
+            self.store.complete_task(task_id, final_status, result=run_res["structured_output"])
+            if idem_key:
+                self.store.complete_idempotency_key(
+                    idem_key,
+                    IdemState.SUCCEEDED,
+                    response=ok_envelope({"taskId": task_id, "status": final_status.value}).to_dict(),
+                )
+            evt.set()
+            return {"ok": True, "task_id": task_id, "status": final_status.value}
+
+    # --- Outbox worker with secondary verification before signoff/closure mutations ---
+    async def flush_outbox_once(self, *, max_attempts: int = 5) -> dict[str, int]:
+        sent = 0
+        skipped = 0
+        retried = 0
+        dead = 0
+        for ev in self.store.fetch_due_outbox():
+            eid = int(ev["event_id"])
+            target = str(ev["target"])
+            action = str(ev["action"])
+            payload = ev["payload"]
+            try:
+                if target == "telegram" and action == "send_message":
+                    await self.telegram.asend_message(
+                        int(payload["chat_id"]),
+                        str(payload["text"]),
+                        thread_id=payload.get("thread_id"),
+                    )
+                    self.store.mark_outbox_sent(eid)
+                    sent += 1
+                elif target == "github":
+                    pid = payload.get("project_id")
+                    issue_id = int(payload["issue_id"])
+                    if action == "comment" and "generation" in payload and pid:
+                        cursor = self.store.get_project_cursor(pid)
+                        if int(payload["generation"]) != int(cursor["current_generation"]):
+                            self.store.mark_outbox_sent(eid)
+                            skipped += 1
+                            continue
+                        sigs = self.store.get_signoffs(pid, issue_id)
+                        role_sig = sigs.get(payload.get("role_id", ""))
+                        if role_sig is None or role_sig.status != SignoffStatus.PASS:
+                            self.store.mark_outbox_sent(eid)
+                            skipped += 1
+                            continue
+                        await self.github.acomment_issue(payload["repo"], issue_id, payload["body"])
+                    elif action == "close_issue" and pid:
+                        if not self.store.has_issue_closure(pid, issue_id):
+                            self.store.mark_outbox_sent(eid)
+                            skipped += 1
+                            continue
+                        if "generation" in payload:
+                            cursor = self.store.get_project_cursor(pid)
+                            if int(payload["generation"]) != int(cursor["current_generation"]):
+                                self.store.mark_outbox_sent(eid)
+                                skipped += 1
+                                continue
+                        await self.github.aclose_issue(payload["repo"], issue_id)
+                    elif action == "add_label":
+                        await self.github.aadd_labels(payload["repo"], issue_id, payload["labels"])
+                    elif action == "comment":
+                        await self.github.acomment_issue(payload["repo"], issue_id, payload["body"])
+                    self.store.mark_outbox_sent(eid)
+                    sent += 1
+                else:
+                    self.store.mark_outbox_sent(eid)
+                    skipped += 1
+            except Exception as exc:
+                state = self.store.mark_outbox_retry_or_dead(
+                    eid,
+                    redact_secrets(str(exc)),
+                    max_attempts=max_attempts,
+                )
+                if state == "DEAD":
+                    dead += 1
+                    pid = payload.get("project_id")
+                    proj = self.projects.get(pid) if pid else next(iter(self.projects.values()), None)
+                    if proj is not None and target != "telegram":
+                        self._enqueue_tg_alert(
+                            proj, f"OUTBOX DEAD: event={eid} action={action} 超过最大重试次数，请 owner 核对。"
+                        )
+                else:
+                    retried += 1
+        return {"sent": sent, "skipped": skipped, "retried": retried, "dead": dead}

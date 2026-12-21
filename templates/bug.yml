@@ -1,0 +1,39 @@
+name: Bug Report
+description: Standard role-hub bug issue with 4-step causal chain and artifact index
+labels: ["type:bug", "needs:qa", "stage:prep"]
+body:
+  - type: textarea
+    id: artifact-index
+    attributes:
+      label: Artifact Index
+      value: |
+        <!-- role-hub:artifact-index:begin -->
+        ```yaml
+        schemaVersion: 1
+        prd: "N/A"
+        prototype: "N/A"
+        design_canvas: "N/A"
+        design_doc: "N/A"
+        tokens: "N/A"
+        adr: "N/A"
+        openapi: "N/A"
+        test_plan: "N/A"
+        test_routes: []
+        test_ids: []
+        prs: []
+        ```
+        <!-- role-hub:artifact-index:end -->
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Actual vs Expected
+    validations:
+      required: true
+  - type: textarea
+    id: causal
+    attributes:
+      label: 4-Step Causal Chain (Phenomenon -> Root Cause -> Fix -> Verification)
+    validations:
+      required: false

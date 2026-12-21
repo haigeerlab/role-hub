@@ -1,0 +1,219 @@
+"""L2 tests for telegram, github, git_worktree, agy_runner, ipc_server, and memos adapters."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from role_hub.adapters.agy_runner import (
+    AgyRunner,
+    build_agy_command,
+    build_isolated_env,
+    parse_stream_json,
+)
+from role_hub.adapters.git_worktree import (
+    allocate_free_port,
+    cleanup_sandbox_dir,
+    create_sandbox_dir,
+    get_dirty_files,
+    verify_safe_delete_target,
+)
+from role_hub.adapters.github import GitHubAdapter
+from role_hub.adapters.ipc_server import (
+    BridgeIpcServer,
+    generate_and_save_client_token,
+    send_ipc_request,
+)
+from role_hub.adapters.memos import append_conflict_memo
+from role_hub.adapters.telegram import TelegramAdapter
+from role_hub.core.models import ErrorCode, ok_envelope
+
+
+class TestAdapters(unittest.TestCase):
+    def test_telegram_prefix_and_redaction(self) -> None:
+        fake_tok = "12345678" + ":" + "mock_fake_tg_secret_987654"
+        sent: list[dict[str, object]] = []
+
+        def fake_post(url: str, payload: dict[str, object], timeout: float) -> dict[str, object]:
+            sent.append({"url": url, "payload": payload})
+            return {"ok": True, "result": {"message_id": 1}}
+
+        tg = TelegramAdapter(fake_tok, http_post=fake_post)
+        tg.send_message(-1001, f"leak {fake_tok}", role_id="designer", thread_id=5)
+        payload_obj = sent[0]["payload"]
+        assert isinstance(payload_obj, dict)
+        text = payload_obj["text"]
+        self.assertTrue(str(text).startswith("【设计师】"))
+        self.assertNotIn(fake_tok, str(text))
+
+        def fail_post(url: str, payload: dict[str, object], timeout: float) -> dict[str, object]:
+            raise OSError(f"boom {fake_tok}")
+
+        tg_fail = TelegramAdapter(fake_tok, http_post=fail_post)
+        with self.assertRaises(RuntimeError) as ctx:
+            tg_fail.get_me()
+        self.assertNotIn(fake_tok, str(ctx.exception))
+
+    def test_github_argv_body_file_safety(self) -> None:
+        captured: list[list[str]] = []
+        body_contents: list[str] = []
+
+        def fake_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            captured.append(argv)
+            if "--body-file" in argv:
+                bf = Path(argv[argv.index("--body-file") + 1])
+                body_contents.append(bf.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(argv, 0, stdout='{"number":1}', stderr="")
+
+        gh = GitHubAdapter(runner=fake_run)
+        nasty = "$(id) ' OR 1=1 --"
+        gh.comment_issue("haigeerlab/pilot", 1, nasty)
+        self.assertIn("--body-file", captured[0])
+        self.assertEqual(body_contents[0], nasty)
+        self.assertNotIn(nasty, " ".join(captured[0]))
+
+    def test_worktree_sandbox_three_check_and_free_port(self) -> None:
+        port = allocate_free_port()
+        self.assertGreater(port, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sandbox"
+            sb = create_sandbox_dir(root, "tsk_1")
+            ok, reason = cleanup_sandbox_dir(sb, root, "tsk_1")
+            self.assertTrue(ok, reason)
+            self.assertFalse(sb.exists())
+
+            # Mismatched task_id rejected
+            sb2 = create_sandbox_dir(root, "tsk_real")
+            ok2, _ = cleanup_sandbox_dir(sb2, root, "tsk_wrong")
+            self.assertFalse(ok2)
+            self.assertTrue(sb2.exists())
+
+            # Root itself rejected
+            ok_root, _, _ = verify_safe_delete_target(root, root)
+            self.assertFalse(ok_root)
+
+            # Symlink target rejected
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            link = root / "evil_link"
+            link.symlink_to(outside)
+            ok_link, _, _ = verify_safe_delete_target(link, root)
+            self.assertFalse(ok_link)
+            self.assertTrue(outside.exists())
+
+            # Git dirty scan in temp repo
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "dirty.txt").write_text("x", encoding="utf-8")
+            self.assertIn("dirty.txt", get_dirty_files(repo))
+
+    def test_agy_runner_flags_env_stream_and_timeout(self) -> None:
+        argv = build_agy_command(
+            "hello", "schema.json", mode="plan", effort="low", timeout_sec=30, conversation_id="c1"
+        )
+        self.assertNotIn("--server", argv)
+        self.assertIn("--sandbox", argv)
+        self.assertIn("-r", argv)
+
+        env = build_isolated_env(
+            "/tmp/empty_gh",
+            base_env={
+                "PATH": "/usr/bin",
+                "TG_BOT_TOKEN": "mock-tg",
+                "ROLE_HUB_BRIDGE_TOKEN": "mock-bridge",
+                "GH_TOKEN": "mock-gh-write",
+            },
+        )
+        self.assertNotIn("TG_BOT_TOKEN", env)
+        self.assertNotIn("ROLE_HUB_BRIDGE_TOKEN", env)
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertEqual(env["GH_CONFIG_DIR"], "/tmp/empty_gh")
+
+        ndjson = "\n".join(
+            [
+                json.dumps({"event": "init", "conversation_id": "conv-1"}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-1",
+                            "status": "SUCCESS",
+                            "structured_output": {"role": "qa", "status": "PASS"},
+                            "usage": {"total_tokens": 10},
+                        },
+                    }
+                ),
+            ]
+        )
+        out, cid, usage = parse_stream_json(ndjson)
+        self.assertEqual(out, {"role": "qa", "status": "PASS"})
+        self.assertEqual(cid, "conv-1")
+        self.assertEqual(usage["total_tokens"], 10)
+
+        # Health probe & timeout using python stub binary
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "fake_agy.py"
+            stub.write_text(
+                f"#!{sys.executable}\nimport sys, time\n"
+                "if 'usage' in sys.argv: print('Quota OK'); sys.exit(0)\n"
+                "time.sleep(20)\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub, 0o755)
+            runner = AgyRunner(agy_bin=str(stub))
+            self.assertTrue(runner.check_health()["ok"])
+            res = runner.run_role(
+                "hi",
+                "s.json",
+                cwd=tmp,
+                empty_gh_config_dir=tmp,
+                timeout_sec=1,
+                subprocess_grace_sec=0.0,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], ErrorCode.ERR_TIMEOUT.value)
+            self.assertEqual(res["timeout_kind"], "EXEC_TIMEOUT")
+
+    def test_memos_append(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = append_conflict_memo("pilot-app", issue_id=12, overlapping_files=["a.py"], memos_root=tmp)
+            self.assertIn("#12", path.read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                append_conflict_memo("../bad", issue_id=1, overlapping_files=[], memos_root=tmp)
+
+    def test_ipc_server_permissions_and_auth(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="rh-ipc-") as tmp:
+            sock_path = Path(tmp) / "bridge.sock"
+            tok_path = Path(tmp) / "bridge.token"
+            token = generate_and_save_client_token(tok_path)
+            self.assertEqual(stat.S_IMODE(tok_path.stat().st_mode), 0o600)
+
+            async def handler(req: dict[str, object]) -> dict[str, object]:
+                return ok_envelope({"echo": req["action"]}).to_dict()
+
+            async def run_test() -> None:
+                srv = BridgeIpcServer(sock_path, token, handler)
+                await srv.start()
+                try:
+                    self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                    good = await asyncio.to_thread(
+                        send_ipc_request, sock_path, token, {"schemaVersion": 1, "action": "status"}
+                    )
+                    self.assertTrue(good["ok"])
+                    bad = await asyncio.to_thread(
+                        send_ipc_request, sock_path, "wrong-token", {"schemaVersion": 1, "action": "status"}
+                    )
+                    self.assertFalse(bad["ok"])
+                    self.assertEqual(bad["error"]["code"], ErrorCode.ERR_AUTH_DENIED.value)
+                finally:
+                    await srv.stop()
+
+            asyncio.run(run_test())

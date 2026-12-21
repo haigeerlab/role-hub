@@ -1,0 +1,15 @@
+schemaVersion: 1
+projects:
+  - project_id: "pilot-app"
+    tg_chat_id: -1000000000000
+    repo: "haigeerlab/pilot-app"
+    local_path: "<HOME>/Documents/haigeerlab/pilot-app"
+    worktree_root: "<HOME>/Documents/haigeerlab/.worktrees/pilot-app"
+    staging_branch: "main"
+    staging_url: "https://staging.example.invalid"
+    deploy_workflow: "deploy-staging.yml"
+    ui_globs: ["apps/*/src/**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"]
+    arch_globs: ["package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"]
+    owner_tg_ids: [100000001]
+    collaborator_tg_ids: [100000002]
+    feature_topic_ids: []
