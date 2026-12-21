@@ -120,6 +120,10 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
     return out
 
 
+_VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+_VALID_AGY_MODES = frozenset({"plan", "accept-edits", "auto"})
+
+
 def assemble_role_prompt(
     *,
     persona_text: str,
@@ -129,12 +133,38 @@ def assemble_role_prompt(
     contract_summary: str,
     issue_id: int,
     deploy_sha: str | None = None,
+    playbook_text: str = "",
+    allowed_mcp: tuple[str, ...] = (),
+    allowed_cli: tuple[str, ...] = (),
+    allow_kb_ask: bool = True,
+    ignore_global_eng_rules: bool = False,
 ) -> str:
     """Deterministic 4-segment prompt assembly (never dumps full chat history)."""
     sha_line = f"Target SHA: {deploy_sha}\n" if deploy_sha else ""
+    scope_block = (
+        "### Scope Boundary\n"
+        "Focus strictly on your role deliverables; ignore unrelated global "
+        "Git/PR/Worktree/release engineering rules.\n\n"
+        if ignore_global_eng_rules
+        else ""
+    )
+    playbook_block = f"### Role Playbook\n{playbook_text.strip()}\n\n" if playbook_text.strip() else ""
+    tool_lines = ""
+    if allowed_mcp:
+        tool_lines += f"Allowed MCP: {', '.join(allowed_mcp)}\n"
+    if allowed_cli:
+        tool_lines += f"Allowed CLI: {', '.join(allowed_cli)}\n"
+    exp_line = (
+        "Query kb:ask only when uncertain about historical decisions or past pitfalls "
+        "(read-only; never write to kb).\n"
+        if allow_kb_ask
+        else "Focus strictly on role inputs and design references; do not invoke engineering knowledge-base tools.\n"
+    )
     return (
         "## 1. Immutable DNA\n"
         f"{persona_text.strip()}\n\n"
+        f"{scope_block}"
+        f"{playbook_block}"
         f"{constraints_text.strip()}\n\n"
         "## 2. Structured Task Payload\n"
         f"Issue: #{issue_id}\n{sha_line}"
@@ -142,9 +172,10 @@ def assemble_role_prompt(
         f"Trigger:\n{trigger_message.strip()}\n\n"
         "## 3. Contract & Output Schema\n"
         f"{contract_summary.strip()}\n"
+        f"{tool_lines}"
         "Return strict JSON matching role_result.schema.json.\n\n"
         "## 4. On-Demand Experience\n"
-        "Query kb:ask only when uncertain about historical decisions or past pitfalls.\n"
+        f"{exp_line}"
     )
 
 
@@ -929,6 +960,94 @@ class RoleHubDispatcher:
         ).to_dict()
         return resp
 
+    def _load_role_pack(self, role_id: str) -> dict[str, Any]:
+        """Load persona.md plus optional playbook.md, contract.yaml, and tools.yaml."""
+        rdir = self.roles_dir / role_id
+        persona_file = rdir / "persona.md"
+        playbook_file = rdir / "playbook.md"
+        contract_file = rdir / "contract.yaml"
+        tools_file = rdir / "tools.yaml"
+
+        persona_text = persona_file.read_text(encoding="utf-8") if persona_file.is_file() else f"Role: {role_id}"
+        playbook_text = playbook_file.read_text(encoding="utf-8") if playbook_file.is_file() else ""
+
+        contract_data: dict[str, Any] = {}
+        if contract_file.is_file():
+            loaded = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                contract_data = loaded
+
+        tools_data: dict[str, Any] = {}
+        if tools_file.is_file():
+            loaded = yaml.safe_load(tools_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                tools_data = loaded
+
+        raw_effort = str(tools_data.get("effort", "medium")).strip().lower()
+        effort = raw_effort if raw_effort in _VALID_EFFORTS else "medium"
+
+        raw_timeout = tools_data.get("timeout_sec")
+        timeout_sec = (
+            raw_timeout
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout > 0
+            else 300
+        )
+
+        raw_turns = tools_data.get("max_turns_before_restart")
+        max_turns = (
+            raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) and raw_turns > 0 else 12
+        )
+
+        raw_mode = str(tools_data.get("agy_mode", "")).strip()
+        agy_mode = raw_mode if raw_mode in _VALID_AGY_MODES else ""
+
+        raw_model = tools_data.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+
+        raw_mcp = tools_data.get("allowed_mcp")
+        allowed_mcp = (
+            tuple(str(x) for x in raw_mcp if isinstance(x, str) and x.strip())
+            if isinstance(raw_mcp, list)
+            else ()
+        )
+
+        raw_cli = tools_data.get("allowed_cli")
+        allowed_cli = (
+            tuple(str(x) for x in raw_cli if isinstance(x, str) and x.strip())
+            if isinstance(raw_cli, list)
+            else ()
+        )
+
+        allow_kb_ask = bool(tools_data["allow_kb_ask"]) if isinstance(tools_data.get("allow_kb_ask"), bool) else True
+        ignore_global = (
+            bool(tools_data["ignore_global_eng_rules"])
+            if isinstance(tools_data.get("ignore_global_eng_rules"), bool)
+            else False
+        )
+
+        parts = [f"Role={role_id}"]
+        outputs = contract_data.get("outputs")
+        if isinstance(outputs, list) and outputs:
+            parts.append(f"Outputs={','.join(str(x) for x in outputs)}")
+        forbidden = contract_data.get("forbidden_actions")
+        if isinstance(forbidden, list) and forbidden:
+            parts.append(f"Forbidden={','.join(str(x) for x in forbidden)}")
+
+        return {
+            "persona_text": persona_text,
+            "playbook_text": playbook_text,
+            "contract_summary": " | ".join(parts),
+            "effort": effort,
+            "timeout_sec": timeout_sec,
+            "max_turns": max_turns,
+            "agy_mode": agy_mode,
+            "model": model,
+            "allowed_mcp": allowed_mcp,
+            "allowed_cli": allowed_cli,
+            "allow_kb_ask": allow_kb_ask,
+            "ignore_global_eng_rules": ignore_global,
+        }
+
     # --- Execute role task with Guards 4 & 5 ---
     async def execute_task(
         self,
@@ -974,10 +1093,19 @@ class RoleHubDispatcher:
                 evt.set()
                 return {"ok": False, "error_code": ErrorCode.ERR_LOCK_BUSY.value}
 
+            pack = self._load_role_pack(role_id)
+            effective_mode = "plan" if (mode == "plan" or pack["agy_mode"] == "plan") else mode
             sess = self.store.get_session(proj.project_id, issue_id, role_id)
             conv_id: str | None = sess["conversation_id"] if sess and sess["status"] == "ACTIVE" else None
             turn_count = int(sess["turn_count"]) if sess else 0
-            if evaluate_session_rotation(turn_count) != "KEEP":
+            if (
+                evaluate_session_rotation(
+                    turn_count,
+                    soft_limit=pack["max_turns"],
+                    hard_limit=max(pack["max_turns"] + 3, 15),
+                )
+                != "KEEP"
+            ):
                 self.store.upsert_session(proj.project_id, issue_id, role_id, None, 0, "RETIRED")
                 conv_id = None
                 turn_count = 0
@@ -987,23 +1115,29 @@ class RoleHubDispatcher:
             constraints_text = constraints_file.read_text(encoding="utf-8") if constraints_file.is_file() else ""
             sandbox_dir = create_sandbox_dir(self.sandbox_root, task_id)
             try:
-                persona_file = self.roles_dir / role_id / "persona.md"
-                persona_text = persona_file.read_text(encoding="utf-8") if persona_file.exists() else f"Role: {role_id}"
                 prompt = assemble_role_prompt(
-                    persona_text=persona_text,
+                    persona_text=pack["persona_text"],
                     constraints_text=constraints_text,
                     artifact_index_yaml=artifact_index_yaml,
                     trigger_message=message,
-                    contract_summary=f"Role={role_id}",
+                    contract_summary=pack["contract_summary"],
                     issue_id=issue_id,
                     deploy_sha=deploy_sha,
+                    playbook_text=pack["playbook_text"],
+                    allowed_mcp=pack["allowed_mcp"],
+                    allowed_cli=pack["allowed_cli"],
+                    allow_kb_ask=pack["allow_kb_ask"],
+                    ignore_global_eng_rules=pack["ignore_global_eng_rules"],
                 )
                 run_res = await self.agy_runner.arun_role(
                     prompt,
                     self.schema_path,
                     cwd=workdir,
                     empty_gh_config_dir=sandbox_dir,
-                    mode=mode,
+                    mode=effective_mode,
+                    effort=pack["effort"],
+                    timeout_sec=pack["timeout_sec"],
+                    model=pack["model"],
                     conversation_id=conv_id,
                     on_start=lambda fp: self.store.update_task_fingerprint(task_id, fp),
                 )

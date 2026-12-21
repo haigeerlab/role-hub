@@ -6,5 +6,7 @@ model_tier: "balanced_coding"
 effort: "medium"
 timeout_sec: 600
 max_turns_before_restart: 1
+allow_kb_ask: true
+ignore_global_eng_rules: false
 allowed_mcp: []
-allowed_cli: ["git", "gh", "python3", "ruff", "arch-harness"]
+allowed_cli: ["git", "gh", "python3", "ruff", "arch-harness", "kb", "delegate"]
