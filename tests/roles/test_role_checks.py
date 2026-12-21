@@ -1,4 +1,4 @@
-"""L4 paired positive/negative tests for all 5 roles/*/check.py scripts."""
+"""L4 paired positive/negative tests for all roles/*/check.py scripts."""
 
 from __future__ import annotations
 
@@ -256,3 +256,113 @@ class TestRoleHarnessChecks(unittest.TestCase):
                 str(junit_skip),
             )
             self.assertEqual(j_fail.returncode, 1)
+
+    def test_security_positive_and_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cf_ok = Path(tmp) / "ok.txt"
+            cf_ok.write_text("docs/security-review.md\nspec/security-role.md\n", encoding="utf-8")
+            good = _run_check(
+                "security",
+                {
+                    "role": "security",
+                    "status": "PASS",
+                    "summary": "No security blockers found.",
+                    "signoffAction": "GRANT",
+                    "checklistItems": [{"id": "SEC-1", "checked": True, "text": "Auth boundary — verified"}],
+                },
+                Path(tmp),
+                "--changed-files",
+                str(cf_ok),
+            )
+            self.assertEqual(good.returncode, 0, good.stdout)
+
+            # Reject REQUEST_CLOSE
+            bad_close = _run_check(
+                "security",
+                {
+                    "role": "security",
+                    "status": "PASS",
+                    "signoffAction": "REQUEST_CLOSE",
+                    "checklistItems": [{"id": "SEC-1", "checked": True, "text": "ok"}],
+                },
+                Path(tmp),
+                "--changed-files",
+                str(cf_ok),
+            )
+            self.assertEqual(bad_close.returncode, 1)
+            self.assertIn("REQUEST_CLOSE", bad_close.stdout)
+
+            # Reject non-PASS GRANT, invalid SEC ID, unchecked item, forbidden paths
+            cf_bad = Path(tmp) / "bad.txt"
+            cf_bad.write_text(
+                "docs/../src/role_hub/core/models.py\n.github/workflows/ci.yml\nroles/security/check.py\n",
+                encoding="utf-8",
+            )
+            bad_gate = _run_check(
+                "security",
+                {
+                    "role": "security",
+                    "status": "FAIL",
+                    "signoffAction": "GRANT",
+                    "checklistItems": [
+                        {"id": "SEC-0", "checked": False, "text": "Invalid id"},
+                        {"id": "SEC-1", "checked": False, "text": "Fix auth guard"},
+                    ],
+                },
+                Path(tmp),
+                "--changed-files",
+                str(cf_bad),
+            )
+            self.assertEqual(bad_gate.returncode, 1)
+            self.assertIn("status=PASS", bad_gate.stdout)
+            self.assertIn("SEC-0", bad_gate.stdout)
+            self.assertIn("unchecked item [SEC-1]", bad_gate.stdout)
+            self.assertIn("docs/../src/role_hub/core/models.py", bad_gate.stdout)
+            self.assertIn(".github/workflows/ci.yml", bad_gate.stdout)
+            self.assertIn("roles/security/check.py", bad_gate.stdout)
+
+            # Reject secrets and local home paths without echoing plaintext
+            fake_tg = "123456789" + ":" + "mock_fake_token_" + "1234567890"
+            fake_gh = "ghp" + "_" + "mockfake" + "0" * 16
+            fake_sk = "sk" + "-" + "mockproj" + "0" * 16
+            fake_bearer = "Bearer " + "mocktokenvalue12345"
+            fake_home = "/" + "Users/" + "alice/secret"
+            fake_pem = "-----BEGIN " + "PRIVATE KEY-----"
+            bad_secrets = _run_check(
+                "security",
+                {
+                    "role": "security",
+                    "status": "FAIL",
+                    "summary": f"leaked {fake_tg} and {fake_gh}",
+                    "ownerReason": f"path {fake_home} and {fake_bearer}",
+                    "signoffAction": "NONE",
+                    "checklistItems": [
+                        {"id": "SEC-1", "checked": False, "text": f"key {fake_sk}"},
+                        {"id": "SEC-2", "checked": False, "text": f"pem {fake_pem}"},
+                    ],
+                },
+                Path(tmp),
+                "--changed-files",
+                str(cf_ok),
+            )
+            self.assertEqual(bad_secrets.returncode, 1)
+            self.assertIn("telegram_token", bad_secrets.stdout)
+            self.assertIn("github_token", bad_secrets.stdout)
+            self.assertIn("local_home_path", bad_secrets.stdout)
+            self.assertIn("bearer_token", bad_secrets.stdout)
+            self.assertIn("api_key", bad_secrets.stdout)
+            self.assertIn("pem_private_key", bad_secrets.stdout)
+            for secret in (fake_tg, fake_gh, fake_sk, fake_bearer, fake_home, fake_pem):
+                self.assertNotIn(secret, bad_secrets.stdout)
+                self.assertNotIn(secret, bad_secrets.stderr)
+
+            # Missing changed-files file must fail closed
+            missing_cf = _run_check(
+                "security",
+                {"role": "security", "status": "PASS", "signoffAction": "NONE"},
+                Path(tmp),
+                "--changed-files",
+                str(Path(tmp) / "does-not-exist.txt"),
+            )
+            self.assertEqual(missing_cf.returncode, 1)
+            self.assertIn("changed-files missing", missing_cf.stdout)
