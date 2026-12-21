@@ -27,17 +27,23 @@ def compute_stage_label_diff(
     return to_add, to_remove
 
 
-def _current_stage(labels: frozenset[str]) -> str | None:
-    for lbl in labels:
-        if lbl in ALL_STAGE_LABELS:
-            return lbl
-    return None
+def _current_stage(labels: frozenset[str]) -> tuple[str | None, bool]:
+    stages = sorted(lbl for lbl in labels if lbl in ALL_STAGE_LABELS)
+    if len(stages) > 1:
+        return None, True
+    return (stages[0] if stages else None), False
 
 
 def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> TransitionDecision:
     """Evaluate FLOWS-AND-STATES 1.2 transition rules purely in memory."""
     etype = event.event_type
-    stage = _current_stage(issue.labels)
+    stage, ambiguous = _current_stage(issue.labels)
+    if ambiguous:
+        return TransitionDecision(
+            allowed=False,
+            error_code=ErrorCode.ERR_CONTRACT_INVALID,
+            error_message="multiple mutually exclusive stage:* labels present on issue",
+        )
 
     if etype == "start_dev":
         if not issue.is_open or stage != StageLabel.PREP.value:
@@ -80,7 +86,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_AUTH_DENIED,
                 error_message="only architect can grant signoff:arch",
             )
-        if stage != StageLabel.IN_DEV.value or "needs:arch" not in issue.labels:
+        if not issue.is_open or stage != StageLabel.IN_DEV.value or "needs:arch" not in issue.labels:
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
@@ -133,7 +139,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_AUTH_DENIED,
                 error_message=f"actor '{event.actor}' cannot request staging changes",
             )
-        if stage != StageLabel.IN_STAGING.value:
+        if not issue.is_open or stage != StageLabel.IN_STAGING.value:
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
@@ -184,7 +190,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_AUTH_DENIED,
                 error_message="only developer lanes can resubmit fixes",
             )
-        if stage != StageLabel.CHANGES_REQUESTED.value:
+        if not issue.is_open or stage != StageLabel.CHANGES_REQUESTED.value:
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
@@ -200,7 +206,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_AUTH_DENIED,
                 error_message="only designer can grant signoff:design",
             )
-        if stage != StageLabel.IN_STAGING.value or "ui-change" not in issue.labels:
+        if not issue.is_open or stage != StageLabel.IN_STAGING.value or "ui-change" not in issue.labels:
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
@@ -237,6 +243,12 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,
                 error_message="qa_close requires open issue in stage:in-staging",
+            )
+        if event.target_sha and issue.deploy_sha and event.target_sha != issue.deploy_sha:
+            return TransitionDecision(
+                allowed=False,
+                error_code=ErrorCode.ERR_SIGNOFF_INVALIDATED,
+                error_message="target_sha conflicts with issue immutable deploy_sha",
             )
         ok, err_code, missing = check_qa_close_guard(
             issue.labels,
@@ -317,7 +329,7 @@ def evaluate_transition(issue: IssueSnapshot, event: TransitionEvent) -> Transit
                 error_code=ErrorCode.ERR_AUTH_DENIED,
                 error_message="only owner can execute /override-close",
             )
-        if stage not in (StageLabel.IN_STAGING.value, StageLabel.CHANGES_REQUESTED.value):
+        if not issue.is_open or stage not in (StageLabel.IN_STAGING.value, StageLabel.CHANGES_REQUESTED.value):
             return TransitionDecision(
                 allowed=False,
                 error_code=ErrorCode.ERR_CONTRACT_INVALID,

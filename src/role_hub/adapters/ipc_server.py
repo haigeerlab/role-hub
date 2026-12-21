@@ -60,6 +60,8 @@ class BridgeIpcServer:
         client_token: str,
         handler: RequestHandler,
     ) -> None:
+        if not client_token:
+            raise ValueError("bridge client_token must not be empty")
         self._socket_path = Path(socket_path)
         self._client_token = client_token
         self._handler = handler

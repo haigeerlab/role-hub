@@ -70,7 +70,7 @@ def verify_safe_delete_target(
 
     if require_git_worktree:
         git_marker = resolved_target / ".git"
-        if not git_marker.exists() or not git_marker.is_file():
+        if not git_marker.exists() or git_marker.is_symlink() or not git_marker.is_file():
             return False, None, "target lacks linked-worktree .git file ownership evidence"
         if registered_check is not None and not registered_check(str(resolved_target)):
             return False, None, "target worktree is not registered in SQLite managed_worktrees"
@@ -138,7 +138,11 @@ async def aget_dirty_files(repo_path: str | Path) -> list[str]:
 
 
 def get_changed_files(repo_path: str | Path, base_sha: str, target_sha: str) -> list[str]:
-    proc = _run_git(Path(repo_path), ["diff", "--name-only", f"{base_sha}..{target_sha}"])
+    from role_hub.core.parsers import is_valid_sha40
+
+    if not is_valid_sha40(base_sha) or not is_valid_sha40(target_sha):
+        raise ValueError("base_sha and target_sha must be valid 40-char hex SHAs")
+    proc = _run_git(Path(repo_path), ["diff", "--name-only", f"{base_sha}..{target_sha}", "--"])
     if proc.returncode != 0:
         raise RuntimeError(f"git diff --name-only failed: {redact_secrets(proc.stderr.strip())}")
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
@@ -155,6 +159,10 @@ def create_worktree(
     *,
     base_ref: str = "HEAD",
 ) -> Path:
+    if not branch_name or branch_name.startswith("-"):
+        raise ValueError("invalid branch_name")
+    if not base_ref or base_ref.startswith("-"):
+        raise ValueError("invalid base_ref")
     root = Path(worktree_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     wt_path = (root / branch_name).resolve()
@@ -171,7 +179,7 @@ def remove_worktree(
     worktree_path: str | Path,
     worktree_root: str | Path,
     *,
-    registered_check: Callable[[str], bool] | None = None,
+    registered_check: Callable[[str], bool],
 ) -> tuple[bool, str]:
     ok, resolved, reason = verify_safe_delete_target(
         worktree_path,

@@ -1,0 +1,15 @@
+schemaVersion: 1
+role_id: "architect"
+display_name: "架构师"
+required_labels_any: ["needs:arch"]
+inputs:
+  - "artifact-index.prd"
+  - "artifact-index.adr"
+  - "artifact-index.openapi"
+outputs:
+  - "artifact-index.adr"
+  - "artifact-index.openapi"
+allowed_write_labels: ["signoff:arch", "stage:changes-requested"]
+forbidden_actions: ["close_issue", "edit_business_code", "merge_pr"]
+checklist_prefix: "ARCH"
+pre_submit_check: "roles/architect/check.py"

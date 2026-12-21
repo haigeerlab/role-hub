@@ -1,0 +1,10 @@
+schemaVersion: 1
+role_id: "architect"
+agy_mode: "plan"
+sandbox: true
+model_tier: "flagship_reasoning"
+effort: "high"
+timeout_sec: 300
+max_turns_before_restart: 12
+allowed_mcp: []
+allowed_cli: ["gh", "git", "arch-harness"]

@@ -1,0 +1,10 @@
+schemaVersion: 1
+role_id: "qa"
+agy_mode: "accept-edits"
+sandbox: true
+model_tier: "balanced_long_context"
+effort: "medium"
+timeout_sec: 600
+max_turns_before_restart: 12
+allowed_mcp: ["playwright", "chrome-devtools"]
+allowed_cli: ["gh", "git"]

@@ -161,8 +161,8 @@ def evaluate_conflict_routing(
     Returns (decision, overlapping_files, error_code) where decision is one of:
     'proceed', 'defer_memo', or 'proceed_with_rebase_notice'.
     """
-    norm_hotfix = {p.replace("\\", "/").lstrip("./") for p in hotfix_target_files if p}
-    norm_feature = {p.replace("\\", "/").lstrip("./") for p in feature_dirty_files if p}
+    norm_hotfix = {p.replace("\\", "/").removeprefix("./") for p in hotfix_target_files if p}
+    norm_feature = {p.replace("\\", "/").removeprefix("./") for p in feature_dirty_files if p}
     overlap = sorted(norm_hotfix & norm_feature)
     if not overlap:
         return "proceed", [], None

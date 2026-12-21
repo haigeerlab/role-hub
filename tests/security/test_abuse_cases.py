@@ -15,7 +15,7 @@ from role_hub.adapters.ipc_server import BridgeIpcServer, generate_and_save_clie
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import ErrorCode, ok_envelope
-from role_hub.core.parsers import redact_secrets, validate_role_result
+from role_hub.core.parsers import find_forbidden_auto_close_refs, redact_secrets, validate_role_result
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 
@@ -155,6 +155,40 @@ class TestSecurityAbuseCases(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["action"], "CONFLICT")
         self.assertEqual(res["error_code"], ErrorCode.ERR_CONTRACT_INVALID)
 
+    async def test_ab06_dev_hotfix_auto_close_blocked_and_reopened(self) -> None:
+        # Defense 1: core parser rejects Fixes/Closes/Resolves #ID
+        self.assertEqual(find_forbidden_auto_close_refs("Fixes #128"), [128])
+        # Defense 2: roles/dev-hotfix/check.py blocks PR body with Fixes #128
+        import json
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        res_file = self.root / "res.json"
+        pr_file = self.root / "pr.md"
+        res_file.write_text(json.dumps({"role": "dev-hotfix", "signoffAction": "NONE"}), encoding="utf-8")
+        pr_file.write_text("Fixes #128", encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "roles" / "dev-hotfix" / "check.py"),
+                "--result",
+                str(res_file),
+                "--workspace",
+                str(self.root),
+                "--pr-body",
+                str(pr_file),
+                "--test-exit-code",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        # Defense 3: unauthorized closure without SQLite issue_closures is reopened
+        self.assertTrue(await self.dispatcher.audit_and_reopen_unauthorized_closure(self.proj, 128))
+
     async def test_ab07_burst_concurrency_and_deploy_debounce(self) -> None:
         for i in range(1, 21):
             await self.dispatcher.handle_tg_update(
@@ -210,9 +244,7 @@ class TestSecurityAbuseCases(unittest.IsolatedAsyncioTestCase):
             srv = BridgeIpcServer(sock, tok, lambda req: asyncio.sleep(0, result=ok_envelope().to_dict()))
             await srv.start()
             try:
-                denied = await asyncio.to_thread(
-                    send_ipc_request, sock, "", {"schemaVersion": 1, "action": "status"}
-                )
+                denied = await asyncio.to_thread(send_ipc_request, sock, "", {"schemaVersion": 1, "action": "status"})
                 self.assertFalse(denied["ok"])
                 self.assertEqual(denied["error"]["code"], ErrorCode.ERR_AUTH_DENIED.value)
             finally:

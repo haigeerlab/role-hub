@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         github=GitHubAdapter(),
         agy_runner=AgyRunner(state_dir=state_dir, use_sandbox_exec=True),
         roles_dir=args.roles_dir,
-        sandbox_root=state_dir / "sandbox",
+        sandbox_root=state_dir.parent / ".role-hub-sandbox",
         schema_path=args.schema,
     )
     token = generate_and_save_client_token(state_dir / "bridge.token")

@@ -1,0 +1,10 @@
+schemaVersion: 1
+role_id: "product"
+agy_mode: "plan"
+sandbox: true
+model_tier: "fast_low_cost"
+effort: "low"
+timeout_sec: 120
+max_turns_before_restart: 12
+allowed_mcp: []
+allowed_cli: ["gh"]

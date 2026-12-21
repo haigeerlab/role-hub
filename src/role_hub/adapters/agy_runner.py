@@ -131,7 +131,7 @@ def parse_stream_json(stdout: str) -> tuple[dict[str, Any] | None, str | None, d
 
 def kill_process_group(pgid: int, *, grace_sec: float = 3.0) -> None:
     """Terminate an entire session process group (SIGTERM -> SIGKILL)."""
-    if pgid <= 0:
+    if pgid <= 0 or pgid == os.getpgrp():
         return
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -254,11 +254,28 @@ class AgyRunner:
             sandbox=True,
         )
         profile_path: Path | None = None
-        if self._use_sandbox_exec and self._state_dir is not None:
+        if self._use_sandbox_exec:
+            if self._state_dir is None:
+                return {
+                    "ok": False,
+                    "error_code": ErrorCode.ERR_CONTRACT_INVALID.value,
+                    "message": "state_dir is required when use_sandbox_exec=True",
+                    "structured_output": None,
+                    "conversation_id": None,
+                    "usage": {},
+                }
             profile_path = Path(empty_gh_config_dir) / "deny_state.sb"
             prefix = build_sandbox_exec_prefix(self._state_dir, profile_path)
-            if prefix:
-                argv = [*prefix, *argv]
+            if prefix is None:
+                return {
+                    "ok": False,
+                    "error_code": ErrorCode.ERR_AGY_OFFLINE.value,
+                    "message": "sandbox-exec is required when use_sandbox_exec=True (fail-closed)",
+                    "structured_output": None,
+                    "conversation_id": None,
+                    "usage": {},
+                }
+            argv = [*prefix, *argv]
 
         env = build_isolated_env(empty_gh_config_dir, readonly_gh_token=readonly_gh_token)
         proc = subprocess.Popen(

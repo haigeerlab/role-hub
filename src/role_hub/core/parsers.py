@@ -35,11 +35,12 @@ SIGNOFF_MARKER_RE = re.compile(
 )
 
 FORBIDDEN_AUTO_CLOSE_RE = re.compile(
-    r"(?i)\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)\s+#([0-9]+)\b"
+    r"(?i)\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)"
+    r"(?:\s*:\s*|\s+)(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#([0-9]+)\b"
 )
 ALLOWED_REF_RE = re.compile(r"(?i)\b(?:refs|ref)\s+#([0-9]+)\b")
-HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+HEX_SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
+PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
 
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"), "[REDACTED_TG_TOKEN]"),

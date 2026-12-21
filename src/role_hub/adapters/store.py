@@ -726,6 +726,7 @@ class RoleHubStore:
                 task_id: str | None = None
                 action = "PROCEED"
                 err_code: ErrorCode | None = None
+                inserted_new_key = False
                 try:
                     if task_spec is not None:
                         task_id = task_spec.get("task_id") or _new_task_id()
@@ -735,6 +736,24 @@ class RoleHubStore:
                         "VALUES (?, ?, ?, ?, NULL, ?, ?)",
                         (idem_key, request_hash, task_id, IdemState.IN_PROGRESS.value, now, now),
                     )
+                    inserted_new_key = True
+                except sqlite3.IntegrityError:
+                    row = conn.execute(
+                        "SELECT request_hash, task_id, state FROM idempotency_keys WHERE idem_key = ?",
+                        (idem_key,),
+                    ).fetchone()
+                    if row is not None:
+                        action, err_code = evaluate_idempotency_claim(row["state"], row["request_hash"], request_hash)
+                        task_id = task_id or row["task_id"]
+
+                if action == "PROCEED":
+                    if not inserted_new_key:
+                        if task_spec is not None and task_id is None:
+                            task_id = task_spec.get("task_id") or _new_task_id()
+                        conn.execute(
+                            "UPDATE idempotency_keys SET state = ?, task_id = ?, started_at = ? WHERE idem_key = ?",
+                            (IdemState.IN_PROGRESS.value, task_id, now, idem_key),
+                        )
                     if task_spec is not None and task_id is not None:
                         conn.execute(
                             "INSERT INTO tasks (task_id, project_id, issue_id, from_role, to_role, mode, status, "
@@ -754,14 +773,6 @@ class RoleHubStore:
                                 now,
                             ),
                         )
-                except sqlite3.IntegrityError:
-                    row = conn.execute(
-                        "SELECT request_hash, task_id, state FROM idempotency_keys WHERE idem_key = ?",
-                        (idem_key,),
-                    ).fetchone()
-                    if row is not None:
-                        action, err_code = evaluate_idempotency_claim(row["state"], row["request_hash"], request_hash)
-                        task_id = row["task_id"]
 
                 conn.execute(
                     "INSERT INTO tg_bot_cursors (bot_id, last_update_id, updated_at) VALUES (?, ?, ?) "

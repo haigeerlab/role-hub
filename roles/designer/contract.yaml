@@ -1,0 +1,16 @@
+schemaVersion: 1
+role_id: "designer"
+display_name: "设计师"
+required_labels_any: ["ui-change"]
+inputs:
+  - "artifact-index.prd"
+  - "artifact-index.prototype"
+  - "DESIGN.md"
+outputs:
+  - "artifact-index.design_canvas"
+  - "artifact-index.design_doc"
+  - "artifact-index.tokens"
+allowed_write_labels: ["signoff:design", "stage:changes-requested"]
+forbidden_actions: ["close_issue", "edit_business_code", "merge_pr"]
+checklist_prefix: "UI"
+pre_submit_check: "roles/designer/check.py"

@@ -1,0 +1,14 @@
+schemaVersion: 1
+role_id: "qa"
+display_name: "测试"
+required_labels_any: ["needs:qa"]
+inputs:
+  - "artifact-index.prd"
+  - "artifact-index.design_doc"
+  - "artifact-index.test_plan"
+outputs:
+  - "artifact-index.test_plan"
+allowed_write_labels: ["signoff:qa", "status:ready-for-prod", "stage:changes-requested", "invalid", "duplicate"]
+forbidden_actions: ["edit_business_code", "merge_pr", "override_close"]
+checklist_prefix: "QA"
+pre_submit_check: "roles/qa/check.py"

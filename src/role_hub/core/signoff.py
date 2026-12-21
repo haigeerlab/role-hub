@@ -118,6 +118,8 @@ def check_qa_close_guard(
             missing.append("signoff:design (missing or invalidated)")
         elif deploy_sha and design_sig.deploy_sha != deploy_sha:
             missing.append("signoff:design (deploy_sha mismatch)")
+        elif design_sig.generation != current_generation:
+            missing.append("signoff:design (stale generation)")
         for item_id in unchecked_checklists:
             if item_id.startswith("UI-"):
                 missing.append(f"unchecked [{item_id}]")
@@ -126,6 +128,10 @@ def check_qa_close_guard(
         arch_sig = trusted_signoffs.get(RoleId.ARCHITECT.value)
         if arch_sig is None or arch_sig.status != SignoffStatus.PASS:
             missing.append("signoff:arch (missing or invalidated)")
+        elif deploy_sha and arch_sig.deploy_sha != deploy_sha:
+            missing.append("signoff:arch (deploy_sha mismatch)")
+        elif arch_sig.generation != current_generation:
+            missing.append("signoff:arch (stale generation)")
         for item_id in unchecked_checklists:
             if item_id.startswith("ARCH-"):
                 missing.append(f"unchecked [{item_id}]")

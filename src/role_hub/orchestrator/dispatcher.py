@@ -674,8 +674,13 @@ class RoleHubDispatcher:
                     proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 连续 2 轮阻断，等待 owner /approve。"
                 )
 
-            # Persist trusted signoff & outbox event atomically when granted
-            if parsed_res.signoff_action == SignoffAction.GRANT and parsed_res.status.value == "PASS" and deploy_sha:
+            # Persist trusted signoff & outbox event atomically when granted (only signoff-bearing roles)
+            if (
+                parsed_res.signoff_action == SignoffAction.GRANT
+                and role_id in (RoleId.ARCHITECT.value, RoleId.DESIGNER.value, RoleId.QA.value)
+                and parsed_res.status.value == "PASS"
+                and deploy_sha
+            ):
                 rec = SignoffRecord(
                     project_id=proj.project_id,
                     issue_id=issue_id,

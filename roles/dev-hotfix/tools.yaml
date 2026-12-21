@@ -1,0 +1,10 @@
+schemaVersion: 1
+role_id: "dev-hotfix"
+agy_mode: "accept-edits"
+sandbox: true
+model_tier: "balanced_coding"
+effort: "medium"
+timeout_sec: 600
+max_turns_before_restart: 1
+allowed_mcp: []
+allowed_cli: ["git", "gh", "python3", "ruff", "arch-harness"]

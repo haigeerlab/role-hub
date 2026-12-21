@@ -115,6 +115,52 @@ class TestRoleHubStore(unittest.TestCase):
         self.assertEqual(dup["action"], "IN_FLIGHT")
         self.assertEqual(self.store.get_tg_cursor("main-bot"), 43)
 
+        # FAILED_RETRYABLE re-entry must transition back to IN_PROGRESS and enqueue task
+        self.store.complete_idempotency_key("tg:-100:5", IdemState.FAILED_RETRYABLE)
+        retry = self.store.enqueue_task_and_advance_tg_cursor(
+            bot_id="main-bot",
+            update_id=44,
+            idem_key="tg:-100:5",
+            request_hash="h42",
+            task_spec={
+                "task_id": "t_retry_44",
+                "project_id": "p",
+                "issue_id": 1,
+                "from_role": "owner",
+                "to_role": "designer",
+                "mode": "tg_mention",
+                "payload": {"text": "@designer retry"},
+            },
+        )
+        self.assertEqual(retry["action"], "PROCEED")
+        self.assertEqual(retry["task_id"], "t_retry_44")
+        self.assertIsNotNone(self.store.get_task("t_retry_44"))
+        idem_after = self.store.get_idempotency_key("tg:-100:5")
+        assert idem_after is not None
+        self.assertEqual(idem_after["state"], "IN_PROGRESS")
+
+        # Task constraint error must roll back the idempotency insert and cursor advance
+        import sqlite3
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id="main-bot",
+                update_id=99,
+                idem_key="tg:-100:99",
+                request_hash="h99",
+                task_spec={
+                    "task_id": "t_retry_44",
+                    "project_id": "p",
+                    "issue_id": 1,
+                    "from_role": "owner",
+                    "to_role": "designer",
+                    "mode": "tg_mention",
+                    "payload": {},
+                },
+            )
+        self.assertIsNone(self.store.get_idempotency_key("tg:-100:99"))
+        self.assertEqual(self.store.get_tg_cursor("main-bot"), 44)
+
     def test_outbox_retry_and_dead(self) -> None:
         eid = self.store.enqueue_outbox("telegram", "send_message", {"text": "hi"})
         due = self.store.fetch_due_outbox()

@@ -350,6 +350,20 @@ class TestStateMachine(unittest.TestCase):
         self.assertEqual(rel.labels_to_add, ("released:v1.0.0",))
         self.assertEqual(rel.labels_to_remove, ("status:ready-for-prod",))
 
+        self.assertEqual(
+            evaluate_transition(
+                IssueSnapshot("p", 1, frozenset({"stage:in-staging", "stage:changes-requested"})),
+                TransitionEvent("qa_close", "qa"),
+            ).error_code,
+            ErrorCode.ERR_CONTRACT_INVALID,
+        )
+        self.assertEqual(
+            evaluate_transition(
+                staging,
+                TransitionEvent("qa_close", "qa", target_sha=SHA2, task_generation=2),
+            ).error_code,
+            ErrorCode.ERR_SIGNOFF_INVALIDATED,
+        )
         self.assertFalse(evaluate_transition(staging, TransitionEvent("unknown_evt", "owner")).allowed)
 
     def test_batch_last_green_and_closure_auth(self) -> None:

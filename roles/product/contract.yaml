@@ -1,0 +1,13 @@
+schemaVersion: 1
+role_id: "product"
+display_name: "产品"
+required_labels_any: ["type:feature", "type:chore"]
+inputs:
+  - "issue.body"
+outputs:
+  - "artifact-index.prd"
+  - "artifact-index.prototype"
+allowed_write_labels: ["stage:prep", "stage:changes-requested"]
+forbidden_actions: ["close_issue", "edit_business_code", "merge_pr"]
+checklist_prefix: "PM"
+pre_submit_check: "roles/product/check.py"

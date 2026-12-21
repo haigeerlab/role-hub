@@ -1,0 +1,13 @@
+schemaVersion: 1
+role_id: "dev-hotfix"
+display_name: "热修值班"
+required_labels_any: ["type:bug"]
+inputs:
+  - "issue.body"
+  - "artifact-index.test_plan"
+outputs:
+  - "artifact-index.prs"
+allowed_write_labels: ["stage:in-dev"]
+forbidden_actions: ["close_issue", "grant_signoff", "merge_pr"]
+checklist_prefix: null
+pre_submit_check: "roles/dev-hotfix/check.py"

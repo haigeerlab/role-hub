@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "role",
+    "status",
+    "summary",
+    "artifacts",
+    "checklistItems",
+    "signoffAction",
+    "needsOwner"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "role": { "type": "string", "enum": ["architect", "designer", "dev-hotfix", "product", "qa"] },
+    "status": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "STALE", "SKIPPED"] },
+    "summary": { "type": "string", "maxLength": 400 },
+    "artifacts": { "type": "array", "items": { "type": "string" } },
+    "checklistItems": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "checked", "text"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^(UI|QA|ARCH|PM)-[1-9][0-9]*$" },
+          "checked": { "type": "boolean" },
+          "text": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "signoffAction": { "type": "string", "enum": ["NONE", "GRANT", "REVOKE", "REQUEST_CLOSE"] },
+    "headSha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" },
+    "needsOwner": { "type": "boolean" },
+    "ownerReason": { "type": ["string", "null"] }
+  },
+  "additionalProperties": false
+}

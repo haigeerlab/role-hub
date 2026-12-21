@@ -50,8 +50,10 @@ class TestModelsAndParsers(unittest.TestCase):
         h2 = compute_request_hash({"a": 1, "b": 2})
         self.assertEqual(h1, h2)
         self.assertTrue(is_valid_sha40(VALID_SHA))
+        self.assertFalse(is_valid_sha40(VALID_SHA + "\n"))
         self.assertFalse(is_valid_sha40("abc"))
         self.assertTrue(is_valid_project_id("pilot-app_1.0"))
+        self.assertFalse(is_valid_project_id("pilot\n"))
         self.assertFalse(is_valid_project_id("../escape"))
         self.assertFalse(is_valid_project_id("a..b"))
 
@@ -124,7 +126,10 @@ class TestModelsAndParsers(unittest.TestCase):
         self.assertIsNone(parse_signoff_marker("plain text"))
         self.assertIsNone(parse_signoff_marker(none_val))
 
-        self.assertEqual(find_forbidden_auto_close_refs("Fixes #12 and closes #34 and Resolve #56"), [12, 34, 56])
+        self.assertEqual(
+            find_forbidden_auto_close_refs("Fixes: #12 and Closes org/repo#34 and Resolve #56"),
+            [12, 34, 56],
+        )
         self.assertEqual(find_forbidden_auto_close_refs("Refs #12"), [])
         self.assertEqual(find_forbidden_auto_close_refs(none_val), [])
         self.assertEqual(find_allowed_refs("Refs #12, ref #99"), [12, 99])
@@ -240,7 +245,7 @@ class TestModelsAndParsers(unittest.TestCase):
     def test_redact_secrets(self) -> None:
         fake_tg = "123456789" + ":" + "mock_fake_token_" + "1234567890"
         fake_gh = "ghp" + "_" + "mockfake" + "0" * 16
-        fake_home = "/Users/" + "alice/secret"
+        fake_home = "/" + "Users/" + "alice/secret"
         raw = f"err {fake_tg} and {fake_gh} Bearer mocktokenvalue12345 {fake_home} custom=XYZ"
         red = redact_secrets(raw, extra_secrets=("XYZ",))
         self.assertNotIn(fake_tg, red)
