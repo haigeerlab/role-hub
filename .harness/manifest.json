@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "repoShape": "single",
+  "blueprint": "contract-core",
+  "languages": [
+    "py"
+  ],
+  "unitRoots": [
+    "."
+  ],
+  "protectedPaths": [
+    "CONSTRAINTS.md"
+  ],
+  "units": [
+    {
+      "path": ".",
+      "capabilities": [
+        "python-cli"
+      ],
+      "ruleKey": "role-hub"
+    }
+  ],
+  "gates": {
+    "lint": {
+      "status": "enabled",
+      "command": [
+        "ruff",
+        "check",
+        "src",
+        "tests"
+      ]
+    },
+    "test": {
+      "status": "enabled",
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-v"
+      ]
+    }
+  },
+  "exemptions": []
+}

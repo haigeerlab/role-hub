@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+if command -v arch-harness >/dev/null 2>&1; then
+  HARNESS_BIN="$(command -v arch-harness)"
+elif [ -x "$HOME/.local/bin/arch-harness" ]; then
+  HARNESS_BIN="$HOME/.local/bin/arch-harness"
+elif [ -x "$REPO_ROOT/.venv/bin/arch-harness" ]; then
+  HARNESS_BIN="$REPO_ROOT/.venv/bin/arch-harness"
+else
+  echo "[pre-commit] arch-harness not found in PATH, \$HOME/.local/bin, or .venv/bin" >&2
+  exit 1
+fi
+
+"$HARNESS_BIN" floor --repo "$REPO_ROOT"
+"$HARNESS_BIN" structure --repo "$REPO_ROOT"

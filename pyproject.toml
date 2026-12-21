@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "role-hub"
+version = "0.1.0"
+description = "Multi-role AI R&D collaboration gateway, role harness packages, and GitHub signoff controller."
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+    "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "coverage>=7.0",
+    "ruff>=0.10",
+]
+
+[project.scripts]
+role-hubd = "role_hub.cli.daemon:main"
+role-hub-bridge = "role_hub.cli.bridge:main"
+role-hub-mcp = "role_hub.cli.mcp_server:main"
+role-hub = "role_hub.cli.doctor:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.coverage.run]
+branch = true
+source = ["src/role_hub/core"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

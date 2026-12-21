@@ -1,0 +1,18 @@
+version: 1
+enabled: true
+profile: lite
+forge: local
+template: service
+takeover:
+  design: reviewer
+  merge: human
+  release: human
+t4_policy:
+  mode: anti-mistake
+  allowed_approvers: []
+checks:
+  full: "pytest"
+  quick: "pytest -q"
+release:
+  mode: none
+  driver: custom
