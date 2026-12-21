@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import ssl
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from role_hub.core.models import ROLE_DISPLAY_NAMES
 from role_hub.core.parsers import redact_secrets
 
 HttpPostFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
+
+
+def _build_ssl_context() -> ssl.SSLContext | None:
+    """Use macOS system CA bundle when Python.org framework lacks a default cafile (TLS stays verified)."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return None
+    paths = ssl.get_default_verify_paths()
+    if paths.cafile and Path(paths.cafile).is_file():
+        return None
+    for candidate in (paths.openssl_cafile, "/etc/ssl/cert.pem"):
+        if candidate and Path(candidate).is_file():
+            return ssl.create_default_context(cafile=candidate)
+    return None
 
 
 def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -22,7 +38,7 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> dic
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

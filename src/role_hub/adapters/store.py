@@ -1103,6 +1103,20 @@ class RoleHubStore:
 
         return self._call(_op)
 
+    def list_active_worktrees(self, project_id: str, issue_id: int) -> list[dict[str, Any]]:
+        def _op() -> list[dict[str, Any]]:
+            rows = (
+                self._conn_or_raise()
+                .execute(
+                    "SELECT * FROM managed_worktrees WHERE project_id = ? AND issue_id = ? AND status = 'ACTIVE'",
+                    (project_id, issue_id),
+                )
+                .fetchall()
+            )
+            return [dict(row) for row in rows]
+
+        return self._call(_op)
+
     def mark_worktree_cleaned(self, project_id: str, worktree_path: str) -> None:
         def _op() -> None:
             self._conn_or_raise().execute(

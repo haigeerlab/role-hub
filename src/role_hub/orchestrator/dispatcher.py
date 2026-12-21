@@ -17,7 +17,9 @@ from role_hub.adapters.agy_runner import AgyRunner
 from role_hub.adapters.git_worktree import (
     cleanup_sandbox_dir,
     create_sandbox_dir,
+    get_changed_files,
     get_dirty_files,
+    remove_worktree,
 )
 from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.memos import append_conflict_memo
@@ -25,6 +27,7 @@ from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.circuit import evaluate_circuit_event, evaluate_session_rotation
 from role_hub.core.models import (
+    ROLE_SIGNOFF_LABELS,
     CloseReason,
     ErrorCode,
     IdemState,
@@ -33,6 +36,7 @@ from role_hub.core.models import (
     SignoffAction,
     SignoffRecord,
     SignoffStatus,
+    StageLabel,
     TaskStatus,
     TransitionEvent,
     error_envelope,
@@ -41,11 +45,13 @@ from role_hub.core.models import (
 from role_hub.core.parsers import (
     compute_request_hash,
     format_signoff_marker,
+    is_valid_sha40,
     redact_secrets,
     validate_role_result,
     validate_tg_update,
 )
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent
+from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
 
 
@@ -144,6 +150,7 @@ class RoleHubDispatcher:
         max_concurrency: int = 2,
         memos_root: str | Path | None = None,
         check_runner: Callable[[Path, Path, Path], subprocess.CompletedProcess[str]] | None = None,
+        regression: Any | None = None,
     ) -> None:
         self.store = store
         self.projects = projects
@@ -158,6 +165,7 @@ class RoleHubDispatcher:
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
         self._memos_root = memos_root
         self._check_runner = check_runner
+        self._regression = regression
         self.paused = False
         self.last_agy_health: dict[str, Any] = {"ok": True, "error_code": None, "checked_at": 0}
         self._task_events: dict[str, asyncio.Event] = {}
@@ -353,16 +361,111 @@ class RoleHubDispatcher:
                 for pair in ("designer:developer", "qa:developer", "architect:developer"):
                     self.store.save_circuit(proj.project_id, issue_id, pair, 0, False, "owner approved")
             return ok_envelope({"approved": True, "args": list(args)}).to_dict()
+        if cmd == "/deployed":
+            issue_ids: list[int] = []
+            sha = ""
+            for tok in args:
+                cleaned = tok.lstrip("#")
+                if tok.startswith("#") and cleaned.isdigit():
+                    issue_ids.append(int(cleaned))
+                elif is_valid_sha40(tok):
+                    sha = tok
+            if not sha:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/deployed requires an immutable 40-char deploy_sha"
+                ).to_dict()
+            if self._regression is None:
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "regression coordinator is not configured"
+                ).to_dict()
+            res = await self._regression.register_deploy_event(proj, sha, issue_ids)
+            return ok_envelope(res).to_dict()
+        if cmd == "/override-close":
+            if len(args) < 2 or not args[0].lstrip("#").isdigit():
+                return error_envelope(
+                    ErrorCode.ERR_CONTRACT_INVALID, "/override-close requires #<issue_id> <reason>"
+                ).to_dict()
+            issue_id = int(args[0].lstrip("#"))
+            reason = " ".join(args[1:]).strip()
+            issue_data = await self.github.aget_issue(proj.repo, issue_id)
+            raw_labels = issue_data.get("labels", []) if isinstance(issue_data, dict) else []
+            labels = frozenset(str(lb["name"]) if isinstance(lb, dict) else str(lb) for lb in raw_labels)
+            is_open = str(issue_data.get("state", "OPEN")).upper() == "OPEN" if isinstance(issue_data, dict) else True
+            decision = evaluate_transition(
+                IssueSnapshot(proj.project_id, issue_id, labels, is_open=is_open),
+                TransitionEvent("override_close", "owner", reason=reason),
+            )
+            if not decision.allowed:
+                return error_envelope(
+                    decision.error_code or ErrorCode.ERR_CONTRACT_INVALID,
+                    decision.error_message or "override_close rejected",
+                ).to_dict()
+            self.store.record_issue_closure(proj.project_id, issue_id, CloseReason.OVERRIDE_CLOSE)
+            self.store.retire_sessions_for_issue(proj.project_id, issue_id)
+            self.store.enqueue_outbox(
+                "github",
+                "add_label",
+                {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "labels": ["override:closed"]},
+            )
+            self.store.enqueue_outbox(
+                "github",
+                "close_issue",
+                {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "reason": "override_close"},
+            )
+            if decision.create_followup_issue:
+                carry = [lb for lb in decision.followup_labels if lb in ("ui-change", "needs:arch")]
+                carry_str = ", ".join(carry) if carry else "N/A"
+                self.store.enqueue_outbox(
+                    "github",
+                    "create_issue",
+                    {
+                        "project_id": proj.project_id,
+                        "repo": proj.repo,
+                        "issue_id": issue_id,
+                        "title": f"[Followup] 遗留走查：#{issue_id}",
+                        "body": (
+                            f"源自 #{issue_id} 的 P0 `/override-close` 特批放行遗留走查单。\n\n"
+                            f"- 特批理由：{reason}\n"
+                            f"- 继承走查标签：{carry_str}\n"
+                            f"- 当前阶段：`{StageLabel.IN_STAGING.value}`\n"
+                        ),
+                        "labels": list(decision.followup_labels),
+                    },
+                )
+            self._enqueue_tg_alert(proj, f"已执行 /override-close #{issue_id}，并入队创建 type:followup 遗留单。")
+            return ok_envelope({"overrideClosed": issue_id, "followupLabels": list(decision.followup_labels)}).to_dict()
         if cmd == "/cancel" and args and args[0].lstrip("#").isdigit():
             issue_id = int(args[0].lstrip("#"))
             self.store.record_issue_closure(proj.project_id, issue_id, CloseReason.CANCELLED)
             self.store.retire_sessions_for_issue(proj.project_id, issue_id)
+            cleaned: list[str] = []
+            cleanup_errors: list[str] = []
+            for wt in self.store.list_active_worktrees(proj.project_id, issue_id):
+                wt_path = str(wt["worktree_path"])
+                ok, reason = remove_worktree(
+                    proj.local_path,
+                    wt_path,
+                    proj.worktree_root,
+                    registered_check=lambda p: self.store.is_worktree_registered(proj.project_id, p),
+                )
+                if ok:
+                    self.store.mark_worktree_cleaned(proj.project_id, wt_path)
+                    cleaned.append(wt_path)
+                else:
+                    cleanup_errors.append(reason)
+            self.store.enqueue_outbox(
+                "github",
+                "add_label",
+                {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "labels": ["cancelled"]},
+            )
             self.store.enqueue_outbox(
                 "github",
                 "close_issue",
                 {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "reason": "cancelled"},
             )
-            return ok_envelope({"cancelled": issue_id}).to_dict()
+            return ok_envelope(
+                {"cancelled": issue_id, "cleanedWorktrees": cleaned, "cleanupErrors": cleanup_errors}
+            ).to_dict()
         return ok_envelope({"command": cmd, "args": list(args)}).to_dict()
 
     # --- Dual-lane conflict pre-check ---
@@ -417,6 +520,53 @@ class RoleHubDispatcher:
         )
         self._enqueue_tg_alert(proj, f"告警：#{issue_id} 被未授权关闭，已自动重开并恢复 stage:in-staging。")
         return True
+
+    # --- Domain-glob signoff invalidation ---
+    def sync_signoff_invalidation(
+        self,
+        proj: ProjectConfig,
+        issue_id: int,
+        base_sha: str,
+        target_sha: str,
+    ) -> list[str]:
+        """Invalidate trusted signoffs whose domain globs overlap git diff base..target."""
+        changed = get_changed_files(proj.local_path, base_sha, target_sha)
+        signoffs = self.store.get_signoffs(proj.project_id, issue_id)
+        invalidated = evaluate_signoff_invalidation(
+            signoffs,
+            changed,
+            proj.ui_globs,
+            proj.arch_globs,
+            has_issue_code_change=bool(changed),
+        )
+        for role_id in invalidated:
+            existing = signoffs.get(role_id)
+            if existing is None:
+                continue
+            self.store.upsert_signoff(
+                SignoffRecord(
+                    project_id=proj.project_id,
+                    issue_id=issue_id,
+                    role_id=role_id,
+                    task_id=existing.task_id,
+                    deploy_sha=existing.deploy_sha,
+                    status=SignoffStatus.STALE,
+                    generation=existing.generation,
+                )
+            )
+            label = ROLE_SIGNOFF_LABELS.get(role_id)
+            if label:
+                self.store.enqueue_outbox(
+                    "github",
+                    "remove_label",
+                    {"project_id": proj.project_id, "repo": proj.repo, "issue_id": issue_id, "labels": [label]},
+                )
+            self._enqueue_tg_alert(
+                proj,
+                f"ERR_SIGNOFF_INVALIDATED: #{issue_id} 命中变更域，"
+                f"已撤销 {label or role_id}（STALE），请 @{role_id} 复核。",
+            )
+        return invalidated
 
     # --- IPC bridge handler ---
     async def handle_bridge_request(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -515,7 +665,9 @@ class RoleHubDispatcher:
         )
         self.store.complete_idempotency_key(idem_key, IdemState.IN_PROGRESS, task_id=task_id)
         bg = asyncio.create_task(
-            self.execute_task(proj, task_id, req["to"], req["issue"], req["message"], idem_key=idem_key)
+            self.execute_task(
+                proj, task_id, req["to"], req["issue"], req["message"], idem_key=idem_key, mirror_to_tg=True
+            )
         )
         self._background_tasks.add(bg)
         bg.add_done_callback(self._background_tasks.discard)
@@ -543,6 +695,14 @@ class RoleHubDispatcher:
         deploy_sha: str | None = None,
         issue_labels: frozenset[str] = frozenset(),
         idem_key: str | None = None,
+        report_path: str | Path | None = None,
+        changed_files: list[str] | None = None,
+        pr_body: str | None = None,
+        test_exit_code: int | None = None,
+        diff_text: str | None = None,
+        artifact_index_yaml: str = "{}",
+        cwd_override: str | Path | None = None,
+        mirror_to_tg: bool = False,
     ) -> dict[str, Any]:
         evt = self._get_task_event(task_id)
         pair_key = f"{role_id}:developer"
@@ -571,14 +731,17 @@ class RoleHubDispatcher:
                 conv_id = None
                 turn_count = 0
 
+            workdir = Path(cwd_override) if cwd_override is not None else Path(proj.local_path)
+            constraints_file = workdir / "CONSTRAINTS.md"
+            constraints_text = constraints_file.read_text(encoding="utf-8") if constraints_file.is_file() else ""
             sandbox_dir = create_sandbox_dir(self.sandbox_root, task_id)
             try:
                 persona_file = self.roles_dir / role_id / "persona.md"
                 persona_text = persona_file.read_text(encoding="utf-8") if persona_file.exists() else f"Role: {role_id}"
                 prompt = assemble_role_prompt(
                     persona_text=persona_text,
-                    constraints_text="",
-                    artifact_index_yaml="{}",
+                    constraints_text=constraints_text,
+                    artifact_index_yaml=artifact_index_yaml,
                     trigger_message=message,
                     contract_summary=f"Role={role_id}",
                     issue_id=issue_id,
@@ -587,7 +750,7 @@ class RoleHubDispatcher:
                 run_res = await self.agy_runner.arun_role(
                     prompt,
                     self.schema_path,
-                    cwd=proj.local_path,
+                    cwd=workdir,
                     empty_gh_config_dir=sandbox_dir,
                     mode=mode,
                     conversation_id=conv_id,
@@ -627,18 +790,49 @@ class RoleHubDispatcher:
                     rj = res_file / "result.json"
                     rj.write_text(json.dumps(run_res["structured_output"]), encoding="utf-8")
                     if self._check_runner is not None:
-                        chk = self._check_runner(check_script, rj, Path(proj.local_path))
+                        chk = self._check_runner(check_script, rj, workdir)
                     else:
+                        cmd_args = [
+                            sys.executable,
+                            str(check_script),
+                            "--result",
+                            str(rj),
+                            "--workspace",
+                            str(workdir),
+                        ]
+                        if role_id == RoleId.QA.value:
+                            resolved_report: Path | None = Path(report_path) if report_path else None
+                            if resolved_report is None:
+                                for art in parsed_res.artifacts:
+                                    if art.lower().endswith((".json", ".xml")):
+                                        cand = (workdir / art).resolve()
+                                        if cand.is_relative_to(workdir.resolve()) and cand.is_file():
+                                            resolved_report = cand
+                                            break
+                            if resolved_report is not None:
+                                cmd_args.extend(["--report", str(resolved_report)])
+                            if diff_text is not None:
+                                diff_file = res_file / "test.diff"
+                                diff_file.write_text(diff_text, encoding="utf-8")
+                                cmd_args.extend(["--diff", str(diff_file)])
+                        elif role_id == RoleId.ARCHITECT.value:
+                            cf_file = res_file / "changed_files.txt"
+                            cf_file.write_text("\n".join(changed_files or []), encoding="utf-8")
+                            cmd_args.extend(["--changed-files", str(cf_file)])
+                        elif role_id == RoleId.DEV_HOTFIX.value:
+                            pr_file = res_file / "pr_body.md"
+                            pr_file.write_text(pr_body or "", encoding="utf-8")
+                            cmd_args.extend(
+                                [
+                                    "--pr-body",
+                                    str(pr_file),
+                                    "--test-exit-code",
+                                    str(0 if test_exit_code is None else test_exit_code),
+                                ]
+                            )
                         chk = await asyncio.to_thread(
                             subprocess.run,
-                            [
-                                sys.executable,
-                                str(check_script),
-                                "--result",
-                                str(rj),
-                                "--workspace",
-                                str(proj.local_path),
-                            ],
+                            cmd_args,
                             capture_output=True,
                             text=True,
                             shell=False,
@@ -674,6 +868,21 @@ class RoleHubDispatcher:
                     proj, f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 连续 2 轮阻断，等待 owner /approve。"
                 )
 
+            if parsed_res.checklist_items:
+                self.store.upsert_checklist_items(
+                    proj.project_id,
+                    issue_id,
+                    [
+                        {
+                            "item_id": item.item_id,
+                            "prefix": item.prefix,
+                            "checked": item.checked,
+                            "text": item.text,
+                        }
+                        for item in parsed_res.checklist_items
+                    ],
+                )
+
             # Persist trusted signoff & outbox event atomically when granted (only signoff-bearing roles)
             if (
                 parsed_res.signoff_action == SignoffAction.GRANT
@@ -691,6 +900,18 @@ class RoleHubDispatcher:
                     generation=generation,
                 )
                 self.store.upsert_signoff(rec)
+                signoff_label = ROLE_SIGNOFF_LABELS.get(role_id)
+                if signoff_label:
+                    self.store.enqueue_outbox(
+                        "github",
+                        "add_label",
+                        {
+                            "project_id": proj.project_id,
+                            "repo": proj.repo,
+                            "issue_id": issue_id,
+                            "labels": [signoff_label],
+                        },
+                    )
                 self.store.enqueue_outbox(
                     "github",
                     "comment",
@@ -722,6 +943,16 @@ class RoleHubDispatcher:
                     self.store.record_issue_closure(proj.project_id, issue_id, CloseReason.QA_PASS, task_id=task_id)
                     self.store.enqueue_outbox(
                         "github",
+                        "add_label",
+                        {
+                            "project_id": proj.project_id,
+                            "repo": proj.repo,
+                            "issue_id": issue_id,
+                            "labels": ["status:ready-for-prod"],
+                        },
+                    )
+                    self.store.enqueue_outbox(
+                        "github",
                         "close_issue",
                         {
                             "project_id": proj.project_id,
@@ -740,6 +971,13 @@ class RoleHubDispatcher:
                     }
 
             final_status = TaskStatus(parsed_res.status.value)
+            if mirror_to_tg:
+                art_str = ", ".join(parsed_res.artifacts[:3]) if parsed_res.artifacts else "N/A"
+                formatted = self.telegram.format_role_message(
+                    role_id,
+                    f"#{issue_id} {final_status.value}\n产物：{art_str}\n摘要：{parsed_res.summary}",
+                )
+                self._enqueue_tg_alert(proj, formatted)
             self.store.complete_task(task_id, final_status, result=run_res["structured_output"])
             if idem_key:
                 self.store.complete_idempotency_key(
@@ -800,6 +1038,15 @@ class RoleHubDispatcher:
                         await self.github.aclose_issue(payload["repo"], issue_id)
                     elif action == "add_label":
                         await self.github.aadd_labels(payload["repo"], issue_id, payload["labels"])
+                    elif action == "remove_label":
+                        await self.github.aremove_labels(payload["repo"], issue_id, payload["labels"])
+                    elif action == "create_issue":
+                        await self.github.acreate_issue(
+                            payload["repo"],
+                            payload["title"],
+                            payload["body"],
+                            payload.get("labels", ()),
+                        )
                     elif action == "comment":
                         await self.github.acomment_issue(payload["repo"], issue_id, payload["body"])
                     self.store.mark_outbox_sent(eid)

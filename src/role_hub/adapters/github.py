@@ -56,8 +56,8 @@ class GitHubAdapter:
         return path
 
     # --- Read-only operations ---
-    def check_auth(self) -> dict[str, Any]:
-        proc = self._runner([self._gh_bin, "auth", "status"], 10.0)
+    def check_auth(self, *, hostname: str = "github.com") -> dict[str, Any]:
+        proc = self._runner([self._gh_bin, "auth", "status", "--active", "--hostname", hostname], 10.0)
         return {
             "ok": proc.returncode == 0,
             "summary": redact_secrets((proc.stdout or proc.stderr or "").strip()[:240]),
