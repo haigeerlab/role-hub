@@ -21,7 +21,7 @@
 - `src/role_hub/adapters/`: L2 thin I/O adapters (SQLite WAL single-thread executor, Telegram, GitHub `gh`, Git Worktree + 3-check cleanup, `agy` runner, Unix Socket `0600` IPC, memos).
 - `src/role_hub/orchestrator/`: L3 single use-case core (`dispatcher`, `regression`, `scheduler`).
 - `src/role_hub/cli/`: L4 thin entry shells (`daemon`, `bridge`, `mcp_server`, `doctor`).
-- `roles/<role_id>/`: static 5-role declarative harness packages (`product`, `designer`, `architect`, `dev-hotfix`, `qa`).
+- `roles/<role_id>/`: static 6-role declarative harness packages (`product`, `designer`, `architect`, `dev-hotfix`, `qa`, `security`).
 - `templates/`: Issue templates, example `projects.yaml`, and `launchd` plist template.
 
 ## Common Commands
