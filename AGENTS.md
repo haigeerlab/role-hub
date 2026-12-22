@@ -2,7 +2,7 @@
 
 > `haigeerlab/role-hub`: `Python >= 3.10` standard-library-first runtime with minimal dependencies (`PyYAML`, `jsonschema`).
 
-## Authoritative Docs
+## Authoritative  Docs
 
 - PRD: [docs/PRD.md](./docs/PRD.md)
 - Dictionary (roles, labels, commands, error codes): [docs/GLOSSARY.md](./docs/GLOSSARY.md)
