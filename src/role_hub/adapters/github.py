@@ -82,7 +82,7 @@ class GitHubAdapter:
                 "--limit",
                 str(limit),
                 "--json",
-                "number,title,state,labels",
+                "number,title,state,labels,url,author,createdAt",
             ]
         )
         data = json.loads(proc.stdout)
@@ -90,6 +90,63 @@ class GitHubAdapter:
 
     async def alist_issues(self, repo: str, *, state: str = "open", limit: int = 50) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_issues, repo, state=state, limit=limit)
+
+    def list_releases(self, repo: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        proc = self._run(
+            [
+                "release",
+                "list",
+                "--repo",
+                repo,
+                "--limit",
+                str(limit),
+                "--json",
+                "tagName,name,isDraft,isPrerelease,publishedAt,url",
+            ]
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, list) else []
+
+    async def alist_releases(self, repo: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_releases, repo, limit=limit)
+
+    def get_release(self, repo: str, tag: str) -> dict[str, Any]:
+        proc = self._run(
+            [
+                "release",
+                "view",
+                tag,
+                "--repo",
+                repo,
+                "--json",
+                "tagName,name,body,url,publishedAt",
+            ]
+        )
+        return json.loads(proc.stdout)
+
+    async def aget_release(self, repo: str, tag: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_release, repo, tag)
+
+    def list_open_prs_with_status(self, repo: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        proc = self._run(
+            [
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "open",
+                "--limit",
+                str(limit),
+                "--json",
+                "number,title,url,headRefOid,statusCheckRollup",
+            ]
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, list) else []
+
+    async def alist_open_prs_with_status(self, repo: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_open_prs_with_status, repo, limit=limit)
 
     def list_deploy_runs(self, repo: str, workflow: str, *, limit: int = 10) -> list[dict[str, Any]]:
         proc = self._run(

@@ -174,6 +174,25 @@ CREATE TABLE IF NOT EXISTS topic_bindings (
   updated_at  INTEGER NOT NULL,
   PRIMARY KEY (tg_chat_id, thread_id)
 );
+
+CREATE TABLE IF NOT EXISTS tg_status_cards (
+  project_id     TEXT NOT NULL,
+  issue_id       INTEGER NOT NULL,
+  chat_id        INTEGER NOT NULL,
+  thread_id      INTEGER,
+  message_id     INTEGER NOT NULL,
+  last_text_hash TEXT NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (project_id, issue_id)
+);
+
+CREATE TABLE IF NOT EXISTS poll_watermarks (
+  project_id     TEXT NOT NULL,
+  feed_kind      TEXT NOT NULL,
+  watermark_json TEXT NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (project_id, feed_kind)
+);
 """
 
 
@@ -1202,3 +1221,70 @@ class RoleHubStore:
             return [dict(row) for row in rows]
 
         return self._call(_op)
+
+    # --- 14. In-place TG status cards (P2 updates) ---
+    def get_tg_status_card(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        def _op() -> dict[str, Any] | None:
+            row = (
+                self._conn_or_raise()
+                .execute(
+                    "SELECT * FROM tg_status_cards WHERE project_id = ? AND issue_id = ?",
+                    (project_id, issue_id),
+                )
+                .fetchone()
+            )
+            return dict(row) if row is not None else None
+
+        return self._call(_op)
+
+    def upsert_tg_status_card(
+        self,
+        project_id: str,
+        issue_id: int,
+        chat_id: int,
+        thread_id: int | None,
+        message_id: int,
+        last_text_hash: str,
+    ) -> None:
+        def _op() -> None:
+            self._conn_or_raise().execute(
+                "INSERT INTO tg_status_cards "
+                "(project_id, issue_id, chat_id, thread_id, message_id, last_text_hash, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(project_id, issue_id) DO UPDATE SET "
+                "chat_id = excluded.chat_id, thread_id = excluded.thread_id, "
+                "message_id = excluded.message_id, last_text_hash = excluded.last_text_hash, "
+                "updated_at = excluded.updated_at",
+                (project_id, issue_id, chat_id, thread_id, message_id, last_text_hash, _now_ts()),
+            )
+
+        self._call(_op)
+
+    # --- 15. Zero-token poll watermarks ---
+    def get_poll_watermark(self, project_id: str, feed_kind: str) -> dict[str, Any] | None:
+        def _op() -> dict[str, Any] | None:
+            row = (
+                self._conn_or_raise()
+                .execute(
+                    "SELECT watermark_json FROM poll_watermarks WHERE project_id = ? AND feed_kind = ?",
+                    (project_id, feed_kind),
+                )
+                .fetchone()
+            )
+            if row is None:
+                return None
+            return json.loads(str(row["watermark_json"]))
+
+        return self._call(_op)
+
+    def set_poll_watermark(self, project_id: str, feed_kind: str, data: dict[str, Any]) -> None:
+        def _op() -> None:
+            self._conn_or_raise().execute(
+                "INSERT INTO poll_watermarks (project_id, feed_kind, watermark_json, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(project_id, feed_kind) DO UPDATE SET "
+                "watermark_json = excluded.watermark_json, updated_at = excluded.updated_at",
+                (project_id, feed_kind, json.dumps(data, ensure_ascii=False), _now_ts()),
+            )
+
+        self._call(_op)

@@ -42,6 +42,13 @@ from role_hub.core.models import (
     error_envelope,
     ok_envelope,
 )
+from role_hub.core.notifications import (
+    NotificationTarget,
+    compute_card_hash,
+    format_issue_status_card,
+    resolve_notification_thread,
+    truncate_tg_message,
+)
 from role_hub.core.parsers import (
     compute_request_hash,
     format_signoff_marker,
@@ -84,6 +91,11 @@ class ProjectConfig:
     feature_topic_ids: frozenset[int] = field(default_factory=frozenset)
     default_thread_id: int | None = None
     topic_ids: frozenset[int] = field(default_factory=frozenset)
+    announce_thread_id: int | None = None
+    ops_thread_id: int | None = None
+    watch_releases: bool = True
+    watch_new_issues: bool = True
+    watch_t4_prs: bool = True
 
 
 def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
@@ -110,6 +122,15 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
                     f"duplicate static topic_id {tid} in chat {chat_id} claimed by '{prev}' and '{pid}'"
                 )
             seen_chat_topics[(chat_id, tid)] = pid
+        raw_announce_tid = entry.get("announce_thread_id")
+        announce_tid = int(raw_announce_tid) if raw_announce_tid is not None else None
+        raw_ops_tid = entry.get("ops_thread_id")
+        ops_tid = int(raw_ops_tid) if raw_ops_tid is not None else None
+        if "deploy_workflow" in entry:
+            raw_dw = entry["deploy_workflow"]
+            deploy_workflow = "" if raw_dw is None else str(raw_dw)
+        else:
+            deploy_workflow = "deploy-staging.yml"
         out[pid] = ProjectConfig(
             project_id=pid,
             tg_chat_id=chat_id,
@@ -118,7 +139,7 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             worktree_root=str(entry["worktree_root"]),
             staging_branch=str(entry.get("staging_branch", "main")),
             staging_url=str(entry.get("staging_url", "")),
-            deploy_workflow=str(entry.get("deploy_workflow", "deploy-staging.yml")),
+            deploy_workflow=deploy_workflow,
             ui_globs=tuple(entry.get("ui_globs", ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"))),
             arch_globs=tuple(
                 entry.get("arch_globs", ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"))
@@ -129,6 +150,11 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             feature_topic_ids=frozenset(int(x) for x in entry.get("feature_topic_ids", ())),
             default_thread_id=default_tid,
             topic_ids=topic_ids,
+            announce_thread_id=announce_tid,
+            ops_thread_id=ops_tid,
+            watch_releases=bool(entry.get("watch_releases", True)),
+            watch_new_issues=bool(entry.get("watch_new_issues", True)),
+            watch_t4_prs=bool(entry.get("watch_t4_prs", True)),
         )
     return out
 
@@ -303,12 +329,34 @@ class RoleHubDispatcher:
             lines.append("动态绑定：无（在 Topic 内发送 /bind <project_id> [feature|hotfix]）")
         return pids, bindings, "\n".join(lines)
 
-    def _enqueue_tg_alert(self, proj: ProjectConfig, text: str, *, thread_id: int | None = None) -> int:
+    def _enqueue_tg_alert(
+        self,
+        proj: ProjectConfig,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        disable_notification: bool = False,
+        target: NotificationTarget = NotificationTarget.PROJECT,
+        detail_url: str | None = None,
+        max_chars: int = 600,
+    ) -> int:
         safe_text = redact_secrets(text)
-        prefix = f"[{proj.project_id}] "
-        if self._is_multi_project_chat(proj.tg_chat_id) and not safe_text.startswith(f"[{proj.project_id}]"):
-            safe_text = f"{prefix}{safe_text}"
-        effective_thread = thread_id if thread_id is not None else proj.default_thread_id
+        first_line = safe_text.splitlines()[0] if safe_text else ""
+        if (
+            self._is_multi_project_chat(proj.tg_chat_id)
+            and not first_line.startswith(f"[{proj.project_id}]")
+            and f"【{proj.project_id}" not in first_line
+        ):
+            safe_text = f"[{proj.project_id}] {safe_text}"
+        safe_text = truncate_tg_message(safe_text, max_chars=max_chars, detail_url=detail_url)
+        effective_target = NotificationTarget.EXPLICIT if thread_id is not None else target
+        effective_thread = resolve_notification_thread(
+            target=effective_target,
+            explicit_thread_id=thread_id,
+            default_thread_id=proj.default_thread_id,
+            announce_thread_id=proj.announce_thread_id,
+            ops_thread_id=proj.ops_thread_id,
+        )
         payload: dict[str, Any] = {
             "project_id": proj.project_id,
             "chat_id": proj.tg_chat_id,
@@ -316,7 +364,56 @@ class RoleHubDispatcher:
         }
         if effective_thread is not None:
             payload["thread_id"] = effective_thread
+        if disable_notification:
+            payload["disable_notification"] = True
         return self.store.enqueue_outbox("telegram", "send_message", payload)
+
+    def enqueue_issue_status_card(
+        self,
+        proj: ProjectConfig,
+        issue_id: int,
+        *,
+        title: str,
+        stage: str,
+        signoffs: dict[str, str],
+        open_items: int = 0,
+        url: str | None = None,
+        thread_id: int | None = None,
+    ) -> int:
+        """Queue an idempotent P2 in-place editable Telegram status card for an issue."""
+        issue_url = url if url is not None else f"https://github.com/{proj.repo}/issues/{issue_id}"
+        card_text = redact_secrets(
+            format_issue_status_card(
+                proj.project_id,
+                issue_id,
+                title,
+                stage,
+                signoffs,
+                open_items,
+                issue_url,
+            )
+        )
+        text_hash = compute_card_hash(card_text)
+        existing = self.store.get_tg_status_card(proj.project_id, issue_id)
+        if existing is not None and str(existing["last_text_hash"]) == text_hash:
+            return 0
+        effective_thread = resolve_notification_thread(
+            target=NotificationTarget.EXPLICIT if thread_id is not None else NotificationTarget.PROJECT,
+            explicit_thread_id=thread_id,
+            default_thread_id=proj.default_thread_id,
+            announce_thread_id=proj.announce_thread_id,
+            ops_thread_id=proj.ops_thread_id,
+        )
+        payload: dict[str, Any] = {
+            "project_id": proj.project_id,
+            "issue_id": issue_id,
+            "chat_id": proj.tg_chat_id,
+            "text": card_text,
+            "text_hash": text_hash,
+        }
+        if effective_thread is not None:
+            payload["thread_id"] = effective_thread
+        return self.store.enqueue_outbox("telegram", "upsert_status_card", payload)
 
     # --- Guarded TG update ingestion ---
     async def handle_tg_update(self, raw_update: Any) -> dict[str, Any]:
@@ -1436,7 +1533,53 @@ class RoleHubDispatcher:
                         int(payload["chat_id"]),
                         str(payload["text"]),
                         thread_id=payload.get("thread_id"),
+                        disable_notification=bool(payload.get("disable_notification", False)),
                     )
+                    self.store.mark_outbox_sent(eid)
+                    sent += 1
+                elif target == "telegram" and action == "upsert_status_card":
+                    pid = str(payload["project_id"])
+                    issue_id = int(payload["issue_id"])
+                    chat_id = int(payload["chat_id"])
+                    tid = payload.get("thread_id")
+                    text = str(payload["text"])
+                    text_hash = str(payload["text_hash"])
+                    existing = self.store.get_tg_status_card(pid, issue_id)
+                    if existing is not None and str(existing["last_text_hash"]) == text_hash:
+                        self.store.mark_outbox_sent(eid)
+                        skipped += 1
+                        continue
+                    msg_id: int | None = None
+                    same_target = (
+                        existing is not None
+                        and int(existing["chat_id"]) == chat_id
+                        and existing.get("thread_id") == tid
+                    )
+                    if same_target and existing is not None:
+                        try:
+                            res = await self.telegram.aedit_message_text(chat_id, int(existing["message_id"]), text)
+                            msg_id = int(res.get("message_id", existing["message_id"]))
+                        except RuntimeError as exc:
+                            err_l = str(exc).lower()
+                            if "message to edit not found" in err_l or "message_id_invalid" in err_l:
+                                created = await self.telegram.asend_message(
+                                    chat_id,
+                                    text,
+                                    thread_id=tid,
+                                    disable_notification=True,
+                                )
+                                msg_id = int(created["message_id"])
+                            else:
+                                raise
+                    else:
+                        created = await self.telegram.asend_message(
+                            chat_id,
+                            text,
+                            thread_id=tid,
+                            disable_notification=True,
+                        )
+                        msg_id = int(created["message_id"])
+                    self.store.upsert_tg_status_card(pid, issue_id, chat_id, tid, msg_id, text_hash)
                     self.store.mark_outbox_sent(eid)
                     sent += 1
                 elif target == "github":

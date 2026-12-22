@@ -44,6 +44,8 @@ class TestRoleHubStore(unittest.TestCase):
             "issue_closures",
             "checklist_items",
             "managed_worktrees",
+            "tg_status_cards",
+            "poll_watermarks",
         }
         self.assertTrue(required.issubset(tables))
 
@@ -225,3 +227,22 @@ class TestRoleHubStore(unittest.TestCase):
         self.assertTrue(self.store.is_worktree_registered("p", "/tmp/wt1"))
         self.store.mark_worktree_cleaned("p", "/tmp/wt1")
         self.assertFalse(self.store.is_worktree_registered("p", "/tmp/wt1"))
+
+    def test_status_cards_and_poll_watermarks(self) -> None:
+        self.assertIsNone(self.store.get_tg_status_card("p", 10))
+        self.store.upsert_tg_status_card("p", 10, -1001, 5, 101, "hash1")
+        card = self.store.get_tg_status_card("p", 10)
+        assert card is not None
+        self.assertEqual(card["message_id"], 101)
+        self.assertEqual(card["last_text_hash"], "hash1")
+        self.store.upsert_tg_status_card("p", 10, -1001, 5, 102, "hash2")
+        updated = self.store.get_tg_status_card("p", 10)
+        assert updated is not None
+        self.assertEqual(updated["message_id"], 102)
+        self.assertEqual(updated["last_text_hash"], "hash2")
+
+        self.assertIsNone(self.store.get_poll_watermark("p", "release"))
+        self.store.set_poll_watermark("p", "release", {"seen_tags": ["v0.1.0"]})
+        self.assertEqual(self.store.get_poll_watermark("p", "release"), {"seen_tags": ["v0.1.0"]})
+        self.store.set_poll_watermark("p", "release", {"seen_tags": ["v0.2.0", "v0.1.0"]})
+        self.assertEqual(self.store.get_poll_watermark("p", "release"), {"seen_tags": ["v0.2.0", "v0.1.0"]})
