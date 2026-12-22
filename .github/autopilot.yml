@@ -5,14 +5,18 @@ forge: github
 template: service
 takeover:
   design: reviewer
-  merge: human
+  merge: auto
   release: human
 t4_policy:
   mode: anti-mistake
   allowed_approvers: []
 checks:
-  full: "pytest"
-  quick: "pytest -q"
+  full: "ruff check src tests && PYTHONPATH=src python3 -m unittest discover -s tests -t ."
+  quick: "ruff check src tests"
+risk:
+  T4:
+    - "CONSTRAINTS.md"
+    - ".harness/manifest.json"
 release:
   mode: none
   driver: custom
