@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from role_hub.adapters.github import parse_issue_number_from_url
@@ -24,6 +25,12 @@ _HANDOFF_BTN: dict[str, str] = {
     "qa": "启动测试",
     "developer": "启动开发",
 }
+
+
+def resolve_intake_schema_path(role_schema_path: Path) -> Path:
+    """Prefer sibling intake_analysis.schema.json when present, otherwise fall back."""
+    candidate = role_schema_path.parent / "intake_analysis.schema.json"
+    return candidate if candidate.is_file() else role_schema_path
 
 
 def _mark_partial_retry(d: Any, chat_id: int, msg_id: int, project_id: str, req_key: str) -> None:

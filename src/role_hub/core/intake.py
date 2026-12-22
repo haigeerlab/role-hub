@@ -228,6 +228,14 @@ def parse_intake_analysis(structured_or_text: Any, *, fallback_project: str) -> 
         payload = _try_parse_json_obj(structured_or_text)
 
     if payload is not None:
+        if payload.get("mode") == "answer":
+            ans_text = str(payload.get("answer") or payload.get("summary") or "").strip()
+            if ans_text:
+                return {
+                    "mode": "answer",
+                    "title": str(payload.get("title") or "只读答复").strip()[:120],
+                    "answer": ans_text[:2800],
+                }
         if payload.get("mode") == "clarify" and isinstance(payload.get("options"), list):
             opts: list[dict[str, str]] = []
             for item in payload["options"][:4]:
@@ -250,7 +258,7 @@ def parse_intake_analysis(structured_or_text: Any, *, fallback_project: str) -> 
             return {"mode": "plan", "plan": dict(payload["plan"])}
         summary_str = str(payload.get("summary") or "").strip()
         embedded = _try_parse_json_obj(summary_str) if summary_str else None
-        if embedded is not None and embedded.get("mode") in ("clarify", "plan"):
+        if embedded is not None and embedded.get("mode") in ("answer", "clarify", "plan"):
             return parse_intake_analysis(embedded, fallback_project=fallback_project)
         raw_items = payload.get("checklistItems")
         ac_list = [

@@ -270,6 +270,26 @@ class TestCoreIntake(unittest.TestCase):
         self.assertEqual(plan["sub_tasks"][0]["labels"], [])
 
     def test_parse_intake_analysis_variants(self) -> None:
+        ans_mode = parse_intake_analysis(
+            {"mode": "answer", "title": "版本汇总", "answer": "role-hub v0.1.0\narch-harness v0.4.0"},
+            fallback_project="role-hub",
+        )
+        self.assertEqual(ans_mode["mode"], "answer")
+        self.assertEqual(ans_mode["title"], "版本汇总")
+        self.assertIn("role-hub v0.1.0", ans_mode["answer"])
+
+        ans_fallback = parse_intake_analysis(
+            {"mode": "answer", "summary": "仅读说明"}, fallback_project="role-hub"
+        )
+        self.assertEqual(ans_fallback["mode"], "answer")
+        self.assertEqual(ans_fallback["answer"], "仅读说明")
+
+        ans_embedded = parse_intake_analysis(
+            {"summary": '```json\n{"mode":"answer","title":"统计","answer":"共 3 仓"}\n```'},
+            fallback_project="role-hub",
+        )
+        self.assertEqual(ans_embedded["mode"], "answer")
+
         clarify = parse_intake_analysis(
             {
                 "mode": "clarify",
@@ -310,6 +330,14 @@ class TestCoreIntake(unittest.TestCase):
 
         bad_json = parse_intake_analysis("```json\n{bad}\n```", fallback_project="role-hub")
         self.assertEqual(bad_json["mode"], "plan")
+
+        import json
+        from pathlib import Path
+
+        schema_path = Path(__file__).resolve().parents[2] / "schemas" / "intake_analysis.schema.json"
+        schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema_obj["properties"]["mode"]["enum"], ["answer", "clarify", "plan"])
+        self.assertGreaterEqual(schema_obj["properties"]["answer"]["maxLength"], 2000)
 
     def test_issue_bodies_and_html_cards(self) -> None:
         plan, _ = validate_intake_plan(
