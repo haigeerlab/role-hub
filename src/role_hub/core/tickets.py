@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from role_hub.core.cards import escape_html, truncate_html_lines
-from role_hub.core.models import STANDARD_GITHUB_LABELS
+from role_hub.core.models import STANDARD_GITHUB_LABELS, ErrorCode
 
 VALID_TICKET_TYPES = ("feature", "bug", "chore")
 ALLOWED_DESKTOP_EXTRA_LABELS = frozenset(
@@ -249,3 +249,48 @@ def format_desktop_ticket_created_html(
         else {"inline_keyboard": []}
     )
     return text, markup
+
+
+def validate_bridge_ticket_request(
+    payload: dict[str, Any], *, is_valid_project_id: Any
+) -> tuple[dict[str, Any] | None, ErrorCode | None, str | None]:
+    """Fail-Closed structural validation for ticket_create and tickets bridge IPC actions."""
+    action = payload.get("action")
+    if action == "ticket_create":
+        project_id = payload.get("project")
+        title = payload.get("title")
+        ticket_type = payload.get("type", "feature")
+        idem_key = payload.get("idempotencyKey")
+        summary = payload.get("summary", "")
+        if not is_valid_project_id(project_id):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "invalid project identifier"
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "title must be 1..120 characters"
+        if ticket_type not in VALID_TICKET_TYPES:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "type must be feature, bug, or chore"
+        if not isinstance(idem_key, str) or not idem_key.strip():
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "idempotencyKey must be a non-empty string"
+        if summary is not None and not isinstance(summary, str):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "summary must be a string"
+        for field_key in ("inScope", "outOfScope", "acceptance", "relatedRefs", "extraLabels"):
+            val = payload.get(field_key, [])
+            if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+                return None, ErrorCode.ERR_CONTRACT_INVALID, f"{field_key} must be a list of strings"
+        extra_labels = [x.strip() for x in (payload.get("extraLabels") or []) if x.strip()]
+        label_err = validate_desktop_extra_labels(extra_labels)
+        if label_err is not None:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, label_err
+        return payload, None, None
+    project_id = payload.get("project")
+    state = payload.get("state", "all")
+    limit = payload.get("limit", 15)
+    query = payload.get("query", "")
+    if project_id is not None and not is_valid_project_id(project_id):
+        return None, ErrorCode.ERR_CONTRACT_INVALID, "invalid project identifier"
+    if state not in ("open", "closed", "all"):
+        return None, ErrorCode.ERR_CONTRACT_INVALID, "state must be open, closed, or all"
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > 50:
+        return None, ErrorCode.ERR_CONTRACT_INVALID, "limit must be an integer between 1 and 50"
+    if query is not None and not isinstance(query, str):
+        return None, ErrorCode.ERR_CONTRACT_INVALID, "query must be a string"
+    return payload, None, None

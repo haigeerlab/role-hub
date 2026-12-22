@@ -185,3 +185,10 @@ async def handle_bridge_tickets_list(dispatcher: Any, req: dict[str, Any]) -> di
     collected.sort(key=lambda x: str(x.get("createdAt") or ""), reverse=True)
     items = filter_ticket_summaries(collected, query=query, limit=raw_limit)
     return ok_envelope({"items": items, "count": len(items), "warnings": warnings}).to_dict()
+
+
+async def dispatch_bridge_ticket_action(dispatcher: Any, req: dict[str, Any]) -> dict[str, Any]:
+    """Single-line router for ticket_create and tickets actions from dispatcher."""
+    if req.get("action") == "ticket_create":
+        return await handle_bridge_ticket_create(dispatcher, req)
+    return await handle_bridge_tickets_list(dispatcher, req)
