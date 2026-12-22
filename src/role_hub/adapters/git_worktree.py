@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -440,3 +441,43 @@ def discard_remote_issue_branch(repo_path: str | Path, branch: str, expected_hea
         return False
     ref = f"refs/heads/{branch}"
     return _run_git(Path(repo_path), ["push", f"--force-with-lease={ref}:{live}", "origin", f":{ref}"]).returncode == 0
+
+
+def push_managed_development_head(
+    repo_path: str | Path, worktree_path: str | Path, root: str | Path, repo_slug: str,
+    base_branch: str, branch: str, head: str, registered_check: Callable[[str], bool],
+) -> str:
+    """Push a clean, verified issue commit to its own branch, without force or credentials in the role."""
+    from role_hub.core.parsers import is_valid_sha40
+
+    repo = Path(repo_path)
+    path = Path(worktree_path)
+    identity, _ = inspect_git_repo_identity(repo)
+    if (not is_valid_sha40(head) or not re.fullmatch(r"rolehub/issue-[1-9][0-9]*", branch)
+            or not identity or identity.get("origin_slug") != repo_slug):
+        raise RuntimeError("development repository identity mismatch")
+    allowed_urls = {f"https://github.com/{repo_slug}.git", f"https://github.com/{repo_slug}",
+                    f"git@github.com:{repo_slug}.git", f"git@github.com:{repo_slug}"}
+    for args in (["remote", "get-url", "origin"], ["remote", "get-url", "--push", "--all", "origin"]):
+        remote = _run_git(repo, args, clean_git_env=True)
+        if remote.returncode or remote.stdout.strip() not in allowed_urls:
+            raise RuntimeError("development remote is not the configured GitHub repository")
+    if managed_worktree_head(repo, path, root, branch, registered_check) != head or get_dirty_files(path):
+        raise RuntimeError("development worktree has changed or is not clean")
+    base_ref = f"refs/heads/{base_branch}"
+    base = _run_git(repo, ["rev-parse", "--verify", base_ref], clean_git_env=True)
+    if base.returncode or not is_valid_sha40(base.stdout.strip()) or base.stdout.strip() == head:
+        raise RuntimeError("development branch has no verified implementation commit")
+    if _run_git(repo, ["merge-base", "--is-ancestor", base.stdout.strip(), head], clean_git_env=True).returncode:
+        raise RuntimeError("development branch does not descend from configured base")
+    commits = _run_git(repo, ["log", "--format=%B", f"{base.stdout.strip()}..{head}"], clean_git_env=True)
+    forbidden = r"(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolv(?:e|es|ed))\s*:?\s+(?:[\w.-]+/[\w.-]+)?#[0-9]+\b"
+    if commits.returncode or re.search(forbidden, commits.stdout):
+        raise RuntimeError("development commit contains automatic issue-closing language")
+    if remote_issue_branch_head(repo, branch, head) is None:
+        raise RuntimeError("development remote branch has unexpected commits")
+    outcome = _run_git(repo, ["push", "origin", f"{head}:refs/heads/{branch}"],
+                       timeout_sec=90.0, clean_git_env=True)
+    if outcome.returncode or remote_issue_branch_head(repo, branch, head) != head:
+        raise RuntimeError("development branch push could not be verified")
+    return head

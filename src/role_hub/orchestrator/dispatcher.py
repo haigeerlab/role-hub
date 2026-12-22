@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -61,7 +60,14 @@ from role_hub.core.parsers import (
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
-from role_hub.orchestrator import cancellation, issue_control, tg_callbacks, visual_delivery
+from role_hub.orchestrator import (
+    cancellation,
+    development_delivery,
+    issue_control,
+    role_checks,
+    tg_callbacks,
+    visual_delivery,
+)
 from role_hub.orchestrator.intake_flow import IntakeController
 from role_hub.orchestrator.project_config import DEFAULT_SECURITY_GLOBS as DEFAULT_SECURITY_GLOBS
 from role_hub.orchestrator.project_config import ProjectConfig
@@ -1250,7 +1256,13 @@ class RoleHubDispatcher:
                 turn_count = 0
 
             workdir = Path(cwd_override) if cwd_override is not None else Path(proj.local_path)
-            if proj.release_flow and role_id == "dev-hotfix" and effective_mode != "plan":
+            managed_delivery = proj.release_flow and role_id == "dev-hotfix" and effective_mode != "plan"
+            if managed_delivery:
+                if not self.store.get_issue_creation_notice(proj.project_id, issue_id):
+                    self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                    return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 try:
                     workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
@@ -1294,6 +1306,15 @@ class RoleHubDispatcher:
                     ignore_global_eng_rules=pack["ignore_global_eng_rules"],
                     issue_context=issue_context,
                 )
+                if managed_delivery:
+                    prompt += (
+                        "\n\n### Managed development delivery\n"
+                        "Implement and test the issue in the assigned worktree, then commit all changes. "
+                        "Return PASS only when the worktree is clean and the solution is complete, "
+                        "with headSha equal to the full actual commit SHA and signoffAction NONE. "
+                        "The gateway will push the commit and create the associated PR; "
+                        "do not push, create a PR, merge, publish, or close the issue yourself."
+                    )
                 run_res = await self.agy_runner.arun_role(
                     prompt,
                     self.schema_path,
@@ -1348,81 +1369,58 @@ class RoleHubDispatcher:
                 evt.set()
                 return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value, "message": val_msg}
 
-            # Mandatory role check.py gate (C02)
-            check_script = self.roles_dir / role_id / "check.py"
-            if check_script.exists():
-                res_file = create_sandbox_dir(self.sandbox_root, f"{task_id}-chk")
-                try:
-                    rj = res_file / "result.json"
-                    rj.write_text(json.dumps(run_res["structured_output"]), encoding="utf-8")
-                    if self._check_runner is not None:
-                        chk = self._check_runner(check_script, rj, workdir)
-                    else:
-                        cmd_args = [
-                            sys.executable,
-                            str(check_script),
-                            "--result",
-                            str(rj),
-                            "--workspace",
-                            str(workdir),
-                        ]
-                        if role_id == RoleId.QA.value:
-                            resolved_report: Path | None = Path(report_path) if report_path else None
-                            if resolved_report is None:
-                                for art in parsed_res.artifacts:
-                                    if art.lower().endswith((".json", ".xml")):
-                                        cand = (workdir / art).resolve()
-                                        if cand.is_relative_to(workdir.resolve()) and cand.is_file():
-                                            resolved_report = cand
-                                            break
-                            if resolved_report is not None:
-                                cmd_args.extend(["--report", str(resolved_report)])
-                            if diff_text is not None:
-                                diff_file = res_file / "test.diff"
-                                diff_file.write_text(diff_text, encoding="utf-8")
-                                cmd_args.extend(["--diff", str(diff_file)])
-                        elif role_id in (RoleId.ARCHITECT.value, RoleId.SECURITY.value):
-                            cf_file = res_file / "changed_files.txt"
-                            cf_file.write_text("\n".join(changed_files or []), encoding="utf-8")
-                            cmd_args.extend(["--changed-files", str(cf_file)])
-                        elif role_id == RoleId.DEV_HOTFIX.value:
-                            pr_file = res_file / "pr_body.md"
-                            pr_file.write_text(pr_body or "", encoding="utf-8")
-                            cmd_args.extend(
-                                [
-                                    "--pr-body",
-                                    str(pr_file),
-                                    "--test-exit-code",
-                                    str(0 if test_exit_code is None else test_exit_code),
-                                ]
-                            )
-                        chk = await asyncio.to_thread(
-                            subprocess.run,
-                            cmd_args,
-                            capture_output=True,
-                            text=True,
-                            shell=False,
-                            check=False,
-                        )
-                finally:
-                    cleanup_sandbox_dir(res_file, self.sandbox_root, f"{task_id}-chk")
-                if chk.returncode != 0:
-                    self.store.complete_task(
-                        task_id,
-                        TaskStatus.FAIL,
-                        result={"checkError": redact_secrets(chk.stdout or chk.stderr)},
-                        error_code=ErrorCode.ERR_CONTRACT_INVALID,
-                    )
+            if managed_delivery:
+                if (parsed_res.role != role_id or parsed_res.status.value != "PASS" or parsed_res.needs_owner
+                        or parsed_res.signoff_action != SignoffAction.NONE or not is_valid_sha40(parsed_res.head_sha)):
+                    self.store.complete_task(task_id, TaskStatus.BLOCKED, result=run_res["structured_output"],
+                                             error_code=ErrorCode.ERR_CONTRACT_INVALID)
                     if idem_key:
-                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-                    evt.set()
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
+                    self._enqueue_tg_alert(proj, f"#{issue_id} 开发未形成可交付提交，请检查角色结果后重试。",
+                                           thread_id=reply_thread_id)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+                pr_body = f"Refs #{issue_id}\n"
+
+            # Mandatory role check.py gate (C02)
+            chk = await role_checks.run_role_check(
+                self, task_id, role_id, workdir, run_res["structured_output"], parsed_res.artifacts,
+                report_path, changed_files, diff_text, pr_body, test_exit_code, managed_delivery,
+            )
+            if chk is not None and chk.returncode != 0:
+                self.store.complete_task(
+                    task_id,
+                    TaskStatus.FAIL,
+                    result={"checkError": redact_secrets(chk.stdout or chk.stderr)},
+                    error_code=ErrorCode.ERR_CONTRACT_INVALID,
+                )
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                evt.set()
+                return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
 
             if issue_control.blocked(self, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
                 self.store.complete_task(task_id, TaskStatus.CANCELLED)
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                 return {"ok": False, "cancelled": True}
+            if managed_delivery:
+                try:
+                    pr = await development_delivery.deliver_pr(self, proj, issue_id, workdir, parsed_res.head_sha)
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
+                    self._enqueue_tg_alert(proj, f"#{issue_id} PR 交付未完成，已保留提交，可重试。",
+                                           thread_id=reply_thread_id)
+                    return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+                self.store.set_poll_watermark(proj.project_id, f"development_pr:{issue_id}", {
+                    "pr": pr["number"], "head": parsed_res.head_sha, "base": proj.staging_branch,
+                })
+                self._enqueue_tg_alert(
+                    proj, f"#{issue_id} 已提交 PR #{pr['number']}，等待 CI 和合并门禁。",
+                    detail_url=f"https://github.com/{proj.repo}/pull/{pr['number']}", thread_id=reply_thread_id,
+                )
+
             new_conv = run_res.get("conversation_id") or conv_id
             self.store.upsert_session(proj.project_id, issue_id, role_id, new_conv, turn_count + 1, "ACTIVE")
 

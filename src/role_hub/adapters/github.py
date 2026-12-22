@@ -246,6 +246,10 @@ class GitHubAdapter:
     async def aget_pr_with_status(self, repo: str, pr_number: int) -> dict[str, Any]:
         return await asyncio.to_thread(self.get_pr_with_status, repo, pr_number)
 
+    async def aensure_managed_pr(self, repo: str, base: str, branch: str, head: str, issue_id: int) -> dict[str, Any]:
+        return await asyncio.to_thread(github_pr.ensure_managed_pr, self._run, self._write_temp_body,
+                                       repo, base, branch, head, issue_id)
+
     def merge_pr(
         self,
         repo: str,

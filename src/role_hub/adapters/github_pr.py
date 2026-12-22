@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Callable
 
 from role_hub.core.parsers import is_valid_sha40
@@ -119,3 +120,49 @@ def close_registered_branch_prs(run_fn: Callable[..., Any], repo: str, branch: s
         if type(number) is not int or number <= 0:
             raise RuntimeError("invalid PR number")
         run_fn(["pr", "close", str(number), "--repo", repo])
+
+
+def ensure_managed_pr(
+    run_fn: Callable[..., Any], write_body: Callable[[str], Path], repo: str, base: str, branch: str,
+    head: str, issue_id: int,
+) -> dict[str, Any]:
+    """Create or recover the one same-repository issue PR with a deterministic reference."""
+    if (type(issue_id) is not int or issue_id <= 0 or branch != f"rolehub/issue-{issue_id}"
+            or not is_valid_sha40(head) or not base or base.startswith("-")):
+        raise ValueError("invalid managed PR identity")
+    reference = f"Refs #{issue_id}"
+    body = f"RoleHub 受管工单开发交付。合并后由正式 Release 关闭工单。\n\n{reference}\n"
+
+    def lookup() -> dict[str, Any] | None:
+        proc = run_fn(["pr", "list", "--repo", repo, "--state", "all", "--head", branch,
+                          "--limit", "50", "--json", PR_STATUS_JSON_FIELDS])
+        data = json.loads(proc.stdout)
+        if not isinstance(data, list):
+            raise RuntimeError("invalid managed PR lookup")
+        found = [pr for pr in data if pr.get("headRefName") == branch and pr.get("isCrossRepository") is False]
+        if not found:
+            return None
+        active = [pr for pr in found if pr.get("state") == "OPEN"]
+        matches = active or [pr for pr in found if pr.get("state") == "MERGED" and pr.get("headRefOid") == head]
+        if len(matches) != 1:
+            raise RuntimeError("managed branch has ambiguous or closed pull requests")
+        pr = matches[0]
+        if (pr.get("baseRefName") != base or pr.get("headRefOid") != head
+                or str(pr.get("body") or "").strip() != body.strip()
+                or type(pr.get("number")) is not int or pr["number"] <= 0):
+            raise RuntimeError("managed PR has changed or lacks verified issue association")
+        return pr
+
+    existing = lookup()
+    if existing:
+        return existing
+    path = write_body(body)
+    try:
+        run_fn(["pr", "create", "--repo", repo, "--base", base, "--head", branch,
+                   "--title", f"fix: 交付工单 #{issue_id}", "--body-file", str(path)], timeout=60.0)
+    finally:
+        path.unlink(missing_ok=True)
+    confirmed = lookup()
+    if confirmed is None:
+        raise RuntimeError("managed PR creation could not be verified")
+    return confirmed
