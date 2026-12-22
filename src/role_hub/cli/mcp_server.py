@@ -77,11 +77,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "role_hub_ticket_create",
-        "description": "Idempotently create a standardized GitHub Issue with scope/non-goals and notify Telegram.",
+        "description": (
+            "Idempotently create a standardized GitHub Issue with scope/non-goals and notify Telegram. "
+            "Requires repo_path (absolute path to the target Git repo or linked worktree); the daemon "
+            "verifies git origin and main repository ownership fail-closed. For cross-repo work, create "
+            "one ticket per affected repo (aggregated via GitHub Project board); never file unrelated work "
+            "under role-hub. Supports dry_run=true to preview the resolved target without side effects."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project": {"type": "string"},
+                "repo_path": {
+                    "type": "string",
+                    "description": "Required absolute local path to the target Git repo or linked worktree.",
+                },
+                "project": {
+                    "type": "string",
+                    "description": (
+                        "Optional project_id. Auto-derived from repo_path if omitted; "
+                        "must strictly match repo_path if provided."
+                    ),
+                },
                 "title": {"type": "string"},
                 "type": {"type": "string", "enum": ["feature", "bug", "chore"], "default": "feature"},
                 "summary": {"type": "string"},
@@ -90,9 +106,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "acceptance": {"type": "array", "items": {"type": "string"}},
                 "related_refs": {"type": "array", "items": {"type": "string"}},
                 "extra_labels": {"type": "array", "items": {"type": "string"}},
+                "dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Preview resolved target without creating an Issue, notifying Telegram, "
+                        "or claiming idempotency."
+                    ),
+                },
                 "idempotency_key": {"type": "string"},
             },
-            "required": ["project", "title", "idempotency_key"],
+            "required": ["repo_path", "title", "idempotency_key"],
             "additionalProperties": False,
         },
     },
@@ -220,13 +244,23 @@ def _build_ipc_payload(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] 
         return {"action": "wait", "taskId": task_id, "timeout": timeout}, None
 
     if name == "role_hub_ticket_create":
+        from role_hub.core.tickets import validate_desktop_extra_labels, validate_repo_path_lexical
+
+        repo_path, repo_err = validate_repo_path_lexical(args.get("repo_path"))
+        if repo_err is not None or repo_path is None:
+            return None, repo_err or "repo_path is required"
         project = args.get("project")
+        if project is not None and not _is_nonempty_str(project):
+            return None, "project must be a non-empty string if provided"
+        dry_run = args.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            return None, "dry_run must be a boolean"
         title = args.get("title")
         ticket_type = args.get("type", "feature")
         idem_key = args.get("idempotency_key")
         summary = args.get("summary", "")
-        if not _is_nonempty_str(project) or not _is_nonempty_str(title) or not _is_nonempty_str(idem_key):
-            return None, "project, title, and idempotency_key must be non-empty strings"
+        if not _is_nonempty_str(title) or not _is_nonempty_str(idem_key):
+            return None, "title and idempotency_key must be non-empty strings"
         if ticket_type not in ("feature", "bug", "chore"):
             return None, "type must be one of ('feature', 'bug', 'chore')"
         if not isinstance(summary, str):
@@ -236,7 +270,6 @@ def _build_ipc_payload(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] 
             val = args.get(lf, [])
             if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
                 return None, f"{lf} must be a list of strings"
-        from role_hub.core.tickets import validate_desktop_extra_labels
 
         cleaned_extra = [x.strip() for x in args.get("extra_labels", []) if x.strip()]
         label_err = validate_desktop_extra_labels(cleaned_extra)
@@ -244,7 +277,9 @@ def _build_ipc_payload(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] 
             return None, label_err
         return {
             "action": "ticket_create",
+            "repoPath": repo_path,
             "project": project,
+            "dryRun": dry_run,
             "title": title,
             "type": ticket_type,
             "summary": summary,

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from role_hub.core.cards import escape_html, truncate_html_lines
 from role_hub.core.models import STANDARD_GITHUB_LABELS, ErrorCode
 
 VALID_TICKET_TYPES = ("feature", "bug", "chore")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_REMOTE_URL_RE = re.compile(
+    r"^(?:https?|ssh|git)://(?:[^/@\s]+@)?[^/:\s]+(?::\d+)?/([^/\s]+/[^/\s]+?)(?:\.git)?/?\Z"
+)
+_REMOTE_SCP_RE = re.compile(r"^(?:[^/@:\s]+@)?[A-Za-z0-9][A-Za-z0-9._-]*:([^/\s]+/[^/\s]+?)(?:\.git)?/?\Z")
 ALLOWED_DESKTOP_EXTRA_LABELS = frozenset(
     {
         "needs:arch",
@@ -51,13 +57,188 @@ def validate_desktop_extra_labels(labels: list[str]) -> str | None:
     return None
 
 
+def validate_repo_path_lexical(raw: Any) -> tuple[str | None, str | None]:
+    """Pure lexical check requiring an absolute POSIX repo_path without traversal segments."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "repo_path must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None, "repo_path must not contain control characters"
+    if "\\" in raw:
+        return None, "repo_path must use POSIX '/' separators"
+    val = raw.strip()
+    if not val.startswith("/"):
+        return None, "repo_path must be an absolute POSIX path"
+    if ".." in val.split("/"):
+        return None, "repo_path must not contain '..' segments"
+    cleaned = val.rstrip("/")
+    if not cleaned:
+        return None, "repo_path must not be the filesystem root"
+    return cleaned, None
+
+
+def normalize_git_remote_slug(raw_url: Any) -> str | None:
+    """Extract normalized 'owner/repo' slug from HTTPS/SSH/git/SCP remote URLs (zero I/O)."""
+    if not isinstance(raw_url, str):
+        return None
+    val = raw_url.strip()
+    if not val or any(ch.isspace() or ord(ch) < 32 for ch in val):
+        return None
+    if val.lower().startswith("file:") or val.startswith("/"):
+        return None
+    match = _REMOTE_URL_RE.match(val) or _REMOTE_SCP_RE.match(val)
+    if not match:
+        return None
+    slug = match.group(1)
+    if not _REPO_SLUG_RE.match(slug) or ".." in slug:
+        return None
+    owner, repo = slug.split("/", 1)
+    if owner == "." or repo == ".":
+        return None
+    return slug
+
+
+def _norm_repo_root(path_str: str) -> str:
+    return str(path_str or "").strip().rstrip("/")
+
+
+def resolve_ticket_project(
+    *,
+    main_repo_root: str,
+    origin_slug: str | None,
+    configured_projects: list[dict[str, str]],
+    requested_project: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Derive and verify the unique onboarded project for a resolved git repository (Fail-Closed)."""
+    norm_root = _norm_repo_root(main_repo_root)
+    if not norm_root:
+        return None, "unable to resolve repository root from repo_path"
+    norm_slug = origin_slug.strip().lower() if isinstance(origin_slug, str) and origin_slug.strip() else ""
+
+    path_matches: list[dict[str, str]] = []
+    slug_matches: list[dict[str, str]] = []
+    exact_matches: list[dict[str, str]] = []
+    for entry in configured_projects:
+        cfg_root = _norm_repo_root(entry.get("local_path", ""))
+        cfg_repo = str(entry.get("repo", "")).strip().lower()
+        hit_path = bool(cfg_root) and cfg_root == norm_root
+        hit_slug = bool(norm_slug) and bool(cfg_repo) and cfg_repo == norm_slug
+        if hit_path:
+            path_matches.append(entry)
+        if hit_slug:
+            slug_matches.append(entry)
+        if hit_path and hit_slug:
+            exact_matches.append(entry)
+
+    if not norm_slug:
+        if path_matches:
+            pid = path_matches[0]["project_id"]
+            return None, f"repo_path matches local_path of '{pid}' but has no valid git origin remote"
+        return None, "repo_path has no valid git origin remote and does not match any onboarded project"
+
+    if len(exact_matches) == 1:
+        derived = exact_matches[0]
+        if requested_project is not None and requested_project != derived["project_id"]:
+            return (
+                None,
+                f"repo_path belongs to project '{derived['project_id']}' ({derived['repo']}), "
+                f"conflicting with requested project '{requested_project}'",
+            )
+        return derived["project_id"], None
+
+    if len(exact_matches) > 1:
+        ids = ", ".join(sorted(entry["project_id"] for entry in exact_matches))
+        return None, f"ambiguous onboarded projects for repo_path: {ids}"
+
+    if path_matches:
+        matched = path_matches[0]
+        return (
+            None,
+            f"repo_path matches local_path of '{matched['project_id']}' ({matched['repo']}), "
+            f"but git origin is '{origin_slug}'",
+        )
+    if slug_matches:
+        matched = slug_matches[0]
+        return (
+            None,
+            f"repo_path git origin '{origin_slug}' matches '{matched['project_id']}', "
+            "but main repository root does not match configured local_path",
+        )
+    if requested_project is not None:
+        return (
+            None,
+            f"repo_path (origin '{origin_slug}') does not belong to any onboarded project; "
+            f"refusing to create ticket under '{requested_project}'",
+        )
+    return None, f"repo_path (origin '{origin_slug}') does not belong to any onboarded project"
+
+
+def evaluate_project_repo_consistency(
+    *,
+    configured_repo: str,
+    configured_local_path: str,
+    inspected_main_root: str | None,
+    inspected_origin_slug: str | None,
+    inspect_error: str | None,
+) -> dict[str, Any]:
+    """Evaluate doctor consistency between projects.yaml local_path/repo and inspected git identity."""
+    if inspect_error:
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "configuredRepo": configured_repo,
+            "actualOrigin": None,
+            "reason": inspect_error,
+        }
+    if not inspected_origin_slug:
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "configuredRepo": configured_repo,
+            "actualOrigin": None,
+            "reason": "missing or invalid git remote 'origin'",
+        }
+    if inspected_origin_slug.strip().lower() != configured_repo.strip().lower():
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "configuredRepo": configured_repo,
+            "actualOrigin": inspected_origin_slug,
+            "reason": f"git origin '{inspected_origin_slug}' does not match configured repo '{configured_repo}'",
+        }
+    if _norm_repo_root(configured_local_path) != _norm_repo_root(inspected_main_root or ""):
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "configuredRepo": configured_repo,
+            "actualOrigin": inspected_origin_slug,
+            "reason": "local_path is not the main git repository root",
+        }
+    return {
+        "ok": True,
+        "status": "PASS",
+        "configuredRepo": configured_repo,
+        "actualOrigin": inspected_origin_slug,
+    }
+
+
 def validate_desktop_ticket_input(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     """Validate and normalize a desktop ticket creation payload."""
     if not isinstance(raw, dict):
         return None, "ticket payload must be a dict"
-    project = str(raw.get("project") or "").strip()
-    if not project:
-        return None, "project is required"
+    raw_repo_path = raw.get("repoPath") if "repoPath" in raw else raw.get("repo_path")
+    repo_path, repo_err = validate_repo_path_lexical(raw_repo_path)
+    if repo_err is not None or repo_path is None:
+        return None, repo_err or "repo_path is required"
+    raw_project = raw.get("project")
+    if raw_project is None:
+        project: str | None = None
+    elif not isinstance(raw_project, str) or not raw_project.strip():
+        return None, "project must be a non-empty string if provided"
+    else:
+        project = raw_project.strip()
+    raw_dry_run = raw.get("dryRun") if "dryRun" in raw else raw.get("dry_run", False)
+    if not isinstance(raw_dry_run, bool):
+        return None, "dry_run must be a boolean"
     raw_title = raw.get("title")
     if not isinstance(raw_title, str):
         return None, "title must be a string"
@@ -109,6 +290,8 @@ def validate_desktop_ticket_input(raw: Any) -> tuple[dict[str, Any] | None, str 
     return (
         {
             "project": project,
+            "repo_path": repo_path,
+            "dry_run": raw_dry_run,
             "title": title,
             "type": ticket_type,
             "summary": summary,
@@ -257,13 +440,20 @@ def validate_bridge_ticket_request(
     """Fail-Closed structural validation for ticket_create and tickets bridge IPC actions."""
     action = payload.get("action")
     if action == "ticket_create":
+        raw_repo_path = payload.get("repoPath") if "repoPath" in payload else payload.get("repo_path")
+        _, repo_err = validate_repo_path_lexical(raw_repo_path)
+        if repo_err is not None:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, repo_err
         project_id = payload.get("project")
+        dry_run = payload.get("dryRun") if "dryRun" in payload else payload.get("dry_run", False)
         title = payload.get("title")
         ticket_type = payload.get("type", "feature")
         idem_key = payload.get("idempotencyKey")
         summary = payload.get("summary", "")
-        if not is_valid_project_id(project_id):
+        if project_id is not None and not is_valid_project_id(project_id):
             return None, ErrorCode.ERR_CONTRACT_INVALID, "invalid project identifier"
+        if not isinstance(dry_run, bool):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "dryRun must be a boolean"
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
             return None, ErrorCode.ERR_CONTRACT_INVALID, "title must be 1..120 characters"
         if ticket_type not in VALID_TICKET_TYPES:

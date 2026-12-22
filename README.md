@@ -56,7 +56,8 @@ role-hub onboard --repo owner/name --local-path <repo_dir> --config ~/.role-hub/
 # 批量补齐已接入仓库缺失的标准 GitHub Labels
 role-hub onboard --sync-labels --config ~/.role-hub/projects.yaml --confirm --json
 # 桌面端工单创建与只读查询（同 MCP: role_hub_ticket_create / role_hub_tickets）
-role-hub-bridge ticket-create --project <id> --title "..." --type chore --in-scope "..." --out-of-scope "..." --idempotency-key <key>
+# 必传目标仓或 linked worktree 绝对路径 --repo-path；可省略 --project 由网关自动推导，加 --dry-run 可预览落库目标
+role-hub-bridge ticket-create --repo-path <repo_dir> --title "..." --type chore --in-scope "..." --out-of-scope "..." --dry-run --idempotency-key <key>
 role-hub-bridge tickets --project <id> --state all --limit 15
 ```
 

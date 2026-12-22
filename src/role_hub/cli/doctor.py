@@ -14,11 +14,12 @@ from typing import Any
 import yaml
 
 from role_hub.adapters.agy_runner import AgyRunner
+from role_hub.adapters.git_worktree import inspect_git_repo_identity, resolve_configured_local_path
 from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import STANDARD_GITHUB_LABELS, ok_envelope
 from role_hub.core.parsers import redact_secrets
-from role_hub.core.tickets import compute_missing_labels
+from role_hub.core.tickets import compute_missing_labels, evaluate_project_repo_consistency
 from role_hub.orchestrator.dispatcher import load_projects_config
 
 STATIC_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa", "security")
@@ -107,6 +108,34 @@ def run_doctor(
     else:
         checks["projects_config"] = {"ok": offline, "status": "SKIPPED" if offline else "BLOCKED"}
 
+    if not loaded_projects:
+        checks["project_repos"] = {"ok": True, "status": "SKIPPED", "checkedCount": 0, "mismatches": {}}
+    else:
+        checked_count = 0
+        mismatches: dict[str, Any] = {}
+        for pid, proj in loaded_projects.items():
+            if not str(proj.local_path or "").strip():
+                continue
+            checked_count += 1
+            identity, err = inspect_git_repo_identity(proj.local_path, allow_tilde=True)
+            verdict = evaluate_project_repo_consistency(
+                configured_repo=str(proj.repo),
+                configured_local_path=resolve_configured_local_path(proj.local_path),
+                inspected_main_root=(identity or {}).get("main_repo_root"),
+                inspected_origin_slug=(identity or {}).get("origin_slug"),
+                inspect_error=err,
+            )
+            if not verdict["ok"]:
+                mismatches[pid] = {k: v for k, v in verdict.items() if k != "ok"}
+        repos_ok = not mismatches
+        status = "SKIPPED" if checked_count == 0 else ("PASS" if repos_ok else "FAIL")
+        checks["project_repos"] = {
+            "ok": repos_ok,
+            "status": status,
+            "checkedCount": checked_count,
+            "mismatches": mismatches,
+        }
+
     if offline:
         checks["telegram"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
         checks["gh_auth"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
@@ -186,6 +215,8 @@ def run_doctor(
         checks["python"]["ok"]
         and checks["constraints"]["ok"]
         and checks["socket_mode"]["ok"]
+        and checks["projects_config"]["ok"]
+        and checks["project_repos"]["ok"]
         and (checks["roles"]["ok"] or (offline and checks["roles"]["status"] == "PENDING"))
     )
     if not offline:
@@ -195,7 +226,6 @@ def run_doctor(
             and checks["gh_auth"]["ok"]
             and checks["repo_labels"]["ok"]
             and checks["agy_health"]["ok"]
-            and checks["projects_config"]["ok"]
         )
     return ok_envelope({"ok": overall_ok, "offline": offline, "checks": checks}).to_dict()
 

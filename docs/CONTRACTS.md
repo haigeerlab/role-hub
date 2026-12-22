@@ -185,6 +185,14 @@ projects:
 | `role-hub-bridge wait` | `--task-id <str>` `[--timeout <sec=180>]` | `0` 收到回复 / `124` 超时(`ERR_TIMEOUT`) / `2` 非法参数 | 供 `sync_wait` 模式在桌面端后台非阻塞等待，收到回复立刻退出唤醒桌面端 |
 | `role-hub-bridge inbox` | `--project <id>` `[--issue <int>]` `[--unread-only]` | `0` 成功 / `2` 非法参数 | 拉取角色异步回信、告警或待认领通知 |
 | `role-hub-bridge status` | `[--project <id>]` | `0` 在线 / `1` 离线(`ERR_AGY_OFFLINE`) | 零 Token 查询网关、`agy server`、队列与最近 `last_green_sha` |
+| `role-hub-bridge ticket-create` | `--repo-path <abs_dir>` `[--project <id>]` `--title <str>` `[--type feature\|bug\|chore]` `[--summary <str>]` `[--in-scope ...]` `[--out-of-scope ...]` `[--acceptance ...]` `[--related-ref ...]` `[--label ...]` `[--dry-run]` `--idempotency-key <key>` | `0` 成功 / `2` 契约非法或归属冲突 | 基于目标仓库（含 linked worktree）强校验归属后幂等建 GitHub Issue 并通知 TG（同 MCP `role_hub_ticket_create`） |
+| `role-hub-bridge tickets` | `[--project <id>]` `[--state open\|closed\|all]` `[--limit 1..50]` `[--query <str>]` | `0` 成功 / `2` 非法参数 | 零 Token 只读查询一个或全部已接入项目的近期 GitHub Issue（同 MCP `role_hub_tickets`） |
+
+> **`ticket-create` 归属校验硬规则（Fail-Closed）**：
+> - `repo_path` / `--repo-path` 为必填的本地绝对路径（拒绝符号链接逃逸、非目录、非 Git 目录与无 `origin` 目录）；网关经 `git rev-parse --path-format=absolute --git-common-dir` 还原主仓根路径并与 `git remote get-url origin` 规范化 slug 共同比对 `projects.yaml`。
+> - `project` 为可选参数：省略时由网关根据 `repo_path` 自动推导唯一合法项目；显式传入时必须与推导结果严格一致，否则直接返回 `ERR_CONTRACT_INVALID` 拒绝。
+> - **单仓与跨仓纪律**：单仓需求必须传目标仓 `repo_path`；跨仓需求按受影响仓库各自建单（通过 GitHub Project 看板汇聚），严禁借壳建到 `role-hub`。
+> - **预览闸门**：传入 `dry_run: true` / `--dry-run` 时完整执行校验与归属解析，返回 `{dryRun: true, project, repo, title, labels, projectBoardName, tgThreadId}`，不写 GitHub Issue、不发 TG、不占用幂等键。
 
 ### 3.2 `send` 成功响应示例
 
