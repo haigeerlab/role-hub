@@ -81,3 +81,55 @@ class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
             ([], False),
         )
         self.assertFalse(self.store.has_issue_closure("plugin", 1))
+
+    async def test_crlf_reference_and_unrelated_ci_do_not_stick_release_pending(self) -> None:
+        self.pr["body"] = "Summary\r\n\r\nRefs #1\r\n"
+        result, _ = await release_flow.close_released_issues(self.d, self.proj, self.release)
+        self.assertEqual(result, [(1, "fixture")])
+
+    async def test_closed_issue_or_unreleased_merge_does_not_trigger_retry(self) -> None:
+        self.pr["statusCheckRollup"] = []
+        self.github.aget_issue.return_value = {"state": "CLOSED"}
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+        self.github.aget_issue.return_value = {"state": "OPEN"}
+        self.github.aincludes_commit.return_value = False
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+
+    async def test_historical_retry_failure_does_not_block_fresh_release(self) -> None:
+        from unittest.mock import Mock
+
+        from role_hub.orchestrator.scheduler import RoleHubScheduler
+
+        self.github.alist_issues = AsyncMock(return_value=[])
+        self.github.alist_releases = AsyncMock(return_value=[self.release])
+        self.github.aget_release = AsyncMock(side_effect=lambda repo, tag: (
+            {**self.release, "body": "Overview #999", "url": "https://example.invalid/release"}
+            if tag == self.release["tagName"] else (_ for _ in ()).throw(RuntimeError("tag unavailable"))
+        ))
+        self.d._enqueue_tg_alert = Mock()
+        self.store.set_poll_watermark("plugin", "release", {
+            "seen_tags": ["v0.1.0"], "pending_tags": ["v0.1.0"],
+        })
+        sched = RoleHubScheduler(self.d, Mock())
+        self.assertEqual(await sched.tick_release_poll(self.proj), [self.release["tagName"]])
+        self.assertTrue(self.store.has_issue_closure("plugin", 1))
+        self.assertFalse(self.store.has_issue_closure("plugin", 999))
+
+    async def test_cross_repo_mother_waits_for_child_release_and_its_own_pr(self) -> None:
+        child = ProjectConfig("child", -100, "owner/child", self.tmp.name, self.tmp.name, release_flow=True)
+        self.d.projects = {"plugin": self.proj, "child": child}
+        self.store.upsert_intake_draft(
+            "draft", -100, 1, 1, "plugin", 1, "test", status="CREATED",
+            plan={"main_project": "plugin", "sub_tasks": [{"key": "sub", "project_id": "child"}]},
+            created_state={"mother_number": 1, "sub_numbers": {"sub": 2}},
+        )
+        self.github.alist_issues = AsyncMock(return_value=[{"number": 1, "state": "OPEN"}])
+        await release_flow.close_completed_mothers(self.d, self.proj)
+        self.assertFalse(self.store.has_issue_closure("plugin", 1))
+        self.store.enqueue_release_closure("child", child.repo, 2, "fixture release")
+        self.github.aget_issue.side_effect = lambda repo, num: {"state": "CLOSED" if num == 2 else "OPEN"}
+        await release_flow.close_completed_mothers(self.d, self.proj)
+        self.assertFalse(self.store.has_issue_closure("plugin", 1))
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+        await release_flow.close_completed_mothers(self.d, self.proj)
+        self.assertEqual(self.store.get_issue_close_reason("plugin", 1), "released")

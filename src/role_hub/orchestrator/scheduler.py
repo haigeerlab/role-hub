@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import subprocess
 import time
 from typing import Any
 
@@ -149,7 +150,10 @@ class RoleHubScheduler:
         if not proj.watch_releases:
             return []
         if proj.release_flow:
-            await release_flow.close_completed_mothers(self._dispatcher, proj)
+            try:
+                await release_flow.close_completed_mothers(self._dispatcher, proj)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                pass  # A failed mother reconciliation must not block new release discovery.
         releases = await self._dispatcher.github.alist_releases(proj.repo, limit=5)
         published = [r for r in releases if not r.get("isDraft") and r.get("tagName")
                      and (not proj.release_flow or not r.get("isPrerelease"))]
@@ -161,27 +165,32 @@ class RoleHubScheduler:
 
         seen_list = [str(t) for t in wm.get("seen_tags", [])]
         seen_set = set(seen_list)
-        pending_tags = set(wm.get("pending_tags", [])) if proj.release_flow else set()
+        pending_tags = dict(wm.get("pending_tags") or {}) if isinstance(wm.get("pending_tags"), dict) else {
+            tag: 0 for tag in wm.get("pending_tags", [])
+        }
         announced: list[str] = []
-        for tag in sorted(pending_tags):
-            pending_rel = next((r for r in published if r["tagName"] == tag), None)
-            if pending_rel is None:
-                pending_rel = await self._dispatcher.github.aget_release(proj.repo, tag)
-            _, retry = await release_flow.close_released_issues(self._dispatcher, proj, pending_rel)
-            if not retry:
-                pending_tags.discard(tag)
+        now = int(time.time())
+        existing_pending = set(pending_tags)
         for rel in published:
             tag = str(rel["tagName"])
             if tag in seen_set:
                 continue
-            detail = await self._dispatcher.github.aget_release(proj.repo, tag)
+            try:
+                detail = await self._dispatcher.github.aget_release(proj.repo, tag)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                if not proj.release_flow:
+                    raise
+                continue
             body = str(detail.get("body") or "")
             issue_nums = [] if proj.release_flow else extract_issue_numbers_from_text(body)[:5]
             closed_issues: list[tuple[int, str]] = []
             if proj.release_flow:
-                closed_issues, retry = await release_flow.close_released_issues(self._dispatcher, proj, rel)
+                try:
+                    closed_issues, retry = await release_flow.close_released_issues(self._dispatcher, proj, rel)
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    retry = True
                 if retry:
-                    pending_tags.add(tag)
+                    pending_tags[tag] = now + 300
             for num in issue_nums:
                 title = ""
                 try:
@@ -230,11 +239,27 @@ class RoleHubScheduler:
             seen_list.insert(0, tag)
             seen_set.add(tag)
             self._dispatcher.store.set_poll_watermark(
-                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": sorted(pending_tags)},
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
             )
         if proj.release_flow:
+            # Keep a bounded recent retry queue; each tag is isolated and cooled down.
+            pending_tags = dict(sorted(pending_tags.items(), key=lambda pair: pair[1], reverse=True)[:5])
+            for tag in existing_pending & pending_tags.keys():
+                if pending_tags[tag] > now:
+                    continue
+                try:
+                    pending_rel = next((r for r in published if r["tagName"] == tag), None)
+                    if pending_rel is None:
+                        pending_rel = await self._dispatcher.github.aget_release(proj.repo, tag)
+                    _, retry = await release_flow.close_released_issues(self._dispatcher, proj, pending_rel)
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    retry = True
+                if retry:
+                    pending_tags[tag] = now + 300
+                else:
+                    pending_tags.pop(tag, None)
             self._dispatcher.store.set_poll_watermark(
-                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": sorted(pending_tags)},
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
             )
 
         return announced

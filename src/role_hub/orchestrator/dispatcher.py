@@ -555,7 +555,7 @@ class RoleHubDispatcher:
             issue_id = refs[0] if len(refs) == 1 else 0
             if target_role in {"developer", "dev-feature", "dev-hotfix"}:
                 target_role = "dev-hotfix"
-                if issue_id <= 0 or issue_control.blocked(self, proj, issue_id):
+                if issue_id <= 0:
                     self.store.enqueue_task_and_advance_tg_cursor(
                         bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
                         request_hash=req_hash, task_spec=None,
@@ -563,6 +563,15 @@ class RoleHubDispatcher:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     self._enqueue_tg_alert(proj, "请指定有效工单 #ID 或使用开始开发按钮。", thread_id=thread_id)
                     return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "development requires open issue").to_dict()
+
+        if issue_control.blocked(self, proj, issue_id):
+            self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
+                request_hash=req_hash, task_spec=None,
+            )
+            self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+            self._enqueue_tg_alert(proj, f"工单 #{issue_id} 已暂停或关闭。", thread_id=thread_id)
+            return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue is paused or closed").to_dict()
 
         # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
         if self.is_project_paused(proj.project_id):
@@ -600,6 +609,7 @@ class RoleHubDispatcher:
                     "text": parsed["text"],
                     "lane": route.lane,
                     "requires_owner_approval": route.requires_owner_approval,
+                    "execution_mode": "plan" if route.lane == "readonly-repro" else "accept-edits",
                 },
             },
         )
@@ -944,7 +954,8 @@ class RoleHubDispatcher:
             return ok_envelope(
                 {"paused": paused_val, "agyHealth": self.last_agy_health,
                  "activeTasks": self.store.count_active_tasks(), "lastGreenSha": last_green,
-                 "ticketCreateContractVersion": TICKET_CREATE_CONTRACT_VERSION}
+                 "ticketCreateContractVersion": TICKET_CREATE_CONTRACT_VERSION,
+                 "releaseFlow": bool(pid and pid in self.projects and self.projects[pid].release_flow)}
             ).to_dict()
 
         if action == "inbox":
@@ -1005,6 +1016,10 @@ class RoleHubDispatcher:
             return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue is paused or closed").to_dict()
         if not proj.enables_role(req["to"]):
             return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "role disabled for project").to_dict()
+        if proj.release_flow and req["to"] in {"developer", "dev-feature", "dev-hotfix"}:
+            if int(req["issue"]) <= 0:
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "development requires issue").to_dict()
+            req = {**req, "to": "dev-hotfix"}
         idem_key = req["idempotencyKey"]
         req_hash = compute_request_hash(
             {
@@ -1040,7 +1055,7 @@ class RoleHubDispatcher:
             from_role="dev-feature",
             to_role=req["to"],
             mode=req["mode"],
-            payload={"message": req["message"], "artifacts": req.get("artifacts", [])},
+            payload={"message": req["message"], "artifacts": req.get("artifacts", []), "execution_mode": "plan"},
         )
         self.store.complete_idempotency_key(idem_key, IdemState.IN_PROGRESS, task_id=task_id)
         bg = asyncio.create_task(
@@ -1165,9 +1180,12 @@ class RoleHubDispatcher:
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 role_id = "dev-hotfix"
-                kwargs["mode"] = "accept-edits"
             return await self._execute_task(proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs)
         finally:
+            if kwargs.get("idem_key") and proj.release_flow:
+                task = self.store.get_task(task_id)
+                if task and task["status"] == TaskStatus.BLOCKED.value:
+                    self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
             self._issue_stop_events.pop(task_id, None)
             self._get_task_event(task_id).set()
 
@@ -1239,7 +1257,7 @@ class RoleHubDispatcher:
                 turn_count = 0
 
             workdir = Path(cwd_override) if cwd_override is not None else Path(proj.local_path)
-            if proj.release_flow and role_id == "dev-hotfix":
+            if proj.release_flow and role_id == "dev-hotfix" and effective_mode != "plan":
                 try:
                     workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
                 except (RuntimeError, ValueError, OSError):

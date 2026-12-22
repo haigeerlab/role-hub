@@ -15,7 +15,8 @@ def approval_review_passed(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> b
     if not proj.release_flow:
         return True
     evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"pr_arch_review:{raw.get('number')}") or {}
-    return (evidence.get("state") == "passed" and evidence.get("base") == raw.get("baseRefOid")
+    return (raw.get("isCrossRepository") is False and evidence.get("state") == "passed"
+            and evidence.get("base") == raw.get("baseRefOid")
             and evidence.get("head") == raw.get("headRefOid") and evidence.get("branch") == raw.get("baseRefName"))
 
 

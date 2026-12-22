@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -34,11 +35,24 @@ def blocked(dispatcher: Any, proj: Any, issue_id: int) -> bool:
     )
 
 
+def recover_interrupted_control(dispatcher: Any, proj: Any, issue_id: int) -> None:
+    ident = (proj.project_id, issue_id)
+    if ident in getattr(dispatcher, "_active_issue_controls", set()):
+        return
+    current = control_state(dispatcher, proj, issue_id)
+    state = current["state"]
+    if state in {"pausing", "cancelling"}:
+        set_control_state(dispatcher, proj, issue_id, {
+            **current, "state": "paused" if state == "pausing" else "cleanup_failed",
+        })
+
+
 def control_buttons(
     dispatcher: Any, proj: Any, issue_id: int, thread_id: int | None, *, start: bool = False,
 ) -> list[dict[str, str]]:
-    if not proj.release_flow or issue_id <= 0:
+    if not proj.release_flow or issue_id <= 0 or dispatcher.store.has_issue_closure(proj.project_id, issue_id):
         return []
+    recover_interrupted_control(dispatcher, proj, issue_id)
     state = control_state(dispatcher, proj, issue_id)["state"]
     actions = []
     if state == "active":
@@ -82,11 +96,15 @@ async def stop_issue_tasks(dispatcher: Any, proj: Any, issue_id: int) -> bool:
     for row in active:
         tid = str(row["task_id"])
         event = dispatcher._issue_stop_events.get(tid)
-        if event is not None:
+        if row["status"] == "QUEUED":
+            if event is not None:
+                event.set()
+            dispatcher.store.complete_task(tid, TaskStatus.CANCELLED)
+            if event is not None:
+                dispatcher._get_task_event(tid).set()
+        elif event is not None:
             event.set()
             pending.append(dispatcher._get_task_event(tid))
-        elif row["status"] == "QUEUED":
-            dispatcher.store.complete_task(tid, TaskStatus.CANCELLED)
         else:
             # An untracked running process cannot be safely stopped by guessing its identity.
             return False
@@ -116,7 +134,7 @@ def ensure_development_worktree(dispatcher: Any, proj: Any, issue_id: int) -> Pa
 
 
 async def cleanup_issue_worktrees(
-    dispatcher: Any, proj: Any, issue_id: int, *, discard: bool, released_head: str = "",
+    dispatcher: Any, proj: Any, issue_id: int, *, discard: bool, released_heads: frozenset[str] = frozenset(),
 ) -> bool:
     if dispatcher.store.has_active_issue_tasks(proj.project_id, issue_id):
         return False
@@ -133,8 +151,9 @@ async def cleanup_issue_worktrees(
             return dispatcher.store.is_worktree_registered(proj.project_id, p)
 
         observed = managed_worktree_head(proj.local_path, path, proj.worktree_root, branch, registered)
-        head = evidence.get(path) or observed
-        if not head or (Path(path).exists() and observed != head):
+        # A fresh confirmed cancellation may re-verify a still-present worktree after reconciliation.
+        head = observed if Path(path).exists() else evidence.get(path)
+        if not head:
             ok = False
             continue
         evidence[path] = head
@@ -157,7 +176,8 @@ async def cleanup_issue_worktrees(
                     continue
         cleaned, _ = await asyncio.to_thread(
             remove_managed_worktree, proj.local_path, wt["worktree_path"], proj.worktree_root,
-            branch_name=branch, discard=discard, released_head=released_head, expected_head=head,
+            branch_name=branch, discard=discard, released_head=head if head in released_heads else "",
+            expected_head=head,
             registered_check=registered,
         )
         if cleaned:
@@ -170,6 +190,25 @@ async def cleanup_issue_worktrees(
 
 
 async def handle_issue_control(
+    dispatcher: Any, proj: Any, msg_id: int, callback_id: str, from_id: int, action: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    issue_id = int(payload["issue_id"])
+    ident = (proj.project_id, issue_id)
+    active = getattr(dispatcher, "_active_issue_controls", None)
+    if active is None:
+        active = dispatcher._active_issue_controls = set()
+    if ident in active:
+        await dispatcher._answer_cb_safe(callback_id, "当前工单操作处理中", show_alert=True)
+        return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue control in progress").to_dict()
+    recover_interrupted_control(dispatcher, proj, issue_id)
+    active.add(ident)
+    try:
+        return await _handle_issue_control(dispatcher, proj, msg_id, callback_id, from_id, action, payload)
+    finally:
+        active.discard(ident)
+
+
+async def _handle_issue_control(
     dispatcher: Any, proj: Any, msg_id: int, callback_id: str, from_id: int, action: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
     num = int(payload["issue_id"])
@@ -203,6 +242,7 @@ async def handle_issue_control(
         return ok_envelope({"action": action, "stopped": stopped}).to_dict()
     if action == "issue_resume" and state == "paused" and not closed:
         if dispatcher.store.has_active_issue_tasks(proj.project_id, num):
+            edit_controls(dispatcher, proj, msg_id, control_buttons(dispatcher, proj, num, thread_id), "⏸ 暂停待核验")
             await dispatcher._answer_cb_safe(callback_id, "仍有任务正在停止，请稍后恢复", show_alert=True)
             return error_envelope(ErrorCode.ERR_LOCK_BUSY, "task still stopping").to_dict()
         set_control_state(dispatcher, proj, num, {"state": "active"})
@@ -212,12 +252,13 @@ async def handle_issue_control(
                 continue
             role = str(old["to_role"])
             note = str(old["payload"].get("text") or old["payload"].get("message") or f"继续 #{num}")
+            mode = "accept-edits" if old["payload"].get("execution_mode") == "accept-edits" else "plan"
             new_id = dispatcher.store.create_task(
                 project_id=proj.project_id, issue_id=num, from_role="owner", to_role=role,
-                mode="tg_resume", payload={"text": note},
+                mode="tg_resume", payload={**old["payload"], "text": note, "execution_mode": mode},
             )
             task = asyncio.create_task(dispatcher.execute_task(
-                proj, new_id, role, num, note, mode="accept-edits" if role.startswith("dev") else "plan",
+                proj, new_id, role, num, note, mode=mode,
                 reply_thread_id=thread_id,
             ))
             dispatcher._background_tasks.add(task)
@@ -234,7 +275,7 @@ async def handle_issue_control(
         stopped = await stop_issue_tasks(dispatcher, proj, num)
         try:
             cleaned = stopped and await cleanup_issue_worktrees(dispatcher, proj, num, discard=True)
-        except (RuntimeError, OSError, ValueError):
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
             cleaned = False
         if not cleaned:
             set_control_state(dispatcher, proj, num, {"state": "cleanup_failed"})

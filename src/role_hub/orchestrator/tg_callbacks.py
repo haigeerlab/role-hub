@@ -297,7 +297,10 @@ async def _handle_trigger_role(
             "from_role": "owner",
             "to_role": role_id,
             "mode": "tg_handoff_button",
-            "payload": {"text": note},
+            "payload": {
+                "text": note,
+                "execution_mode": "plan" if role_id in ("product", "architect", "security", "qa") else "accept-edits",
+            },
         },
     )
     if claim.get("task_id"):

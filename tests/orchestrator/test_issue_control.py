@@ -86,3 +86,69 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(wt.exists())
             self.assertEqual(git("branch", "--list", branch), "")
             self.assertEqual(git("branch", "--show-current"), "main")
+
+    async def test_cancel_timeout_keeps_retry_available(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _answer_cb_safe=AsyncMock())
+            with patch.object(issue_control, "cleanup_issue_worktrees", AsyncMock(
+                side_effect=subprocess.TimeoutExpired("git", 10),
+            )):
+                result = await issue_control.handle_issue_control(
+                    d, proj, 1, "cb", 1, "issue_cancel_confirm", {"issue_id": 1, "requested_by": 1},
+                )
+            self.assertFalse(result["ok"])
+            self.assertEqual(issue_control.control_state(d, proj, 1)["state"], "cleanup_failed")
+            self.assertFalse(store.has_issue_closure("plugin", 1))
+
+    async def test_resume_while_running_issues_fresh_button(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _answer_cb_safe=AsyncMock())
+            set_state = issue_control.set_control_state
+            set_state(d, proj, 1, {"state": "paused"})
+            store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="architect",
+                              mode="tg", payload={"text": "fixture"})
+            result = await issue_control.handle_issue_control(d, proj, 1, "cb", 1, "issue_resume", {"issue_id": 1})
+            self.assertFalse(result["ok"])
+            events = store.fetch_due_outbox()
+            self.assertTrue(any(e["action"] == "edit_reply_markup" for e in events))
+
+    async def test_plan_mode_remains_readonly(self) -> None:
+        from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _get_task_event=Mock(return_value=asyncio.Event()),
+                                _execute_task=AsyncMock(return_value={"ok": True}))
+            await RoleHubDispatcher.execute_task(d, proj, "task", "dev-hotfix", 1, "read-only review", mode="plan")
+            self.assertEqual(d._execute_task.call_args.kwargs["mode"], "plan")
+
+    async def test_reconfirmed_cleanup_refreshes_live_head_and_never_reuses_stale_proof(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            path = Path(temp) / "worktree"
+            path.mkdir()
+            store.register_worktree("plugin", 1, "dev-hotfix", str(path), "rolehub/issue-1")
+            store.set_poll_watermark("plugin", "worktree_cleanup:1", {str(path): "a" * 40})
+            d = SimpleNamespace(store=store, github=SimpleNamespace(aclose_registered_branch_prs=AsyncMock()))
+            with (patch.object(issue_control, "managed_worktree_head", return_value="b" * 40),
+                  patch.object(issue_control, "inspect_git_repo_identity",
+                               return_value=({"origin_slug": "owner/plugin"}, None)),
+                  patch.object(issue_control, "remote_issue_branch_head", return_value=""),
+                  patch.object(issue_control, "remove_managed_worktree", return_value=(True, "")) as cleanup):
+                self.assertTrue(await issue_control.cleanup_issue_worktrees(d, proj, 1, discard=True))
+                self.assertEqual(cleanup.call_args.kwargs["expected_head"], "b" * 40)
+            self.assertFalse(store.list_active_worktrees("plugin", 1))
