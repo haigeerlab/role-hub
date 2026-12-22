@@ -1,6 +1,6 @@
 # 多角色 AI 研发协作系统（`role-hub`）产品需求文档（PRD v1.2 最终定稿）
 
-> **状态**：Phase 1 最终定稿（正式定名 **`haigeerlab/role-hub`**，已完成 Codex + Claude Opus 5.5 两轮异构红队审查并全部闭环）
+> **状态**：Phase 1 最终定稿（正式定名 **`haigeerlab/role-hub`**，已完成 Codex + Claude Opus 5.5 两轮异构红队审查并全部闭环）。*现网演进注记：已上线 PR `#1`–`#15`（6 角色含只读 `security`、`onboard` 一键接入 + 20 项标准 Labels、桌面端 `role_hub_ticket_create` / `role_hub_tickets`、四级 TG 防刷屏 P0–P3；当前默认不启用 Mobbin）。*
 >
 > **运行时基线**：`Python >= 3.10`（与 `autopilot` / `arch-harness` / `spec-guard` / `kb` 同栈）· 本机 `agy` CLI（`agy server` 复用订阅额度）· `gh` CLI · Telegram Bot API · GitHub Issue / PR
 >
@@ -43,7 +43,7 @@
 | `kb` | 跨项目历史踩坑与技术决策记忆库 | **零改动** | 全角色按需 `kb:ask` 只读检索（沉淀仍需人工拍板） |
 | `agent-relay` + `~/.agent-memos/<project>.md` | 跨会话通信参考原语与统一待办/缺陷备忘录 | **零改动** | 全角色（冲突延后 Bug、非阻塞整改单统一落 `~/.agent-memos/<project>.md`） |
 | `Stitch MCP` | 设计系统 `DESIGN.md` 抽取、画布生成与精修 | **零改动**（直接调用） | `designer`（出稿/改稿）、`product`（可选草稿线框） |
-| `Mobbin MCP` | 真实线上产品页面与交互范式参考检索 | **零改动**（直接调用） | `designer`（审美定调锚点） |
+| `Mobbin MCP` | 真实线上产品页面与交互范式参考检索 | **可选参考（默认不启用）** | `designer`（按需审美参考） |
 | `Playwright` / 浏览器自动化 | 隔离沙箱 E2E 回归、多断点实拍与 Console 报错检查 | **零改动**（直接调用） | `qa`（回归测试）、`designer`（视觉走查）、`product`（验收核对） |
 | **`role-hub`（本项目）** | **TG ↔ AGY 桌面端 ↔ `agy server` 实时网关 + 角色护栏包 + Issue 签收协议** | **新建独立仓** | 系统底座与非开发角色护栏承载层 |
 
@@ -57,15 +57,16 @@
 - 审批 T4 高危改动、裁决 **2 轮熔断** 僵局、授权需求取消（`cancelled`）或紧急 P0 特批关单（`/override-close`）；
 - 决策是否合并 PR 与生产发版打标（`released:<tag>`）。
 
-### 3.2 首期 5 个 AI 角色矩阵
+### 3.2 现有 6 个 AI 角色矩阵
 
 | 角色 ID | 核心职责 | 读写权限 | 专属工具 | 明确禁区（红线） |
 | :--- | :--- | :--- | :--- | :--- |
 | `product` | 在 **AGY 桌面端** 与 Owner 深度共创 PRD、低保真原型/交互流与 Given-When-Then 验收标准，挂载至 GitHub Issue 产物索引区 | 仅文档写权（PRD/Issue 索引）；代码只读 | `interview-me`、`spec-guard`、`kb:ask`、PRD 必填校验脚本、只读浏览器 | 不负责视觉配色与高保真美感；不修改业务代码；不关闭 Issue |
-| `designer` *(核心补强)* | 读 Issue（PRD + 原型）与项目现有 `DESIGN.md` / `tokens.json` / 组件清单 → 用 Mobbin 定调、Stitch 抽象 Token 并出高保真稿 + 输出《组件映射与 Token 增量表》；测试环境部署后用 Playwright 实拍走查 UI，问题用 `[UI-N]` 清单回贴，全过签收 `signoff:design` | 仅设计文档与 Token/Stitch 画布写权；业务代码只读 | `Mobbin MCP`、`Stitch MCP`（`design-md`/`explore-designs`/`edit-design`）、`frontend-ui-engineering`、`Playwright` | 严禁脱离项目 Design Token 另造散色；**严禁关闭 Issue**；不改业务代码 |
+| `designer` *(核心补强)* | 读 Issue（PRD + 原型）与项目现有 `DESIGN.md` / `tokens.json` / 组件清单 → 结合设计系统与 Stitch 抽象 Token 出高保真稿（按需辅以参考图）+ 输出《组件映射与 Token 增量表》；测试环境部署后用 Playwright 实拍走查 UI，问题用 `[UI-N]` 清单回贴，全过签收 `signoff:design` | 仅设计文档与 Token/Stitch 画布写权；业务代码只读 | `Stitch MCP`（`design-md`/`explore-designs`/`edit-design`）、`frontend-ui-engineering`、`Playwright` | 严禁脱离项目 Design Token 另造散色；**严禁关闭 Issue**；不改业务代码 |
 | `architect` *(只读把关)* | **仅在命中 `needs:arch` 时介入**（API/数据模型变更、跨端共用组件、重依赖、鉴权/状态机/核心性能链路）；开发前产 ADR 与 OpenAPI 契约；提 PR 后用 `arch-harness` + 异构 `delegate` 审查并签收 `signoff:arch` | 仅架构文档与 PR Review 写权；**业务代码严格只读** | `arch-harness`、`delegate`、代码只读检索、`kb:ask` | **不管像素、间距与业务文案**；不越权代写业务代码；不关闭 Issue |
 | `developer` *(双泳道)* | 见下表 **3.3 双泳道隔离**：读 Issue 契约与 `data-testid` 约定编码、跑单测与自检、提 PR（**统一写 `Refs #<id>`**） | 独立 Git Worktree 写权（主开发与热修物理隔离） | `autopilot`、`spec-guard`、`agy-fast`、`arch-harness check`、项目构建与测试链 | **绝无权关闭 Issue**；禁止全部开发泳道（`dev-feature` 与 `dev-hotfix`）PR 写 `Closes #<id>`，并由 GitHub 监听兜底重开未授权关单 |
 | `qa` *(唯一终审关单人)* | 开发前读 Issue 提前产验收测试矩阵与 `data-testid` 约定；PR 合入测试环境部署后，按 `last_green_sha..deploy_sha` 拉取变更清单，对真实测试环境执行新功能深测 + 全站核心链路 Playwright 回归（含 3 步假阳性自查与隔离测试数据）；发现问题回贴 `[QA-N]` 清单；**仅在回归通过且前置签收标签齐备时关闭工单**并打 `status:ready-for-prod` | 测试计划/E2E 脚本与 Issue 评论/关单写权；业务代码只读 | `Playwright`、隔离测试账号/数据目录、测试反作弊门禁脚本、`gh` CLI | 严禁删测试、改弱断言或将未执行/纯 Mock 报 `PASS`；前置签收未齐备时严禁关单 |
+| `security` *(只读安全审计)* | 在命中 `needs:security` 时介入，执行专项安全评审、信任边界与权限/凭据合规核查 | 仅安全评审评论写权；**业务代码严格只读** | 只读代码检索、安全清单校验、`kb:ask` | 不修改业务代码；不替代 `qa` 关闭 Issue |
 
 ### 3.3 `developer` 双泳道隔离机制
 
@@ -193,7 +194,7 @@ flowchart TB
 2. **本机 Python 实时桥接网关**：TG V1 单主 Bot + 角色显示名前缀（预留分角色 Token）、三级白名单、Topic 分流、`agy server` 短命会话调度、防腐化重启、2 轮熔断、`/status` 探活与零 Token 部署播报/每日巡检。
 3. **AGY 桌面端桥接接口**：CLI/MCP 桥接工具，支撑快问答（自动唤醒）与长任务（发完即返）双向实时互通。
 4. **双泳道开发与冲突预判**：`dev-feature` 与 `dev-hotfix` 物理隔离、文件冲突预判（文件集合就绪起 `<= 3s`）与独立端口/数据隔离。
-5. **专业角色护栏包（V1 首装 `designer` + `qa` + 轻量 `product`/`architect` 模板）**：打通 Mobbin + Stitch Token 工作流、Playwright 视觉走查、`last_green_sha` 测试环境回归与 3 步假阳性自查。
+5. **专业角色护栏包（V1 启用 6 角色：`product` / `designer` / `architect` / `dev-hotfix` / `qa` / `security`）**：打通 Stitch Token 工作流、Playwright 视觉走查、`last_green_sha` 测试环境回归与 3 步假阳性自查。
 
 ### 6.2 明确不做（V2 Backlog）
 
@@ -204,7 +205,7 @@ flowchart TB
 | 跨多仓库自动联动编排与联合合并 | V1 先跑通单主仓完整闭环，多仓联动待协议验证稳定后扩展 |
 | 上游 PRD/设计变更自动跨文档 `STALE` 级联传播 | V1 先通过 Issue 索引 SHA 与 UI 签收失效保护覆盖最高频风险 |
 | 全自动生产环境部署流水线 | 生产发布保留人工拍板与现有 `solo-release`/Tag 机制，降低 V1 风险面 |
-| `devops` / `security` 专属护栏包 | 待核心 5 角色跑顺后，按统一 `roles/<role_id>/` 规范插拔挂载 |
+| `devops` 专属护栏包 | 待核心 6 角色跑顺后，按统一 `roles/<role_id>/` 规范插拔挂载（`security` 已提前于 V1 启用） |
 
 ### 6.3 V1 可验证验收标准（Success Criteria）
 
@@ -223,7 +224,7 @@ flowchart TB
 
 1. **最终项目 / 仓库命名**：正式定名为 **`haigeerlab/role-hub`**。
 2. **测试环境部署完成触发方式**：采用 **方案 C**（V1 同时支持手动 `/deployed #ID <sha>` 与 GitHub Actions 部署 Workflow 绿灯轮询，零公网依赖）。
-3. **V1 首号试验田项目**：先以**独立轻量验证仓（Pilot 仓）**（含 2 页 UI + `DESIGN.md` + `tokens.json` + Playwright）跑通完整端到端闭环，零事故后再接入 `live-saas-fe`。
+3. **V1 首号试验田项目**：先以**独立轻量验证仓（Pilot 仓）**（含 2 页 UI + `DESIGN.md` + `tokens.json` + Playwright）跑通完整端到端闭环，零事故后再接入真实业务前端仓。
 4. **两轮红队审查闭环锁定**：
    - V1 减法：Pilot 先用**单 TG Bot + 角色显示名前缀**、桥接**仅实现 Unix Domain Socket**、角色采用**启动静态注册表**；
    - 安全与持久化底线：角色子进程隔离（空 `GH_CONFIG_DIR` + 只读 token + `bridge.sock` per-client 令牌 + 沙箱拒访 `~/.role-hub/`）、SQLite `issue_closures` 关单授权记录兜底、`deploy_sha` 批次继承与 `(pgid, proc_start_time, cmd_fingerprint)` 防误杀；
