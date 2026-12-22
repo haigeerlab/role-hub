@@ -11,10 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from role_hub.adapters import intake_store, tg_store
+from role_hub.adapters import intake_store, outbox_store, tg_store
 from role_hub.core.circuit import (
     DEFAULT_OUTBOX_MAX_ATTEMPTS,
-    compute_outbox_backoff,
     evaluate_idempotency_claim,
     should_kill_recovered_process,
 )
@@ -977,99 +976,19 @@ class RoleHubStore:
         self, target: str, action: str, payload: dict[str, Any], *,
         notice_refs: tuple[tuple[str, int], ...] = (),
     ) -> int:
-        def _op() -> int:
-            conn = self._conn_or_raise()
-            now = _now_ts()
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if notice_refs:
-                    existing = conn.execute(
-                        "SELECT e.event_id FROM tg_issue_creation_notices n JOIN outbox_events e "
-                        "ON e.event_id = n.event_id WHERE n.project_id = ? AND n.issue_id = ? AND e.status != 'DEAD'",
-                        notice_refs[0],
-                    ).fetchone()
-                    if existing is not None:
-                        conn.execute("COMMIT")
-                        return int(existing["event_id"])
-                cur = conn.execute(
-                    "INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
-                    "next_retry_at, created_at) VALUES (?, ?, ?, 'PENDING', 0, ?, ?)",
-                    (target, action, json.dumps(payload, ensure_ascii=False), now, now),
-                )
-                event_id = int(cur.lastrowid or 0)
-                for project_id, issue_id in notice_refs:
-                    if issue_id > 0:
-                        conn.execute(
-                            "INSERT INTO tg_issue_creation_notices (project_id, issue_id, event_id) VALUES (?, ?, ?) "
-                            "ON CONFLICT(project_id, issue_id) DO UPDATE SET "
-                            "event_id = excluded.event_id, message_id = NULL",
-                            (project_id, issue_id, event_id),
-                        )
-                conn.execute("COMMIT")
-                return event_id
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.enqueue_outbox(
+            self._conn_or_raise(), target, action, payload, notice_refs, _now_ts(),
+        ))
 
     def get_issue_creation_notice(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
-        def _op() -> dict[str, Any] | None:
-            row = self._conn_or_raise().execute(
-                "SELECT n.*, e.status, e.payload_json FROM tg_issue_creation_notices n "
-                "JOIN outbox_events e ON e.event_id = n.event_id WHERE n.project_id = ? AND n.issue_id = ?",
-                (project_id, issue_id),
-            ).fetchone()
-            if row is None or row["status"] == "DEAD":
-                return None
-            result = dict(row)
-            result["payload"] = json.loads(result.pop("payload_json"))
-            return result
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.get_issue_creation_notice(self._conn_or_raise(), project_id, issue_id))
 
     def fetch_due_outbox(self, *, now_ts: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
         ts = _now_ts() if now_ts is None else now_ts
-
-        def _op() -> list[dict[str, Any]]:
-            rows = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT * FROM outbox_events WHERE status = 'PENDING' AND next_retry_at <= ? "
-                    "ORDER BY event_id ASC LIMIT ?",
-                    (ts, limit),
-                )
-                .fetchall()
-            )
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                data = dict(row)
-                data["payload"] = json.loads(data["payload_json"])
-                items.append(data)
-            return items
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.fetch_due_outbox(self._conn_or_raise(), ts, limit))
 
     def mark_outbox_sent(self, event_id: int, *, message_id: int | None = None) -> None:
-        def _op() -> None:
-            conn = self._conn_or_raise()
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE outbox_events SET status = 'SENT', last_error = NULL WHERE event_id = ?",
-                    (event_id,),
-                )
-                if message_id is not None:
-                    conn.execute(
-                        "UPDATE tg_issue_creation_notices SET message_id = ? WHERE event_id = ?",
-                        (message_id, event_id),
-                    )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-        self._call(_op)
+        self._call(lambda: outbox_store.mark_outbox_sent(self._conn_or_raise(), event_id, message_id))
 
     def mark_outbox_retry_or_dead(
         self,
@@ -1080,25 +999,9 @@ class RoleHubStore:
         now_ts: int | None = None,
     ) -> str:
         ts = _now_ts() if now_ts is None else now_ts
-
-        def _op() -> str:
-            conn = self._conn_or_raise()
-            row = conn.execute("SELECT attempts FROM outbox_events WHERE event_id = ?", (event_id,)).fetchone()
-            attempts = (int(row["attempts"]) if row else 0) + 1
-            if attempts >= max_attempts:
-                conn.execute(
-                    "UPDATE outbox_events SET status = 'DEAD', attempts = ?, last_error = ? WHERE event_id = ?",
-                    (attempts, error_msg[:500], event_id),
-                )
-                return "DEAD"
-            backoff = compute_outbox_backoff(attempts)
-            conn.execute(
-                "UPDATE outbox_events SET attempts = ?, next_retry_at = ?, last_error = ? WHERE event_id = ?",
-                (attempts, ts + backoff, error_msg[:500], event_id),
-            )
-            return "PENDING"
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.mark_outbox_retry_or_dead(
+            self._conn_or_raise(), event_id, error_msg, max_attempts, ts,
+        ))
 
     # --- 10. Issue closures (sole closure authorization source) ---
     def record_issue_closure(
@@ -1124,41 +1027,9 @@ class RoleHubStore:
 
     def enqueue_issue_cancellation(self, project_id: str, repo: str, issue_id: int) -> bool:
         """Persist owner cancellation, retire sessions and queue both GitHub actions in one transaction."""
-        def _op() -> bool:
-            conn = self._conn_or_raise()
-            now = _now_ts()
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO issue_closures (project_id, issue_id, close_reason, closed_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (project_id, issue_id, CloseReason.CANCELLED.value, now),
-                )
-                if not cur.rowcount:
-                    conn.execute("COMMIT")
-                    return False
-                conn.execute(
-                    "UPDATE sessions SET conversation_id = NULL, status = 'RETIRED', updated_at = ? "
-                    "WHERE project_id = ? AND issue_id = ?",
-                    (now, project_id, issue_id),
-                )
-                shared = {"project_id": project_id, "repo": repo, "issue_id": issue_id}
-                for action, payload in (
-                    ("add_label", {**shared, "labels": ["cancelled"]}),
-                    ("close_issue", {**shared, "reason": "cancelled"}),
-                ):
-                    conn.execute(
-                        "INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
-                        "next_retry_at, created_at) VALUES ('github', ?, ?, 'PENDING', 0, ?, ?)",
-                        (action, json.dumps(payload, ensure_ascii=False), now, now),
-                    )
-                conn.execute("COMMIT")
-                return True
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.enqueue_issue_cancellation(
+            self._conn_or_raise(), project_id, repo, issue_id, _now_ts(),
+        ))
 
     def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
         def _op() -> bool:
