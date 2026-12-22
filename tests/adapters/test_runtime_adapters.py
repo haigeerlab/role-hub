@@ -101,11 +101,45 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(gh.list_releases("haigeerlab/demo", limit=3), [])
         self.assertEqual(gh.get_release("haigeerlab/demo", "v1.0.0"), {})
         self.assertEqual(gh.list_open_prs_with_status("haigeerlab/demo", limit=5), [])
+        self.assertEqual(gh.get_pr_with_status("haigeerlab/demo", 42), {})
+        gh.merge_pr("haigeerlab/demo", 42, method="squash", head_sha="a" * 40, delete_branch=True)
+        gh.merge_pr("haigeerlab/demo", 42, method="merge", head_sha="a" * 40, delete_branch=False)
         self.assertEqual(captured[0][:4], ["gh", "release", "list", "--repo"])
         self.assertEqual(captured[0][-1], "tagName,name,isDraft,isPrerelease,publishedAt")
         self.assertEqual(captured[1][:4], ["gh", "release", "view", "v1.0.0"])
         self.assertEqual(captured[2][:4], ["gh", "pr", "list", "--repo"])
-        self.assertIn("baseRefName", captured[2][-1].split(","))
+        pr_fields = captured[2][-1].split(",")
+        for f in ("baseRefName", "isDraft", "autoMergeRequest", "mergeStateStatus", "isCrossRepository"):
+            self.assertIn(f, pr_fields)
+        self.assertEqual(captured[3][:4], ["gh", "pr", "view", "42"])
+        self.assertEqual(
+            captured[4],
+            [
+                "gh", "pr", "merge", "42", "--repo", "haigeerlab/demo",
+                "--squash", "--match-head-commit", "a" * 40, "--delete-branch",
+            ],
+        )
+        self.assertNotIn("--admin", captured[4])
+        self.assertNotIn("--auto", captured[4])
+        self.assertNotIn("--delete-branch", captured[5])
+        with self.assertRaises(ValueError):
+            gh.get_pr_with_status("haigeerlab/demo", 0)
+        with self.assertRaises(ValueError):
+            gh.merge_pr("haigeerlab/demo", 0, method="squash", head_sha="a" * 40)
+        with self.assertRaises(ValueError):
+            gh.merge_pr("haigeerlab/demo", 42, method="admin", head_sha="a" * 40)
+        with self.assertRaises(ValueError):
+            gh.merge_pr("haigeerlab/demo", 42, method="squash", head_sha="short")
+
+        # Malformed JSON from gh CLI normalizes to RuntimeError
+        def bad_json_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout="{broken", stderr="")
+
+        gh_bad = GitHubAdapter(runner=bad_json_run)
+        with self.assertRaises(RuntimeError):
+            gh_bad.list_open_prs_with_status("haigeerlab/demo")
+        with self.assertRaises(RuntimeError):
+            gh_bad.get_pr_with_status("haigeerlab/demo", 42)
 
     def test_github_argv_body_file_safety(self) -> None:
         captured: list[list[str]] = []

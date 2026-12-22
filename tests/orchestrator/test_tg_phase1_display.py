@@ -14,6 +14,7 @@ from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import ErrorCode
+from role_hub.core.pr_approvals import ApprovalActionKind, ApprovalRuleConfig, PrApprovalPolicy
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
@@ -102,6 +103,10 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.issues), stderr="")
             if argv[1:3] == ["pr", "list"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.open_prs), stderr="")
+            if argv[1:3] == ["pr", "view"]:
+                num = int(argv[3])
+                found = next((p for p in self.open_prs if int(p["number"]) == num), {"number": num, "state": "CLOSED"})
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(found), stderr="")
             return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
 
         self.proj = ProjectConfig(
@@ -121,6 +126,11 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
             tg_ui_mode="html",
             enable_pinned_dashboards=True,
             enable_reactions=True,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True,
+                allowed_base_refs=frozenset({"main"}),
+                rules=(ApprovalRuleConfig(rule_id="t4_guard_pending", actions=(ApprovalActionKind.APPROVE_T4,)),),
+            ),
         )
         self.regression = RegressionCoordinator(self.store, debounce_sec=0.01)
         self.dispatcher = RoleHubDispatcher(
@@ -173,8 +183,8 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tail, ["editMessageText", "sendMessage", "pinChatMessage"])
 
     async def test_callback_auth_t4_sha_binding_and_replay_guard(self) -> None:
-        alerted = await self.sched.tick_t4_pr_poll(self.proj)
-        self.assertEqual(alerted, [175])
+        alerted = await self.sched.tick_pr_approval_poll(self.proj)
+        self.assertEqual([a["pr_number"] for a in alerted], [175])
         await self.dispatcher.flush_outbox_once()
         send_payload = self.tg_calls[0][1]
         self.assertEqual(send_payload["parse_mode"], "HTML")
@@ -197,7 +207,7 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied["error"]["code"], ErrorCode.ERR_AUTH_DENIED.value)
         self.assertTrue(self.tg_calls[-1][1]["show_alert"])
 
-        # Owner click with matching SHA -> enqueues /t4-approve comment and updates markup
+        # Owner click with matching SHA -> ACCEPTED immediately, background task enqueues /t4-approve comment
         ok_res = await self.dispatcher.handle_tg_update(
             {
                 "update_id": 2,
@@ -210,6 +220,8 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.assertTrue(ok_res["ok"])
+        for t in list(self.dispatcher._background_tasks):
+            await t
         await self.dispatcher.flush_outbox_once()
         self.assertEqual(self.gh_comment_bodies, ["/t4-approve main:aaaaaaaaaaaa"])
         self.assertIn("已受理", self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["text"])
@@ -228,9 +240,18 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(replay["ok"])
 
-        # Stale SHA click -> rejected without commenting
+        # Stale SHA click -> rejected asynchronously without commenting
         stale_aid = self.store.create_callback_action(
-            -100999, "role-hub", "approve_t4", {"pr_number": 175, "head_sha": "b" * 40, "base_ref": "main"}
+            -100999,
+            "role-hub",
+            "pr_approve_t4",
+            {
+                "pr_number": 175,
+                "rule_id": "t4_guard_pending",
+                "action": "approve_t4",
+                "head_sha": "b" * 40,
+                "base_ref": "main",
+            },
         )
         gh_before = len(self.gh_calls)
         stale = await self.dispatcher.handle_tg_update(
@@ -244,43 +265,63 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertFalse(stale["ok"])
+        self.assertTrue(stale["ok"])
+        for t in list(self.dispatcher._background_tasks):
+            await t
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any(argv[1:3] == ["issue", "comment"] for argv in self.gh_calls[gh_before:]))
 
     async def test_t4_stale_or_missing_base_requires_new_owner_confirmation(self) -> None:
+        gh_before = len(self.gh_calls)
         for update_id, base in enumerate((None, "", "release/stable"), 10):
             with self.subTest(base=base):
-                payload = {"pr_number": 175, "head_sha": "a" * 40}
+                payload: dict[str, Any] = {
+                    "pr_number": 175,
+                    "rule_id": "t4_guard_pending",
+                    "action": "approve_t4",
+                    "head_sha": "a" * 40,
+                }
                 if base is not None:
                     payload["base_ref"] = base
-                aid = self.store.create_callback_action(-100999, "role-hub", "approve_t4", payload)
-                result = await self.dispatcher.handle_tg_update({
+                aid = self.store.create_callback_action(-100999, "role-hub", "pr_approve_t4", payload)
+                await self.dispatcher.handle_tg_update({
                     "update_id": update_id,
                     "callback_query": {"id": f"qb{update_id}", "from": {"id": 100}, "data": f"act:{aid}",
                                        "message": {"message_id": 1, "chat": {"id": -100999}}},
                 })
-                self.assertFalse(result["ok"])
+                for t in list(self.dispatcher._background_tasks):
+                    await t
         pending_checks = self.open_prs[0]["statusCheckRollup"]
         self.open_prs[0]["statusCheckRollup"] = [{"context": "autopilot/t4-guard", "state": "SUCCESS"}]
         aid = self.store.create_callback_action(
-            -100999, "role-hub", "approve_t4", {"pr_number": 175, "head_sha": "a" * 40, "base_ref": "main"},
+            -100999,
+            "role-hub",
+            "pr_approve_t4",
+            {
+                "pr_number": 175,
+                "rule_id": "t4_guard_pending",
+                "action": "approve_t4",
+                "head_sha": "a" * 40,
+                "base_ref": "main",
+            },
         )
-        result = await self.dispatcher.handle_tg_update({
+        await self.dispatcher.handle_tg_update({
             "update_id": 13,
             "callback_query": {"id": "q_passed", "from": {"id": 100}, "data": f"act:{aid}",
                                "message": {"message_id": 1, "chat": {"id": -100999}}},
         })
-        self.assertFalse(result["ok"])
+        for t in list(self.dispatcher._background_tasks):
+            await t
         await self.dispatcher.flush_outbox_once()
         self.assertEqual(self.gh_comment_bodies, [])
+        self.assertFalse(any(argv[1:3] == ["issue", "comment"] for argv in self.gh_calls[gh_before:]))
         self.open_prs[0]["statusCheckRollup"] = pending_checks
-        # Legacy watermark did not include base_ref, so a fresh card replaces old incomplete approval buttons.
-        self.store.set_poll_watermark("role-hub", "t4_pr", {"notified": ["175:" + "a" * 40]})
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj), [175])
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj), [])
+        alert1 = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
+        self.assertEqual([a["pr_number"] for a in alert1], [175])
+        self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060), [])
         self.open_prs[0]["baseRefName"] = "release/stable"
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj), [175])
+        alert2 = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1120)
+        self.assertEqual([a["pr_number"] for a in alert2], [175])
 
     async def test_handoff_reminder_does_not_autostart_and_reactions_respect_silence(self) -> None:
         self.dispatcher.enqueue_handoff_reminder(
@@ -356,6 +397,11 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
             owner_tg_ids=frozenset({100}),
             tg_ui_mode="plain",
             enable_pinned_dashboards=False,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True,
+                allowed_base_refs=frozenset({"main"}),
+                rules=(ApprovalRuleConfig(rule_id="t4_guard_pending", actions=(ApprovalActionKind.APPROVE_T4,)),),
+            ),
         )
         disp = RoleHubDispatcher(
             store=self.store,
@@ -371,7 +417,7 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         sched = RoleHubScheduler(disp, self.regression)
         self.assertEqual(await sched.tick_assets_dashboard(-100777), 0)
         self.assertEqual(await sched.tick_active_dashboard(-100777), 0)
-        await sched.tick_t4_pr_poll(plain_proj)
+        await sched.tick_pr_approval_poll(plain_proj)
         await disp.flush_outbox_once()
         self.assertNotIn("parse_mode", self.tg_calls[-1][1])
 
@@ -392,10 +438,19 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
     async def test_t4_missing_sha_fail_closed_and_cross_project_owner_cannot_burn_action(self) -> None:
         # 1) Empty head_sha in callback payload must fail closed (no /t4-approve comment)
         empty_sha_aid = self.store.create_callback_action(
-            -100999, "role-hub", "approve_t4", {"pr_number": 175, "head_sha": "", "base_ref": "main"}
+            -100999,
+            "role-hub",
+            "pr_approve_t4",
+            {
+                "pr_number": 175,
+                "rule_id": "t4_guard_pending",
+                "action": "approve_t4",
+                "head_sha": "",
+                "base_ref": "main",
+            },
         )
         gh_before = len(self.gh_calls)
-        res_empty = await self.dispatcher.handle_tg_update(
+        await self.dispatcher.handle_tg_update(
             {
                 "update_id": 30,
                 "callback_query": {
@@ -406,7 +461,8 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        self.assertFalse(res_empty["ok"])
+        for t in list(self.dispatcher._background_tasks):
+            await t
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any(argv[1:3] == ["issue", "comment"] for argv in self.gh_calls[gh_before:]))
 
@@ -421,13 +477,15 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 "statusCheckRollup": [{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
             }
         ]
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj), [176])
+        alert_no_sha = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
+        self.assertEqual([a["pr_number"] for a in alert_no_sha], [176])
         await self.dispatcher.flush_outbox_once()
         btns = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]
         self.assertFalse(any("callback_data" in b for b in btns))
         self.open_prs[0]["headRefOid"] = "a" * 40
         self.open_prs[0]["baseRefName"] = ""
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj), [176])
+        alert_no_base = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060)
+        self.assertEqual([a["pr_number"] for a in alert_no_base], [176])
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any("callback_data" in b for b in self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]))
 

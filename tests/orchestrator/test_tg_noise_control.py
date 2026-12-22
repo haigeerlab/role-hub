@@ -14,6 +14,7 @@ from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.models import ErrorCode
+from role_hub.core.pr_approvals import ApprovalActionKind, ApprovalRuleConfig, PrApprovalPolicy
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher, load_projects_config
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
@@ -105,6 +106,11 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
             announce_thread_id=1,
             ops_thread_id=99,
             owner_tg_ids=frozenset({1}),
+            pr_approvals=PrApprovalPolicy(
+                enabled=True,
+                allowed_base_refs=frozenset({"main"}),
+                rules=(ApprovalRuleConfig(rule_id="t4_guard_pending", actions=(ApprovalActionKind.APPROVE_T4,)),),
+            ),
         )
         self.agy = _ToggleAgy()
         self.regression = RegressionCoordinator(self.store, debounce_sec=0.01)
@@ -348,8 +354,8 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
                 "statusCheckRollup": [{"context": "autopilot/t4-guard", "state": "SUCCESS"}],
             },
         ]
-        alerted = await self.sched.tick_t4_pr_poll(self.proj_c)
-        self.assertEqual(alerted, [172])
+        alerted = await self.sched.tick_pr_approval_poll(self.proj_c, now_ts=1000)
+        self.assertEqual([a["pr_number"] for a in alerted], [172])
         await self.dispatcher.flush_outbox_once()
         self.assertEqual(len(self.tg_calls), 1)
         payload = self.tg_calls[0][1]
@@ -358,6 +364,6 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【autopilot-hub · 待拍板】PR #172", str(payload["text"]))
 
         # Re-polling same SHA emits nothing
-        self.assertEqual(await self.sched.tick_t4_pr_poll(self.proj_c), [])
+        self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj_c, now_ts=1060), [])
         await self.dispatcher.flush_outbox_once()
         self.assertEqual(len(self.tg_calls), 1)

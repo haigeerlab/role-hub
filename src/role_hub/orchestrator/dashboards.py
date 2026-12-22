@@ -11,9 +11,9 @@ from role_hub.core.notifications import (
     derive_next_handoff_roles,
     format_active_dashboard_card,
     format_assets_dashboard_card,
-    is_t4_pending_check,
     resolve_notification_thread,
 )
+from role_hub.core.pr_approvals import PrSnapshot, evaluate_pr_approvals
 
 
 def announce_thread_for_chat(group: list[Any]) -> int | None:
@@ -91,34 +91,43 @@ async def tick_active_dashboard(
     *,
     force: bool = False,
     now_ts: int | None = None,
+    open_prs_by_project: dict[str, list[dict[str, Any]]] | None = None,
 ) -> int:
-    """Refresh pinned dashboard card #2 (T4/circuit pending + active issues & handoff roles)."""
+    """Refresh pinned dashboard card #2 (PR approvals/circuit pending + active issues & handoff roles)."""
     group = [p for p in dispatcher.projects.values() if p.tg_chat_id == chat_id]
     if not group or not any(p.enable_pinned_dashboards for p in group):
         return 0
     ts = int(time.time()) if now_ts is None else now_ts
     hhmm = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
-    t4_alerts: list[dict[str, Any]] = []
+    pr_alerts: list[dict[str, Any]] = []
     active_issues: list[dict[str, Any]] = []
     stale_repos: list[str] = []
     group_ids = {p.project_id for p in group}
     for proj in group:
-        try:
-            prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=20)
-            for pr in prs:
-                rollup = pr.get("statusCheckRollup") or []
-                if isinstance(rollup, list) and any(
-                    isinstance(item, dict) and is_t4_pending_check(item) for item in rollup
-                ):
-                    t4_alerts.append(
-                        {
-                            "project_id": proj.project_id,
-                            "pr_number": int(pr["number"]),
-                            "title": str(pr.get("title") or ""),
-                        }
+        if proj.pr_approvals.enabled:
+            try:
+                if open_prs_by_project is not None and proj.project_id in open_prs_by_project:
+                    prs = open_prs_by_project[proj.project_id]
+                else:
+                    prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
+                for raw_pr in prs:
+                    if not isinstance(raw_pr, dict):
+                        continue
+                    snap = PrSnapshot.from_github_dict(raw_pr, repo=proj.repo)
+                    eval_res = evaluate_pr_approvals(
+                        snap, proj.pr_approvals, now_ts=ts, ignore_grace_period=True
                     )
-        except Exception:
-            stale_repos.append(proj.project_id)
+                    for match in eval_res.matches:
+                        pr_alerts.append(
+                            {
+                                "project_id": proj.project_id,
+                                "pr_number": snap.number,
+                                "title": snap.title,
+                                "reason": match.reason_title,
+                            }
+                        )
+            except Exception:
+                stale_repos.append(proj.project_id)
         try:
             issues = await dispatcher.github.alist_issues(proj.repo, state="open", limit=30)
             for iss in issues:
@@ -161,7 +170,7 @@ async def tick_active_dashboard(
     paused = all(dispatcher.is_project_paused(p.project_id) for p in group)
     stale_note = f"上次同步过期：{', '.join(stale_repos)}" if stale_repos else ""
     html_text, bhash, markup = format_active_dashboard_card(
-        t4_alerts,
+        pr_alerts,
         cb_alerts,
         active_issues,
         agy_ok=agy_ok,

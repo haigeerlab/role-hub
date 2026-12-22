@@ -57,6 +57,7 @@ from role_hub.core.parsers import (
     validate_role_result,
     validate_tg_update,
 )
+from role_hub.core.pr_approvals import PrApprovalPolicy, parse_pr_approval_policy
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
@@ -99,7 +100,7 @@ class ProjectConfig:
     ops_thread_id: int | None = None
     watch_releases: bool = True
     watch_new_issues: bool = True
-    watch_t4_prs: bool = True
+    pr_approvals: PrApprovalPolicy = field(default_factory=PrApprovalPolicy)
     description: str = ""
     project_board_url: str = ""
     tg_ui_mode: str = "html"
@@ -143,13 +144,15 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             deploy_workflow = "" if raw_dw is None else str(raw_dw)
         else:
             deploy_workflow = "deploy-staging.yml"
+        staging_branch = str(entry.get("staging_branch", "main"))
+        pr_approvals = parse_pr_approval_policy(entry, staging_branch=staging_branch)
         out[pid] = ProjectConfig(
             project_id=pid,
             tg_chat_id=chat_id,
             repo=str(entry["repo"]),
             local_path=str(entry["local_path"]),
             worktree_root=str(entry["worktree_root"]),
-            staging_branch=str(entry.get("staging_branch", "main")),
+            staging_branch=staging_branch,
             staging_url=str(entry.get("staging_url", "")),
             deploy_workflow=deploy_workflow,
             ui_globs=tuple(entry.get("ui_globs", ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"))),
@@ -166,7 +169,7 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             ops_thread_id=ops_tid,
             watch_releases=bool(entry.get("watch_releases", True)),
             watch_new_issues=bool(entry.get("watch_new_issues", True)),
-            watch_t4_prs=bool(entry.get("watch_t4_prs", True)),
+            pr_approvals=pr_approvals,
             description=str(entry.get("description", "")),
             project_board_url=str(entry.get("project_board_url", "")),
             tg_ui_mode="plain" if str(entry.get("tg_ui_mode", "html")).lower() == "plain" else "html",

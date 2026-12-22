@@ -9,7 +9,9 @@ import os
 import signal
 import stat
 import sys
+from collections.abc import Awaitable
 from pathlib import Path
+from typing import Any
 
 from role_hub.adapters.agy_runner import AgyRunner, inspect_live_process, kill_process_group
 from role_hub.adapters.github import GitHubAdapter
@@ -114,21 +116,41 @@ def main(argv: list[str] | None = None) -> int:
                         except RuntimeError as exc:
                             _log_stderr(f"deploy_poll({proj.project_id}) failed: {exc}", secrets)
                 if tick % 30 == 0:
+                    open_prs_cache: dict[str, list[dict[str, object]]] = {}
                     for proj in projects.values():
-                        for probe_name, coro in (
+                        if proj.pr_approvals.enabled:
+                            try:
+                                open_prs_cache[proj.project_id] = await dispatcher.github.alist_open_prs_with_status(
+                                    proj.repo, limit=50
+                                )
+                            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                                _log_stderr(f"open_prs_fetch({proj.project_id}) failed: {exc}", secrets)
+                        probes: list[tuple[str, Awaitable[Any]]] = [
                             ("release_poll", scheduler.tick_release_poll(proj)),
                             ("new_issue_poll", scheduler.tick_new_issue_poll(proj)),
-                            ("t4_pr_poll", scheduler.tick_t4_pr_poll(proj)),
                             ("daily_patrol", scheduler.tick_daily_patrol(proj)),
-                        ):
+                        ]
+                        if proj.pr_approvals.enabled and proj.project_id in open_prs_cache:
+                            probes.append(
+                                (
+                                    "pr_approval_poll",
+                                    scheduler.tick_pr_approval_poll(
+                                        proj, open_prs=open_prs_cache[proj.project_id]
+                                    ),
+                                )
+                            )
+                        for probe_name, coro in probes:
                             try:
                                 await coro
-                            except RuntimeError as exc:
+                            except (RuntimeError, ValueError, TypeError, OSError) as exc:
                                 _log_stderr(f"{probe_name}({proj.project_id}) failed: {exc}", secrets)
                     for cid in sorted({p.tg_chat_id for p in projects.values()}):
                         for dash_name, coro in (
                             ("assets_dashboard", scheduler.tick_assets_dashboard(cid)),
-                            ("active_dashboard", scheduler.tick_active_dashboard(cid)),
+                            (
+                                "active_dashboard",
+                                scheduler.tick_active_dashboard(cid, open_prs_by_project=open_prs_cache),
+                            ),
                         ):
                             try:
                                 await coro
