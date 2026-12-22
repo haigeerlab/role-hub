@@ -15,11 +15,12 @@ from role_hub.core.cards import (
     format_handoff_reminder_html_card,
     format_issue_completed_html_card,
     format_new_issue_html_card,
+    format_pr_approval_html_card,
     format_release_html_card,
-    format_t4_pending_html_card,
     truncate_html_lines,
 )
 from role_hub.core.parsers import format_t4_approval_command
+from role_hub.core.pr_approvals import is_t4_pending_check
 
 __all__ = [
     "NotificationTarget",
@@ -37,10 +38,10 @@ __all__ = [
     "format_new_issue_card",
     "format_new_issue_html_card",
     "format_new_issues_batch_card",
+    "format_pr_approval_card",
+    "format_pr_approval_html_card",
     "format_release_card",
     "format_release_html_card",
-    "format_t4_pending_card",
-    "format_t4_pending_html_card",
     "is_silent_tier",
     "is_t4_pending_check",
     "resolve_notification_thread",
@@ -75,7 +76,6 @@ _SIGNOFF_ICON = {
     "PENDING": "⏳",
     "FAIL": "❌",
 }
-_T4_PENDING_STATES = frozenset({"action_required", "pending", "failure"})
 
 
 def is_silent_tier(tier: NotificationTier) -> bool:
@@ -174,25 +174,6 @@ def should_emit_health_alert(
     return False, "healthy"
 
 
-def is_t4_pending_check(check: dict[str, object]) -> bool:
-    """Return True if a GitHub statusCheckRollup item indicates a pending T4 guard check."""
-    label = f"{check.get('context', '')} {check.get('name', '')}".lower()
-    if "t4-guard" not in label and "t4_guard" not in label:
-        return False
-    state = str(check.get("state", "")).lower()
-    conclusion = str(check.get("conclusion", "")).lower()
-    status = str(check.get("status", "")).lower()
-    description = str(check.get("description", "")).lower()
-    if state == "success" or conclusion == "success":
-        return False
-    return (
-        state in _T4_PENDING_STATES
-        or conclusion in _T4_PENDING_STATES
-        or status in _T4_PENDING_STATES
-        or "/t4-approve" in description
-    )
-
-
 def format_release_card(
     project_id: str,
     tag: str,
@@ -262,24 +243,31 @@ def format_new_issues_batch_card(
     return truncate_tg_message("\n".join(lines), detail_url=repo_url or None)
 
 
-def format_t4_pending_card(
+def format_pr_approval_card(
     project_id: str,
     pr_number: int,
     title: str,
     url: str,
     *,
+    reason_title: str,
     head_sha: str = "",
     base_ref: str = "",
+    rule_id: str = "",
 ) -> str:
-    """Format an urgent P0 T4 approval alert card."""
-    command = format_t4_approval_command(base_ref, head_sha)
-    lines = [f"🔔【{project_id} · 待拍板】PR #{pr_number} 触发 T4 门禁"]
+    """Format an urgent P0 plain-text PR approval alert card."""
+    lines = [f"🔔【{project_id} · 待拍板】PR #{pr_number} {reason_title}"]
     if title.strip():
         lines.append(f"标题：{title.strip()}")
-    if command:
-        lines.append(f"请核验后执行：{command}")
-    else:
-        lines.append("审批目标信息缺失，请在 GitHub 核验后审批。")
+    if rule_id == "t4_guard_pending":
+        command = format_t4_approval_command(base_ref, head_sha)
+        if command:
+            lines.append(f"请核验后执行：{command}")
+        else:
+            lines.append("审批目标信息缺失，请在 GitHub 核验后审批。")
+    elif base_ref and head_sha:
+        lines.append(f"目标：{base_ref} ← {head_sha[:12]}")
+    elif base_ref:
+        lines.append(f"目标：{base_ref}")
     if url:
         lines.append(f"🔗 {url}")
     return truncate_tg_message("\n".join(lines), detail_url=url or None)

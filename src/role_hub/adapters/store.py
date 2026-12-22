@@ -1339,6 +1339,11 @@ class RoleHubStore:
             )
         )
 
+    def revoke_callback_action(self, action_id: str, chat_id: int) -> bool:
+        return self._call(
+            lambda: tg_store.revoke_callback_action(self._conn_or_raise(), action_id, chat_id)
+        )
+
     def list_open_circuit_breakers(self) -> list[dict[str, Any]]:
         return self._call(lambda: tg_store.list_open_circuit_breakers(self._conn_or_raise()))
 

@@ -31,7 +31,29 @@ projects:
     # Zero-token GitHub broadcast probes (first run seeds silently):
     watch_releases: true
     watch_new_issues: true
-    watch_t4_prs: true
+    # Declarative extensible PR approval rules (omitting pr_approvals disables PR polling):
+    pr_approvals:
+      enabled: true
+      skip_draft: true
+      grace_period_sec: 180
+      cold_start_seed: true
+      ignore_labels: ["hold", "wip", "do-not-merge"]
+      allowed_base_refs: ["main"]
+      delete_branch_on_merge: true
+      confirm_before_merge: true
+      rules:
+        - id: t4_guard_pending
+          actions: [approve_t4]
+        - id: manual_merge_ready
+          require_ci_green: true
+          allow_empty_checks: false
+          require_mergeable: true
+          actions: [merge_squash] # or [notify_only] for notify-only repos
+        # Optional label-triggered approval rule:
+        # - id: label_required
+        #   labels: ["needs-approval", "ui-review"]
+        #   require_ci_green: false
+        #   actions: [notify_only]
     # Optional Phase 1 Telegram display & pinned dashboards settings:
     description: ""
     project_board_url: ""
@@ -55,4 +77,10 @@ projects:
   #   ops_thread_id: 99
   #   watch_releases: true
   #   watch_new_issues: true
-  #   watch_t4_prs: true
+  #   pr_approvals:
+  #     enabled: true
+  #     rules:
+  #       - id: t4_guard_pending
+  #         actions: [approve_t4]
+  #       - id: manual_merge_ready
+  #         actions: [merge_squash]

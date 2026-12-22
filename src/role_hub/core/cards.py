@@ -180,7 +180,7 @@ def format_assets_dashboard_card(
 
 
 def format_active_dashboard_card(
-    t4_alerts: list[dict[str, Any]],
+    pr_alerts: list[dict[str, Any]],
     circuit_alerts: list[dict[str, Any]],
     active_issues: list[dict[str, Any]],
     *,
@@ -210,16 +210,17 @@ def format_active_dashboard_card(
             }
         )
     dedup_issues.sort(key=lambda x: x["ref"])
-    norm_t4 = sorted(
+    norm_pr = sorted(
         (
             {
                 "project_id": str(t.get("project_id", "")),
                 "pr_number": int(t.get("pr_number", 0)),
                 "title": str(t.get("title", "")).strip(),
+                "reason": str(t.get("reason") or "待人工审批").strip(),
             }
-            for t in t4_alerts
+            for t in pr_alerts
         ),
-        key=lambda x: (x["project_id"], x["pr_number"]),
+        key=lambda x: (x["project_id"], x["pr_number"], x["reason"]),
     )
     norm_cb = sorted(
         (
@@ -234,7 +235,7 @@ def format_active_dashboard_card(
     )
     business_hash = compute_business_hash(
         {
-            "t4": norm_t4,
+            "pr_alerts": norm_pr,
             "cb": norm_cb,
             "issues": dedup_issues,
             "agy_ok": bool(agy_ok),
@@ -248,14 +249,17 @@ def format_active_dashboard_card(
     stamp = f"变更于 {escape_html(updated_hhmm)}" if updated_hhmm else "0 Token"
     header = [f"📊 <b>【AI 协作 · 活跃需求与待拍板】</b>  <i>(0 Token · {stamp})</i>"]
     body: list[str] = []
-    pending_total = len(norm_t4) + len(norm_cb)
+    pending_total = len(norm_pr) + len(norm_cb)
     if pending_total:
         body.append(f"🔴 <b>待你拍板 / 阻塞（{pending_total}）</b>")
-        for t in norm_t4:
+        for t in norm_pr[:8]:
             body.append(
-                f"• <code>{escape_html(t['project_id'])}#{t['pr_number']}</code> 触发 T4 门禁"
+                f"• <code>{escape_html(t['project_id'])}#{t['pr_number']}</code> {escape_html(t['reason'])}"
                 + (f"（{escape_html(t['title'])}）" if t["title"] else "")
             )
+        overflow_pr = len(norm_pr) - 8
+        if overflow_pr > 0:
+            body.append(f"• …及其他 {overflow_pr} 个待审批 PR")
         for c in norm_cb:
             cb_ref = escape_html(f"{c['project_id']}#{c['issue_id']}")
             cb_pair = escape_html(c["pair_key"])
@@ -422,39 +426,51 @@ def format_handoff_reminder_html_card(
     return html_text, markup
 
 
-def format_t4_pending_html_card(
+def format_pr_approval_html_card(
     project_id: str,
     pr_number: int,
     title: str,
     url: str,
     *,
+    reason_title: str,
+    reason_detail: str = "",
     head_sha: str = "",
     base_ref: str = "",
-    approve_action_id: str = "",
+    rule_id: str = "",
+    action_buttons: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
     max_chars: int = 3200,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Format an urgent P0 HTML T4 approval alert card bound to PR base and HEAD."""
-    command = format_t4_approval_command(base_ref, head_sha)
-    header = [f"🔔 <b>【{escape_html(project_id)} · 待拍板】PR #{pr_number} 触发 T4 门禁</b>"]
+    """Format an urgent P0 HTML PR approval card bound to base_ref and head_sha."""
+    header = [f"🔔 <b>【{escape_html(project_id)} · 待拍板】PR #{pr_number} {escape_html(reason_title)}</b>"]
     body: list[str] = []
     if title.strip():
         body.append(f"标题：{escape_html(title.strip())}")
-    if command:
-        body.append(f"审批口令：<code>{escape_html(command)}</code>（目标分支或 HEAD 变更后按钮失效）")
+    if rule_id == "t4_guard_pending":
+        command = format_t4_approval_command(base_ref, head_sha)
+        if command:
+            body.append(f"审批口令：<code>{escape_html(command)}</code>（目标分支或 HEAD 变更后按钮失效）")
+        else:
+            body.append("审批目标信息缺失，请在 GitHub 核验后审批。")
+    elif base_ref and head_sha:
+        body.append(
+            f"目标：<code>{escape_html(base_ref)}</code> ← <code>{escape_html(head_sha[:12])}</code>"
+            "（目标分支或 HEAD 变更后按钮自动失效）"
+        )
+    elif base_ref:
+        body.append(f"目标：<code>{escape_html(base_ref)}</code>")
     else:
-        body.append("审批目标信息缺失，请在 GitHub 核验后审批。")
-    exp_lines = ["命中受保护路径或治理红线，请确认 Diff 与 CI 绿灯后再放行。"]
+        body.append("审批目标信息缺失，请在 GitHub 核验后处理。")
+
+    exp_lines = [escape_html(reason_detail.strip())] if reason_detail.strip() else []
     html_text = truncate_html_lines(
         header,
         body,
-        expandable_title="触发说明：",
+        expandable_title="触发说明：" if exp_lines else "",
         expandable_lines=exp_lines,
         max_chars=max_chars,
         overflow_url=url,
     )
-    row: list[dict[str, str]] = []
-    if command and approve_action_id:
-        row.append({"text": "✅ 批准 T4", "callback_data": f"act:{approve_action_id}"})
+    row: list[dict[str, str]] = [dict(btn) for btn in action_buttons]
     if url:
         row.append({"text": "🔗 查看 PR", "url": url})
     markup = {"inline_keyboard": [row]} if row else None

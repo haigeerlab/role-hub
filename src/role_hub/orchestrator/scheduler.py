@@ -13,15 +13,22 @@ from role_hub.core.notifications import (
     format_new_issue_card,
     format_new_issue_html_card,
     format_new_issues_batch_card,
+    format_pr_approval_card,
+    format_pr_approval_html_card,
     format_release_card,
     format_release_html_card,
-    format_t4_pending_card,
-    format_t4_pending_html_card,
-    is_t4_pending_check,
     resolve_notification_thread,
     should_emit_health_alert,
 )
 from role_hub.core.parsers import format_t4_approval_command
+from role_hub.core.pr_approvals import (
+    MERGE_ACTION_METHODS,
+    ApprovalActionKind,
+    PrSnapshot,
+    evaluate_pr_approvals,
+    filter_notified_watermark,
+    update_ready_since_map,
+)
 from role_hub.orchestrator import dashboards
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
@@ -307,78 +314,167 @@ class RoleHubScheduler:
         self._dispatcher.store.set_poll_watermark(proj.project_id, "issue", {"max_issue_id": new_max})
         return [int(i["number"]) for i in fresh]
 
-    async def tick_t4_pr_poll(self, proj: ProjectConfig) -> list[int]:
-        """Poll open PRs for pending T4 checks and dedupe by PR, base ref and HEAD."""
-        if not proj.watch_t4_prs:
-            return []
-        prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=20)
-        wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "t4_pr") or {"notified": []}
-        prev_notified = {str(k) for k in wm.get("notified", [])}
-        open_keys: set[str] = set()
-        alerted: list[int] = []
-        new_keys: set[str] = set()
-        for pr in prs:
-            pr_num = int(pr["number"])
-            sha = str(pr.get("headRefOid") or "")
-            base_ref = str(pr.get("baseRefName") or "")
-            key = f"{pr_num}:{base_ref}:{sha}"
-            open_keys.add(key)
-            rollup = pr.get("statusCheckRollup") or []
-            if not isinstance(rollup, list):
+    def _build_pr_approval_buttons(
+        self,
+        proj: ProjectConfig,
+        snap: PrSnapshot,
+        rule_id: str,
+        actions: tuple[ApprovalActionKind, ...],
+    ) -> list[dict[str, str]]:
+        btn_labels = {
+            ApprovalActionKind.APPROVE_T4: "✅ 批准 T4",
+            ApprovalActionKind.MERGE_SQUASH: "🚀 Squash 合并",
+            ApprovalActionKind.MERGE_COMMIT: "🚀 Merge 合并",
+            ApprovalActionKind.MERGE_REBASE: "🚀 Rebase 合并",
+        }
+        buttons: list[dict[str, str]] = []
+        for action in actions:
+            if action == ApprovalActionKind.NOTIFY_ONLY:
                 continue
-            if any(isinstance(item, dict) and is_t4_pending_check(item) for item in rollup):
-                if key not in prev_notified:
-                    url = str(pr.get("url") or f"https://github.com/{proj.repo}/pull/{pr_num}")
-                    if proj.tg_ui_mode == "html":
-                        aid = ""
-                        if format_t4_approval_command(base_ref, sha):
-                            aid = self._dispatcher.store.create_callback_action(
-                                proj.tg_chat_id,
-                                proj.project_id,
-                                "approve_t4",
-                                {"pr_number": pr_num, "head_sha": sha, "base_ref": base_ref},
-                            )
-                        card, markup = format_t4_pending_html_card(
-                            proj.project_id,
-                            pr_num,
-                            str(pr.get("title") or ""),
-                            url,
-                            head_sha=sha,
-                            base_ref=base_ref,
-                            approve_action_id=aid,
-                        )
-                        self._dispatcher._enqueue_tg_alert(
-                            proj,
-                            card,
-                            disable_notification=False,
-                            target=NotificationTarget.ANNOUNCE,
-                            detail_url=url,
-                            parse_mode="HTML",
-                            disable_web_page_preview=True,
-                            reply_markup=markup,
-                        )
-                    else:
-                        card = format_t4_pending_card(
-                            proj.project_id,
-                            pr_num,
-                            str(pr.get("title") or ""),
-                            url,
-                            head_sha=sha,
-                            base_ref=base_ref,
-                        )
-                        self._dispatcher._enqueue_tg_alert(
-                            proj,
-                            card,
-                            disable_notification=False,
-                            target=NotificationTarget.ANNOUNCE,
-                            detail_url=url,
-                        )
-                    alerted.append(pr_num)
-                    new_keys.add(key)
+            if action == ApprovalActionKind.APPROVE_T4:
+                if not format_t4_approval_command(snap.base_ref, snap.head_sha):
+                    continue
+                act_type = "pr_approve_t4"
+            elif action in MERGE_ACTION_METHODS:
+                act_type = "pr_merge_request" if proj.pr_approvals.confirm_before_merge else "pr_merge_execute"
+            else:
+                continue
+            aid = self._dispatcher.store.create_callback_action(
+                proj.tg_chat_id,
+                proj.project_id,
+                act_type,
+                {
+                    "pr_number": snap.number,
+                    "rule_id": rule_id,
+                    "action": action.value,
+                    "base_ref": snap.base_ref,
+                    "head_sha": snap.head_sha,
+                    "url": snap.url,
+                },
+            )
+            buttons.append({"text": btn_labels[action], "callback_data": f"act:{aid}"})
+        return buttons
 
-        keep_notified = sorted(open_keys & (prev_notified | new_keys))
-        if set(keep_notified) != prev_notified:
-            self._dispatcher.store.set_poll_watermark(proj.project_id, "t4_pr", {"notified": keep_notified})
+    async def tick_pr_approval_poll(
+        self,
+        proj: ProjectConfig,
+        *,
+        now_ts: int | None = None,
+        open_prs: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Poll open PRs against declarative pr_approvals rules with dedup, grace period, and cold-start seed."""
+        policy = proj.pr_approvals
+        if not policy.enabled:
+            return []
+        ts = int(time.time()) if now_ts is None else now_ts
+        prs = (
+            open_prs
+            if open_prs is not None
+            else await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
+        )
+        wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "pr_approval") or {}
+        raw_notified = wm.get("notified") if isinstance(wm.get("notified"), dict) else {}
+        prev_ready = wm.get("ready_since") if isinstance(wm.get("ready_since"), dict) else {}
+        prev_seeded = (
+            {str(r) for r in wm.get("seeded_rules", [])}
+            if isinstance(wm.get("seeded_rules"), list)
+            else set()
+        )
+
+        notified = filter_notified_watermark(raw_notified, now_ts=ts)
+        cold_start_rules = (
+            {
+                r.rule_id
+                for r in policy.rules
+                if r.enabled and r.rule_id != "t4_guard_pending" and r.rule_id not in prev_seeded
+            }
+            if policy.cold_start_seed
+            else set()
+        )
+        active_ready: set[str] = set()
+        alerted: list[dict[str, Any]] = []
+
+        for raw_pr in prs:
+            if not isinstance(raw_pr, dict):
+                continue
+            snap = PrSnapshot.from_github_dict(raw_pr, repo=proj.repo)
+            if snap.number <= 0:
+                continue
+            eval_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ready_since=prev_ready)
+            active_ready.update(eval_res.active_ready_keys)
+
+            if cold_start_rules:
+                seed_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ignore_grace_period=True)
+                for match in seed_res.matches:
+                    if match.rule_id in cold_start_rules:
+                        notified[match.dedupe_key] = ts
+
+            for match in eval_res.matches:
+                if match.rule_id in cold_start_rules or match.dedupe_key in notified:
+                    continue
+                if proj.tg_ui_mode == "html":
+                    action_buttons = self._build_pr_approval_buttons(proj, snap, match.rule_id, match.actions)
+                    card, markup = format_pr_approval_html_card(
+                        proj.project_id,
+                        snap.number,
+                        snap.title,
+                        snap.url,
+                        reason_title=match.reason_title,
+                        reason_detail=match.reason_detail,
+                        head_sha=snap.head_sha,
+                        base_ref=snap.base_ref,
+                        rule_id=match.rule_id,
+                        action_buttons=action_buttons,
+                    )
+                    self._dispatcher._enqueue_tg_alert(
+                        proj,
+                        card,
+                        disable_notification=not match.urgent,
+                        target=NotificationTarget.ANNOUNCE,
+                        detail_url=snap.url or None,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                        reply_markup=markup,
+                    )
+                else:
+                    card = format_pr_approval_card(
+                        proj.project_id,
+                        snap.number,
+                        snap.title,
+                        snap.url,
+                        reason_title=match.reason_title,
+                        head_sha=snap.head_sha,
+                        base_ref=snap.base_ref,
+                        rule_id=match.rule_id,
+                    )
+                    self._dispatcher._enqueue_tg_alert(
+                        proj,
+                        card,
+                        disable_notification=not match.urgent,
+                        target=NotificationTarget.ANNOUNCE,
+                        detail_url=snap.url or None,
+                    )
+                notified[match.dedupe_key] = ts
+                alerted.append(
+                    {
+                        "pr_number": snap.number,
+                        "rule_id": match.rule_id,
+                        "dedupe_key": match.dedupe_key,
+                    }
+                )
+
+        next_ready = update_ready_since_map(prev_ready, frozenset(active_ready), now_ts=ts)
+        next_seeded = sorted(prev_seeded | cold_start_rules)
+        if notified != raw_notified or next_ready != prev_ready or set(next_seeded) != prev_seeded:
+            self._dispatcher.store.set_poll_watermark(
+                proj.project_id,
+                "pr_approval",
+                {
+                    "notified": notified,
+                    "ready_since": next_ready,
+                    "seeded_rules": next_seeded,
+                },
+            )
         return alerted
 
     async def tick_daily_patrol(
@@ -439,6 +535,17 @@ class RoleHubScheduler:
         return await dashboards.tick_assets_dashboard(self._dispatcher, chat_id, force=force, now_ts=now_ts)
 
     async def tick_active_dashboard(
-        self, chat_id: int, *, force: bool = False, now_ts: int | None = None
+        self,
+        chat_id: int,
+        *,
+        force: bool = False,
+        now_ts: int | None = None,
+        open_prs_by_project: dict[str, list[dict[str, Any]]] | None = None,
     ) -> int:
-        return await dashboards.tick_active_dashboard(self._dispatcher, chat_id, force=force, now_ts=now_ts)
+        return await dashboards.tick_active_dashboard(
+            self._dispatcher,
+            chat_id,
+            force=force,
+            now_ts=now_ts,
+            open_prs_by_project=open_prs_by_project,
+        )

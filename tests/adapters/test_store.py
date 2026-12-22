@@ -247,3 +247,22 @@ class TestRoleHubStore(unittest.TestCase):
         self.assertEqual(self.store.get_poll_watermark("p", "release"), {"seen_tags": ["v0.1.0"]})
         self.store.set_poll_watermark("p", "release", {"seen_tags": ["v0.2.0", "v0.1.0"]})
         self.assertEqual(self.store.get_poll_watermark("p", "release"), {"seen_tags": ["v0.2.0", "v0.1.0"]})
+
+    def test_callback_action_requester_mismatch_keeps_token_pending(self) -> None:
+        aid = self.store.create_callback_action(
+            -1001, "p", "pr_merge_confirm", {"pr_number": 9, "requested_by": 100}, ttl_sec=60, now_ts=1000
+        )
+        denied = self.store.consume_callback_action(aid, -1001, 200, allowed_project_ids={"p"}, now_ts=1010)
+        self.assertEqual(denied, {"ok": False, "reason": "requester_mismatch"})
+        ok = self.store.consume_callback_action(aid, -1001, 100, allowed_project_ids={"p"}, now_ts=1020)
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["payload"]["pr_number"], 9)
+
+        # Revoking a pending confirm token prevents later consumption
+        aid2 = self.store.create_callback_action(
+            -1001, "p", "pr_merge_confirm", {"pr_number": 10, "requested_by": 100}, ttl_sec=60, now_ts=1000
+        )
+        self.assertTrue(self.store.revoke_callback_action(aid2, -1001))
+        self.assertFalse(self.store.revoke_callback_action(aid2, -1001))
+        revoked_res = self.store.consume_callback_action(aid2, -1001, 100, allowed_project_ids={"p"}, now_ts=1010)
+        self.assertEqual(revoked_res, {"ok": False, "reason": "already_consumed"})

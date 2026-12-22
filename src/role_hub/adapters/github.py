@@ -13,11 +13,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 from role_hub.core.models import STANDARD_GITHUB_LABELS
-from role_hub.core.parsers import redact_secrets
+from role_hub.core.parsers import is_valid_sha40, redact_secrets
 from role_hub.core.tickets import compute_missing_labels
 
 RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 _ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)(?:\D|$)")
+_PR_STATUS_JSON_FIELDS = (
+    "number,title,url,state,isDraft,baseRefName,headRefOid,"
+    "autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,"
+    "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup"
+)
+_ALLOWED_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 
 
 def parse_issue_number_from_url(url: str) -> int | None:
@@ -221,7 +227,7 @@ class GitHubAdapter:
     async def aget_release(self, repo: str, tag: str) -> dict[str, Any]:
         return await asyncio.to_thread(self.get_release, repo, tag)
 
-    def list_open_prs_with_status(self, repo: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    def list_open_prs_with_status(self, repo: str, *, limit: int = 50) -> list[dict[str, Any]]:
         proc = self._run(
             [
                 "pr",
@@ -233,14 +239,90 @@ class GitHubAdapter:
                 "--limit",
                 str(limit),
                 "--json",
-                "number,title,url,baseRefName,headRefOid,statusCheckRollup",
+                _PR_STATUS_JSON_FIELDS,
             ]
         )
-        data = json.loads(proc.stdout)
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh pr list returned invalid JSON: {exc}") from exc
         return data if isinstance(data, list) else []
 
-    async def alist_open_prs_with_status(self, repo: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    async def alist_open_prs_with_status(self, repo: str, *, limit: int = 50) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_open_prs_with_status, repo, limit=limit)
+
+    def get_pr_with_status(self, repo: str, pr_number: int) -> dict[str, Any]:
+        num = int(pr_number)
+        if num <= 0:
+            raise ValueError("pr_number must be a positive integer")
+        proc = self._run(
+            [
+                "pr",
+                "view",
+                str(num),
+                "--repo",
+                repo,
+                "--json",
+                _PR_STATUS_JSON_FIELDS,
+            ]
+        )
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh pr view returned invalid JSON: {exc}") from exc
+        return data if isinstance(data, dict) else {}
+
+    async def aget_pr_with_status(self, repo: str, pr_number: int) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_pr_with_status, repo, pr_number)
+
+    def merge_pr(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        method: str = "squash",
+        head_sha: str,
+        delete_branch: bool = True,
+    ) -> None:
+        num = int(pr_number)
+        if num <= 0:
+            raise ValueError("pr_number must be a positive integer")
+        norm_method = str(method or "").strip().lower()
+        if norm_method not in _ALLOWED_MERGE_METHODS:
+            raise ValueError(f"unsupported merge method: {method!r}")
+        if not is_valid_sha40(head_sha):
+            raise ValueError("head_sha must be a 40-char lowercase hex SHA")
+        args = [
+            "pr",
+            "merge",
+            str(num),
+            "--repo",
+            repo,
+            f"--{norm_method}",
+            "--match-head-commit",
+            head_sha,
+        ]
+        if delete_branch:
+            args.append("--delete-branch")
+        self._run(args, timeout=30.0)
+
+    async def amerge_pr(
+        self,
+        repo: str,
+        pr_number: int,
+        *,
+        method: str = "squash",
+        head_sha: str,
+        delete_branch: bool = True,
+    ) -> None:
+        await asyncio.to_thread(
+            self.merge_pr,
+            repo,
+            pr_number,
+            method=method,
+            head_sha=head_sha,
+            delete_branch=delete_branch,
+        )
 
     def list_deploy_runs(self, repo: str, workflow: str, *, limit: int = 10) -> list[dict[str, Any]]:
         proc = self._run(

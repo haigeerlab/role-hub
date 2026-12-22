@@ -126,6 +126,11 @@ def consume_callback_action(
             )
             conn.execute("COMMIT")
             return {"ok": False, "reason": "expired"}
+        payload = json.loads(str(row["payload_json"]))
+        req_by = payload.get("requested_by") if isinstance(payload, dict) else None
+        if req_by is not None and int(req_by) != user_id:
+            conn.execute("ROLLBACK")
+            return {"ok": False, "reason": "requester_mismatch"}
         conn.execute(
             "UPDATE tg_callback_actions SET status = 'CONSUMED', consumed_at = ?, consumed_by = ? "
             "WHERE action_id = ?",
@@ -137,11 +142,21 @@ def consume_callback_action(
             "action_id": action_id,
             "project_id": str(row["project_id"]),
             "action_type": str(row["action_type"]),
-            "payload": json.loads(str(row["payload_json"])),
+            "payload": payload,
         }
     except Exception:
         conn.execute("ROLLBACK")
         raise
+
+
+def revoke_callback_action(conn: sqlite3.Connection, action_id: str, chat_id: int) -> bool:
+    """Atomically revoke a pending callback action (e.g. when a two-step merge is cancelled)."""
+    cur = conn.execute(
+        "UPDATE tg_callback_actions SET status = 'REVOKED' "
+        "WHERE action_id = ? AND chat_id = ? AND status = 'PENDING'",
+        (action_id, chat_id),
+    )
+    return cur.rowcount > 0
 
 
 def list_open_circuit_breakers(conn: sqlite3.Connection) -> list[dict[str, Any]]:

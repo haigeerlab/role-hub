@@ -76,7 +76,17 @@ def _build_project_entry(
         "ops_thread_id": template.get("ops_thread_id") if template else None,
         "watch_releases": bool(template.get("watch_releases", True)) if template else True,
         "watch_new_issues": bool(template.get("watch_new_issues", True)) if template else True,
-        "watch_t4_prs": bool(template.get("watch_t4_prs", True)) if template else True,
+        "pr_approvals": (
+            dict(template["pr_approvals"])
+            if template and isinstance(template.get("pr_approvals"), dict)
+            else {
+                "enabled": True,
+                "rules": [
+                    {"id": "t4_guard_pending", "actions": ["approve_t4"]},
+                    {"id": "manual_merge_ready", "actions": ["merge_squash"]},
+                ],
+            }
+        ),
         "description": description,
         "project_board_url": str(template.get("project_board_url", "")) if template else "",
         "tg_ui_mode": str(template.get("tg_ui_mode", "html")) if template else "html",

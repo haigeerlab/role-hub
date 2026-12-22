@@ -20,10 +20,10 @@ from role_hub.core.notifications import (
     format_new_issue_card,
     format_new_issue_html_card,
     format_new_issues_batch_card,
+    format_pr_approval_card,
+    format_pr_approval_html_card,
     format_release_card,
     format_release_html_card,
-    format_t4_pending_card,
-    format_t4_pending_html_card,
     is_silent_tier,
     is_t4_pending_check,
     resolve_notification_thread,
@@ -281,15 +281,28 @@ class TestCoreNotifications(unittest.TestCase):
         self.assertIn("新增 6 条工单", batch_card)
         self.assertIn("• …及其他 1 项", batch_card)
 
-        t4_card = format_t4_pending_card(
+        t4_card = format_pr_approval_card(
             "autopilot-hub", 172, "Adjust workflow", "https://example.invalid/pr/172",
+            reason_title="触发 T4 门禁",
             head_sha="abcdef1234567890" * 2 + "abcdef12", base_ref="main",
+            rule_id="t4_guard_pending",
         )
         self.assertIn("🔔【autopilot-hub · 待拍板】PR #172", t4_card)
         self.assertIn("/t4-approve main:abcdef123456", t4_card)
-        t4_no_sha = format_t4_pending_card("autopilot-hub", 173, "", "")
+        t4_no_sha = format_pr_approval_card(
+            "autopilot-hub", 173, "", "", reason_title="触发 T4 门禁", rule_id="t4_guard_pending",
+        )
         self.assertIn("请在 GitHub 核验", t4_no_sha)
         self.assertNotIn("/t4-approve", t4_no_sha)
+        manual_plain = format_pr_approval_card(
+            "role-hub", 174, "T3 doc", "https://example.invalid/pr/174",
+            reason_title="非自动合并 PR 已就绪", head_sha="a" * 40, base_ref="main", rule_id="manual_merge_ready",
+        )
+        self.assertIn("目标：main ← aaaaaaaaaaaa", manual_plain)
+        manual_base_only = format_pr_approval_card(
+            "role-hub", 175, "T3 doc", "", reason_title="非自动合并 PR 已就绪", base_ref="main",
+        )
+        self.assertIn("目标：main", manual_base_only)
 
         status_card = format_issue_status_card(
             "role-hub",
@@ -448,16 +461,43 @@ class TestCoreNotifications(unittest.TestCase):
         assert handoff_mk is not None
         self.assertEqual(len(handoff_mk["inline_keyboard"]), 2)
 
-        t4_html, t4_mk = format_t4_pending_html_card(
+        many_alerts = [
+            {"project_id": "role-hub", "pr_number": i, "title": f"PR {i}", "reason": "非自动合并 PR 已就绪"}
+            for i in range(1, 11)
+        ]
+        many_html, _, _ = format_active_dashboard_card(
+            many_alerts, [], [], agy_ok=True, repo_count=1, active_workers=0
+        )
+        self.assertIn("及其他 2 个待审批 PR", many_html)
+
+        t4_html, t4_mk = format_pr_approval_html_card(
             "autopilot-hub", 175, "Rule", "https://example.invalid/pr/175",
-            head_sha="a" * 40, base_ref="release/stable", approve_action_id="cb_t4",
+            reason_title="触发 T4 门禁",
+            reason_detail="命中受保护路径",
+            head_sha="a" * 40, base_ref="release/stable", rule_id="t4_guard_pending",
+            action_buttons=[{"text": "✅ 批准 T4", "callback_data": "act:cb_t4"}],
         )
         self.assertIn("【autopilot-hub · 待拍板】PR #175", t4_html)
         self.assertIn("/t4-approve release/stable:aaaaaaaaaaaa", t4_html)
         assert t4_mk is not None
         self.assertEqual(t4_mk["inline_keyboard"][0][0]["callback_data"], "act:cb_t4")
-        t4_no_sha, _ = format_t4_pending_html_card("autopilot-hub", 176, "", "")
+        t4_no_sha, _ = format_pr_approval_html_card(
+            "autopilot-hub", 176, "", "", reason_title="触发 T4 门禁", rule_id="t4_guard_pending",
+        )
         self.assertIn("请在 GitHub 核验", t4_no_sha)
+        m_html, _ = format_pr_approval_html_card(
+            "role-hub", 177, "T3", "https://example.invalid/pr/177",
+            reason_title="非自动合并 PR 已就绪", head_sha="a" * 40, base_ref="main", rule_id="manual_merge_ready",
+        )
+        self.assertIn("<code>main</code> ← <code>aaaaaaaaaaaa</code>", m_html)
+        m_base, _ = format_pr_approval_html_card(
+            "role-hub", 178, "T3", "", reason_title="非自动合并 PR 已就绪", base_ref="main",
+        )
+        self.assertIn("目标：<code>main</code>", m_base)
+        m_none, _ = format_pr_approval_html_card(
+            "role-hub", 179, "T3", "", reason_title="非自动合并 PR 已就绪",
+        )
+        self.assertIn("审批目标信息缺失", m_none)
         for ref, sha in (("", "a" * 40), ("main\n/t4-approve evil", "a" * 40), ("bad:ref", "a" * 40),
                          ("main", "a" * 12), (None, "a" * 40), ("main", None)):
             with self.subTest(ref=ref, sha=sha):

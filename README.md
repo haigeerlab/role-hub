@@ -46,7 +46,9 @@ pip install -e ".[dev]"
   - **P1（静默 `disable_notification`）**：发版播报（自动聚合关联 Issue）、新建单（网关已入队的创建卡片持久化去重，其他新单单批 >3 条自动合并）、部署就绪、恢复通知、有待办时的每日巡检；
   - **P2（原地改卡 `editMessageText`）**：`enqueue_issue_status_card` 按哈希幂等更新单张状态卡（原消息删除时自动重建）；
   - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
-- **T4 待拍板**：Owner 确认卡片中目标分支与提交后点击审批，网关提交完整 `/t4-approve <base_ref>:<head_sha12>` 评论；“已受理”表示评论入队，最终以 GitHub 门禁状态为准。目标缺失或变化时旧按钮失效，请核验新卡片。
+- **可扩展 PR 人工审批与 TG 闭环（`pr_approvals`）**：在 `projects.yaml` 按项目声明启用规则（内置 `t4_guard_pending`、`manual_merge_ready`、`label_required`，支持扩展规则注册表）；`manual_merge_ready` 自动跳过已开启 `autoMergeRequest`、Draft 或带忽略标签（`hold`/`wip`/`do-not-merge`）的 PR，并在 `(pr, head_sha)` 持续绿灯且可合并满 `180s` 后推送审批卡；`label_required` 自动跳过 Draft（按 `skip_draft`）与忽略标签；`t4_guard_pending` 仅按 `skip_draft` 跳过 Draft（绝不因 `autoMergeRequest` 或忽略标签隐藏 T4 安全门禁）；非 T4 规则首次启用默认静默建基线，不刷屏历史 PR，存量直接呈现在置顶看板：
+  - `t4_guard_pending`：Owner 点击后异步实时复查并提交完整 `/t4-approve <base_ref>:<head_sha12>` 评论，严禁混配一键合并动作；
+  - `manual_merge_ready`：默认支持 **60s 原点击 Owner 二次确认** 的 Squash 合并（`--match-head-commit`，严禁 `--admin`/`--auto`，Fork PR 自动跳过 `--delete-branch`），取消操作原子撤销对应的确认令牌；保守项目可设为 `actions: [notify_only]`。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
 
 ## 标准化接入与桌面端工单

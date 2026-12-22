@@ -17,7 +17,11 @@ from role_hub.core.notifications import (
 )
 from role_hub.core.parsers import compute_request_hash, redact_secrets
 from role_hub.core.routing import parse_callback_action
-from role_hub.orchestrator.t4_approval import handle_approve_t4
+from role_hub.orchestrator.pr_approval_actions import (
+    handle_pr_approval_execute,
+    handle_pr_merge_cancel,
+    handle_pr_merge_request,
+)
 
 _HANDOFF_BUTTON_LABELS: dict[str, str] = {
     "product": "启动产品评审",
@@ -213,6 +217,10 @@ async def handle_callback_query(
             dispatcher._audit("cb_denied", chat=chat_id, user=from_id, data=data, reason="project_owner_mismatch")
             await dispatcher._answer_cb_safe(callback_id, "无权操作该项目", show_alert=True)
             return error_envelope(ErrorCode.ERR_AUTH_DENIED, "not owner of target project").to_dict()
+        if reason == "requester_mismatch":
+            dispatcher._audit("cb_denied", chat=chat_id, user=from_id, data=data, reason="requester_mismatch")
+            await dispatcher._answer_cb_safe(callback_id, "仅限原发起管理员确认", show_alert=True)
+            return error_envelope(ErrorCode.ERR_AUTH_DENIED, "only original requester may confirm").to_dict()
         msg_map = {
             "already_consumed": "该操作已被处理，无需重复点击",
             "expired": "该按钮已过期，请刷新看板",
@@ -228,8 +236,14 @@ async def handle_callback_query(
 
     act_type = str(consumed["action_type"])
     act_payload = dict(consumed["payload"])
-    if act_type == "approve_t4":
-        return await handle_approve_t4(dispatcher, proj, chat_id, msg_id, callback_id, act_payload)
+    if act_type == "pr_merge_request":
+        return await handle_pr_merge_request(dispatcher, proj, chat_id, msg_id, callback_id, from_id, act_payload)
+    if act_type == "pr_merge_cancel":
+        return await handle_pr_merge_cancel(dispatcher, proj, chat_id, msg_id, callback_id, act_payload)
+    if act_type in ("pr_approve_t4", "pr_merge_confirm", "pr_merge_execute"):
+        return await handle_pr_approval_execute(
+            dispatcher, proj, chat_id, msg_id, callback_id, act_type, act_payload, from_id=from_id
+        )
     if act_type == "trigger_role":
         return await _handle_trigger_role(
             dispatcher, proj, parsed, chat_id, msg_id, callback_id, action_id, act_payload
