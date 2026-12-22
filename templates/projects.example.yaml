@@ -25,3 +25,24 @@ projects:
     # Optional fields for binding multiple projects inside one TG supergroup:
     default_thread_id: null
     topic_ids: []
+    # Optional shared topics across projects in the same supergroup:
+    announce_thread_id: null
+    ops_thread_id: null
+    # Zero-token GitHub broadcast probes (first run seeds silently):
+    watch_releases: true
+    watch_new_issues: true
+    watch_t4_prs: true
+  # Example CLI / plugin repo without a staging server:
+  # - project_id: "example-cli"
+  #   tg_chat_id: -1000000000000
+  #   repo: "haigeerlab/example-cli"
+  #   local_path: "<HOME>/Documents/haigeerlab/example-cli"
+  #   worktree_root: "<HOME>/Documents/haigeerlab/.worktrees/example-cli"
+  #   deploy_workflow: ""
+  #   owner_tg_ids: [100000001]
+  #   default_thread_id: 20
+  #   announce_thread_id: 1
+  #   ops_thread_id: 99
+  #   watch_releases: true
+  #   watch_new_issues: true
+  #   watch_t4_prs: true

@@ -108,6 +108,18 @@ def main(argv: list[str] | None = None) -> int:
                             await scheduler.tick_deploy_poll(proj)
                         except RuntimeError as exc:
                             _log_stderr(f"deploy_poll({proj.project_id}) failed: {exc}", secrets)
+                if tick % 30 == 0:
+                    for proj in projects.values():
+                        for probe_name, coro in (
+                            ("release_poll", scheduler.tick_release_poll(proj)),
+                            ("new_issue_poll", scheduler.tick_new_issue_poll(proj)),
+                            ("t4_pr_poll", scheduler.tick_t4_pr_poll(proj)),
+                            ("daily_patrol", scheduler.tick_daily_patrol(proj)),
+                        ):
+                            try:
+                                await coro
+                            except RuntimeError as exc:
+                                _log_stderr(f"{probe_name}({proj.project_id}) failed: {exc}", secrets)
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=2.0)

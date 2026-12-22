@@ -108,6 +108,7 @@ class TelegramAdapter:
         *,
         role_id: str | None = None,
         thread_id: int | None = None,
+        disable_notification: bool = False,
     ) -> dict[str, Any]:
         use_token = self._role_tokens.get(role_id, self._bot_token) if role_id else self._bot_token
         body_text = (
@@ -118,6 +119,8 @@ class TelegramAdapter:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": body_text}
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
+        if disable_notification:
+            payload["disable_notification"] = True
         return self._call_api("sendMessage", payload, token=use_token, timeout=15.0).get("result", {})
 
     async def asend_message(
@@ -127,5 +130,51 @@ class TelegramAdapter:
         *,
         role_id: str | None = None,
         thread_id: int | None = None,
+        disable_notification: bool = False,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(self.send_message, chat_id, text, role_id=role_id, thread_id=thread_id)
+        return await asyncio.to_thread(
+            self.send_message,
+            chat_id,
+            text,
+            role_id=role_id,
+            thread_id=thread_id,
+            disable_notification=disable_notification,
+        )
+
+    def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        use_token = self._role_tokens.get(role_id, self._bot_token) if role_id else self._bot_token
+        body_text = (
+            self.format_role_message(role_id, text)
+            if (role_id and role_id not in self._role_tokens)
+            else redact_secrets(text, self._secrets())
+        )
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": body_text}
+        try:
+            return self._call_api("editMessageText", payload, token=use_token, timeout=15.0).get("result", {})
+        except RuntimeError as exc:
+            if "message is not modified" in str(exc).lower():
+                return {"message_id": message_id, "unchanged": True}
+            raise
+
+    async def aedit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        role_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.edit_message_text,
+            chat_id,
+            message_id,
+            text,
+            role_id=role_id,
+        )

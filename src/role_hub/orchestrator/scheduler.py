@@ -1,10 +1,22 @@
-"""Three zero-token periodic background coroutines (health <=60s, deploy poll, daily patrol)."""
+"""Zero-token periodic background coroutines (health, deploy, release, issue, T4, patrol)."""
 
 from __future__ import annotations
 
 import datetime
+import time
 from typing import Any
 
+from role_hub.core.notifications import (
+    NotificationTarget,
+    extract_issue_numbers_from_text,
+    format_new_issue_card,
+    format_new_issues_batch_card,
+    format_release_card,
+    format_t4_pending_card,
+    is_t4_pending_check,
+    resolve_notification_thread,
+    should_emit_health_alert,
+)
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 
@@ -16,12 +28,14 @@ def format_daily_patrol_card(
     changes_requested: list[int],
     owner_pending: list[int],
     security_pending: list[int] | None = None,
+    project_id: str | None = None,
 ) -> str:
     def _fmt(ids: list[int]) -> str:
         return ", ".join(f"#{i}" for i in ids) if ids else "无"
 
+    header = f"📋【{project_id} · 每日工单巡检（0 Token）】" if project_id else "📋 每日工单巡检（0 Token）"
     return (
-        "📋 每日工单巡检（0 Token）\n"
+        f"{header}\n"
         f"待设计走查：{_fmt(design_pending)}\n"
         f"待安全审计：{_fmt(security_pending or [])}\n"
         f"待测试回归：{_fmt(qa_pending)}\n"
@@ -41,25 +55,83 @@ class RoleHubScheduler:
         self._dispatcher = dispatcher
         self._regression = regression
 
-    async def tick_health_probe(self) -> dict[str, Any]:
-        """0-token agy health probe; alerts TG on offline/quota issues."""
+    async def tick_health_probe(
+        self,
+        *,
+        now_ts: int | None = None,
+        cooldown_sec: int = 1800,
+    ) -> dict[str, Any]:
+        """0-token agy health probe with per-chat deduplication and cooldown."""
+        ts = int(time.time()) if now_ts is None else now_ts
         health = await self._dispatcher.agy_runner.acheck_health()
         self._dispatcher.last_agy_health = health
-        if not health.get("ok"):
-            code = health.get("error_code", "ERR_AGY_OFFLINE")
-            for proj in self._dispatcher.projects.values():
-                payload: dict[str, Any] = {
-                    "project_id": proj.project_id,
-                    "chat_id": proj.tg_chat_id,
-                    "text": f"{code}: agy 探活失败，请检查本机进程或执行 /retry、/fallback。",
-                }
-                if proj.default_thread_id is not None:
-                    payload["thread_id"] = proj.default_thread_id
+        current_ok = bool(health.get("ok"))
+        current_code = None if current_ok else str(health.get("error_code") or "ERR_AGY_OFFLINE")
+
+        # Group projects by Telegram chat_id so shared supergroups receive at most one alert.
+        chats: dict[int, list[ProjectConfig]] = {}
+        for proj in self._dispatcher.projects.values():
+            chats.setdefault(proj.tg_chat_id, []).append(proj)
+
+        for chat_id, group in chats.items():
+            wm_key = f"__chat__:{chat_id}"
+            prev = self._dispatcher.store.get_poll_watermark(wm_key, "health") or {
+                "ok": True,
+                "error_code": None,
+                "last_alert_ts": 0,
+            }
+            emit, kind = should_emit_health_alert(
+                prev_ok=bool(prev.get("ok", True)),
+                current_ok=current_ok,
+                prev_error_code=prev.get("error_code"),
+                current_error_code=current_code,
+                last_alert_ts=int(prev.get("last_alert_ts", 0)),
+                now_ts=ts,
+                cooldown_sec=cooldown_sec,
+            )
+            last_alert_ts = int(prev.get("last_alert_ts", 0))
+            if emit:
+                target_proj = next((p for p in group if p.ops_thread_id is not None), group[0])
+                eff_thread = resolve_notification_thread(
+                    target=NotificationTarget.OPS,
+                    explicit_thread_id=None,
+                    default_thread_id=target_proj.default_thread_id,
+                    announce_thread_id=target_proj.announce_thread_id,
+                    ops_thread_id=target_proj.ops_thread_id,
+                )
+                if kind == "alert":
+                    text = f"{current_code}: agy 探活失败，请检查本机进程或执行 /retry、/fallback。"
+                    payload: dict[str, Any] = {
+                        "project_id": target_proj.project_id,
+                        "chat_id": chat_id,
+                        "text": text,
+                    }
+                    last_alert_ts = ts
+                else:
+                    payload = {
+                        "project_id": target_proj.project_id,
+                        "chat_id": chat_id,
+                        "text": "✅【运维恢复】agy 探活已恢复正常。",
+                        "disable_notification": True,
+                    }
+                if eff_thread is not None:
+                    payload["thread_id"] = eff_thread
                 self._dispatcher.store.enqueue_outbox("telegram", "send_message", payload)
+            self._dispatcher.store.set_poll_watermark(
+                wm_key,
+                "health",
+                {
+                    "ok": current_ok,
+                    "error_code": current_code,
+                    "last_alert_ts": last_alert_ts,
+                },
+            )
         return health
 
     async def tick_deploy_poll(self, proj: ProjectConfig) -> dict[str, Any] | None:
         """Poll GitHub Actions deploy workflow for a new immutable headSha."""
+        if not proj.deploy_workflow.strip():
+            return None
         runs = await self._dispatcher.github.alist_deploy_runs(proj.repo, proj.deploy_workflow, limit=5)
         for run in runs:
             if run.get("status") == "completed" and run.get("conclusion") == "success":
@@ -69,8 +141,167 @@ class RoleHubScheduler:
                     return await self._regression.register_deploy_event(proj, sha, [])
         return None
 
-    async def tick_daily_patrol(self, proj: ProjectConfig, *, today_str: str | None = None) -> bool:
-        """Emit one 0-token daily patrol card per project per calendar date."""
+    async def tick_release_poll(self, proj: ProjectConfig) -> list[str]:
+        """Poll published GitHub releases and emit quiet P1 cards to the announce thread."""
+        if not proj.watch_releases:
+            return []
+        releases = await self._dispatcher.github.alist_releases(proj.repo, limit=5)
+        published = [r for r in releases if not r.get("isDraft") and r.get("tagName")]
+        wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "release")
+        if wm is None:
+            seeded = [str(r["tagName"]) for r in published][:50]
+            self._dispatcher.store.set_poll_watermark(proj.project_id, "release", {"seen_tags": seeded})
+            return []
+
+        seen_list = [str(t) for t in wm.get("seen_tags", [])]
+        seen_set = set(seen_list)
+        announced: list[str] = []
+        for rel in published:
+            tag = str(rel["tagName"])
+            if tag in seen_set:
+                continue
+            detail = await self._dispatcher.github.aget_release(proj.repo, tag)
+            body = str(detail.get("body") or "")
+            issue_nums = extract_issue_numbers_from_text(body)[:5]
+            closed_issues: list[tuple[int, str]] = []
+            for num in issue_nums:
+                title = ""
+                try:
+                    iss = await self._dispatcher.github.aget_issue(proj.repo, num)
+                    title = str(iss.get("title") or "")
+                except Exception:
+                    title = ""
+                closed_issues.append((num, title))
+            url = str(detail.get("url") or rel.get("url") or f"https://github.com/{proj.repo}/releases/tag/{tag}")
+            card = format_release_card(
+                proj.project_id,
+                tag,
+                str(detail.get("name") or rel.get("name") or ""),
+                url,
+                closed_issues,
+                notes_excerpt=body,
+            )
+            self._dispatcher._enqueue_tg_alert(
+                proj,
+                card,
+                disable_notification=True,
+                target=NotificationTarget.ANNOUNCE,
+                detail_url=url,
+            )
+            announced.append(tag)
+            seen_list.insert(0, tag)
+            seen_set.add(tag)
+
+        if announced:
+            self._dispatcher.store.set_poll_watermark(proj.project_id, "release", {"seen_tags": seen_list[:50]})
+        return announced
+
+    async def tick_new_issue_poll(self, proj: ProjectConfig) -> list[int]:
+        """Poll newly opened GitHub issues with silent cold-start seed and >3 batch coalescing."""
+        if not proj.watch_new_issues:
+            return []
+        issues = await self._dispatcher.github.alist_issues(proj.repo, state="open", limit=30)
+        wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "issue")
+        if wm is None:
+            max_id = max((int(i["number"]) for i in issues), default=0)
+            self._dispatcher.store.set_poll_watermark(proj.project_id, "issue", {"max_issue_id": max_id})
+            return []
+
+        prev_max = int(wm.get("max_issue_id", 0))
+        fresh = sorted((i for i in issues if int(i["number"]) > prev_max), key=lambda x: int(x["number"]))
+        if not fresh:
+            return []
+
+        target = NotificationTarget.PROJECT if proj.default_thread_id is not None else NotificationTarget.ANNOUNCE
+        if len(fresh) <= 3:
+            for iss in fresh:
+                num = int(iss["number"])
+                title = str(iss.get("title") or "")
+                labels = [str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in iss.get("labels", [])]
+                url = str(iss.get("url") or f"https://github.com/{proj.repo}/issues/{num}")
+                raw_author = iss.get("author")
+                author = str(raw_author.get("login", "")) if isinstance(raw_author, dict) else str(raw_author or "")
+                card = format_new_issue_card(proj.project_id, num, title, labels, url, author=author)
+                self._dispatcher._enqueue_tg_alert(
+                    proj,
+                    card,
+                    disable_notification=True,
+                    target=target,
+                    detail_url=url,
+                )
+        else:
+            repo_url = f"https://github.com/{proj.repo}/issues"
+            items = [
+                (
+                    int(i["number"]),
+                    str(i.get("title") or ""),
+                    str(i.get("url") or f"https://github.com/{proj.repo}/issues/{int(i['number'])}"),
+                )
+                for i in fresh
+            ]
+            card = format_new_issues_batch_card(proj.project_id, items, repo_url)
+            self._dispatcher._enqueue_tg_alert(
+                proj,
+                card,
+                disable_notification=True,
+                target=target,
+                detail_url=repo_url,
+            )
+
+        new_max = max(prev_max, max(int(i["number"]) for i in fresh))
+        self._dispatcher.store.set_poll_watermark(proj.project_id, "issue", {"max_issue_id": new_max})
+        return [int(i["number"]) for i in fresh]
+
+    async def tick_t4_pr_poll(self, proj: ProjectConfig) -> list[int]:
+        """Poll open PRs for pending T4-guard checks and emit urgent P0 alerts deduped by (pr, sha)."""
+        if not proj.watch_t4_prs:
+            return []
+        prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=20)
+        wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "t4_pr") or {"notified": []}
+        prev_notified = {str(k) for k in wm.get("notified", [])}
+        open_keys: set[str] = set()
+        alerted: list[int] = []
+        for pr in prs:
+            pr_num = int(pr["number"])
+            sha = str(pr.get("headRefOid") or "")
+            key = f"{pr_num}:{sha}"
+            open_keys.add(key)
+            rollup = pr.get("statusCheckRollup") or []
+            if not isinstance(rollup, list):
+                continue
+            if any(isinstance(item, dict) and is_t4_pending_check(item) for item in rollup):
+                if key not in prev_notified:
+                    url = str(pr.get("url") or f"https://github.com/{proj.repo}/pull/{pr_num}")
+                    card = format_t4_pending_card(
+                        proj.project_id,
+                        pr_num,
+                        str(pr.get("title") or ""),
+                        url,
+                        head_sha=sha,
+                    )
+                    self._dispatcher._enqueue_tg_alert(
+                        proj,
+                        card,
+                        disable_notification=False,
+                        target=NotificationTarget.ANNOUNCE,
+                        detail_url=url,
+                    )
+                    alerted.append(pr_num)
+
+        new_keys = {f"{p['number']}:{p.get('headRefOid') or ''}" for p in prs if int(p["number"]) in alerted}
+        keep_notified = sorted(open_keys & (prev_notified | new_keys))
+        if set(keep_notified) != prev_notified:
+            self._dispatcher.store.set_poll_watermark(proj.project_id, "t4_pr", {"notified": keep_notified})
+        return alerted
+
+    async def tick_daily_patrol(
+        self,
+        proj: ProjectConfig,
+        *,
+        today_str: str | None = None,
+        skip_if_empty: bool = True,
+    ) -> bool:
+        """Emit one 0-token daily patrol card per project per calendar date (quiet when non-empty)."""
         today = today_str or datetime.date.today().isoformat()
         cursor = self._dispatcher.store.get_project_cursor(proj.project_id)
         if cursor.get("last_patrol_date") == today:
@@ -95,20 +326,22 @@ class RoleHubScheduler:
                     qa_pending.append(num)
             if "priority:p0" in labels:
                 owner_pending.append(num)
+        if skip_if_empty and not any((design_pending, security_pending, qa_pending, changes_req, owner_pending)):
+            self._dispatcher.store.set_last_patrol_date(proj.project_id, today)
+            return False
         card = format_daily_patrol_card(
             design_pending=design_pending,
             security_pending=security_pending,
             qa_pending=qa_pending,
             changes_requested=changes_req,
             owner_pending=owner_pending,
+            project_id=proj.project_id,
         )
-        patrol_payload: dict[str, Any] = {
-            "project_id": proj.project_id,
-            "chat_id": proj.tg_chat_id,
-            "text": card,
-        }
-        if proj.default_thread_id is not None:
-            patrol_payload["thread_id"] = proj.default_thread_id
-        self._dispatcher.store.enqueue_outbox("telegram", "send_message", patrol_payload)
+        self._dispatcher._enqueue_tg_alert(
+            proj,
+            card,
+            disable_notification=True,
+            target=NotificationTarget.ANNOUNCE,
+        )
         self._dispatcher.store.set_last_patrol_date(proj.project_id, today)
         return True

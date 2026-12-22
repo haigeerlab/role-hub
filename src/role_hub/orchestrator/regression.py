@@ -132,6 +132,7 @@ class RegressionCoordinator:
                 "project_id": proj.project_id,
                 "chat_id": proj.tg_chat_id,
                 "text": card,
+                "disable_notification": True,
             }
             if proj.default_thread_id is not None:
                 outbox_payload["thread_id"] = proj.default_thread_id

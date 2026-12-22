@@ -38,6 +38,16 @@ pip install -e ".[dev]"
 - **静态映射**：在 `projects.yaml` 中为每个项目可选配置 `default_thread_id` 与 `topic_ids`（同群静态 Topic 冲突启动即报错）。
 - **防串台**：未绑定 Topic 收到 `@role` 或项目指令时 Fail-Closed 提示绑定（不调 LLM）；陌生人静默返回 `ERR_AUTH_DENIED`。
 
+## 多项目组聚合与四级防刷屏推送（P0–P3）
+
+- **共享总览与运维 Topic**：同群多项目可共享 `announce_thread_id`（总览/发版/T4 待拍板）与 `ops_thread_id`（运维告警），每张卡片首行统一带 `【project_id · 类型】`。
+- **四级推送漏斗**：
+  - **P0（响铃）**：T4 待拍板、健康探活故障（按群去重 + 冷却防刷屏）、熔断/阻断故障；
+  - **P1（静默 `disable_notification`）**：发版播报（自动聚合关联 Issue）、新建单（单批 >3 条自动合并）、部署就绪、恢复通知、有待办时的每日巡检；
+  - **P2（原地改卡 `editMessageText`）**：`enqueue_issue_status_card` 按哈希幂等更新单张状态卡（原消息删除时自动重建）；
+  - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
+- **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
+
 ## 本地验证命令
 
 ```bash

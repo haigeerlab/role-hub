@@ -61,6 +61,49 @@ class TestAdapters(unittest.TestCase):
             tg_fail.get_me()
         self.assertNotIn(fake_tok, str(ctx.exception))
 
+    def test_telegram_silent_and_edit_message_text(self) -> None:
+        fake_tok = "12345678" + ":" + "mock_fake_tg_secret_654321"
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def fake_post(url: str, payload: dict[str, object], timeout: float) -> dict[str, object]:
+            method = url.rsplit("/", 1)[-1]
+            calls.append((method, payload))
+            if method == "editMessageText" and payload.get("message_id") == 99:
+                return {"ok": False, "description": "Bad Request: message is not modified"}
+            return {"ok": True, "result": {"message_id": int(payload.get("message_id", 42))}}
+
+        tg = TelegramAdapter(fake_tok, http_post=fake_post)
+        tg.send_message(-1001, "quiet", thread_id=3, disable_notification=True)
+        self.assertEqual(calls[0][0], "sendMessage")
+        self.assertTrue(calls[0][1].get("disable_notification"))
+
+        tg.send_message(-1001, "loud")
+        self.assertNotIn("disable_notification", calls[1][1])
+
+        edited = tg.edit_message_text(-1001, 42, f"updated {fake_tok}", role_id="qa")
+        self.assertEqual(calls[2][0], "editMessageText")
+        self.assertEqual(edited["message_id"], 42)
+        self.assertNotIn(fake_tok, str(calls[2][1]["text"]))
+
+        unchanged = tg.edit_message_text(-1001, 99, "same")
+        self.assertEqual(unchanged, {"message_id": 99, "unchanged": True})
+
+    def test_github_release_and_pr_status_argv(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            captured.append(argv)
+            out = "{}" if "view" in argv else "[]"
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        gh = GitHubAdapter(runner=fake_run)
+        self.assertEqual(gh.list_releases("haigeerlab/demo", limit=3), [])
+        self.assertEqual(gh.get_release("haigeerlab/demo", "v1.0.0"), {})
+        self.assertEqual(gh.list_open_prs_with_status("haigeerlab/demo", limit=5), [])
+        self.assertEqual(captured[0][:4], ["gh", "release", "list", "--repo"])
+        self.assertEqual(captured[1][:4], ["gh", "release", "view", "v1.0.0"])
+        self.assertEqual(captured[2][:4], ["gh", "pr", "list", "--repo"])
+
     def test_github_argv_body_file_safety(self) -> None:
         captured: list[list[str]] = []
         body_contents: list[str] = []
