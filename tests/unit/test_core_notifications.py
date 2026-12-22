@@ -7,17 +7,28 @@ import unittest
 from role_hub.core.notifications import (
     NotificationTarget,
     NotificationTier,
+    compute_business_hash,
     compute_card_hash,
+    derive_next_handoff_roles,
+    escape_html,
     extract_issue_numbers_from_text,
+    format_active_dashboard_card,
+    format_assets_dashboard_card,
+    format_handoff_reminder_html_card,
+    format_issue_completed_html_card,
     format_issue_status_card,
     format_new_issue_card,
+    format_new_issue_html_card,
     format_new_issues_batch_card,
     format_release_card,
+    format_release_html_card,
     format_t4_pending_card,
+    format_t4_pending_html_card,
     is_silent_tier,
     is_t4_pending_check,
     resolve_notification_thread,
     should_emit_health_alert,
+    truncate_html_lines,
     truncate_tg_message,
 )
 
@@ -291,3 +302,155 @@ class TestCoreNotifications(unittest.TestCase):
         self.assertIn("design⚠️", status_card)
         self.assertIn("qa⏳", status_card)
         self.assertIn("sec❌", status_card)
+
+    def test_html_helpers_and_handoff_derivation(self) -> None:
+        self.assertEqual(escape_html("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;")
+        self.assertEqual(compute_business_hash({"b": 1, "a": 2}), compute_business_hash({"a": 2, "b": 1}))
+
+        short = truncate_html_lines(["H"], ["B"], expandable_title="T", expandable_lines=["E"], max_chars=200)
+        self.assertIn("<blockquote expandable>T\nE</blockquote>", short)
+
+        trimmed = truncate_html_lines(
+            ["H"],
+            [f"body-{i}" for i in range(10)],
+            expandable_title="T",
+            expandable_lines=[f"exp-{i}" for i in range(20)],
+            footer_lines=["F"],
+            max_chars=120,
+            overflow_url="https://example.invalid/all",
+        )
+        self.assertLessEqual(len(trimmed), 120)
+        self.assertIn("查看全部", trimmed)
+
+        hard_cut = truncate_html_lines(["X" * 200], [], max_chars=50)
+        self.assertLessEqual(len(hard_cut), 50)
+        self.assertTrue(hard_cut.endswith("…"))
+
+        self.assertEqual(derive_next_handoff_roles({"stage:changes-requested"}), ["developer"])
+        self.assertEqual(
+            derive_next_handoff_roles({"stage:prep", "ui-change", "needs:arch"}),
+            ["designer", "architect"],
+        )
+        self.assertEqual(derive_next_handoff_roles({"stage:prep"}), ["developer"])
+        self.assertEqual(
+            derive_next_handoff_roles({"stage:in-staging", "ui-change", "needs:security", "needs:qa"}),
+            ["designer", "security", "qa"],
+        )
+        self.assertEqual(derive_next_handoff_roles({"stage:in-staging", "signoff:qa"}), ["qa"])
+        self.assertEqual(derive_next_handoff_roles({"stage:in-dev", "needs:arch"}), ["architect"])
+        self.assertEqual(derive_next_handoff_roles({"stage:in-dev"}), ["developer"])
+        self.assertEqual(
+            derive_next_handoff_roles({"ui-change", "needs:arch", "needs:security", "needs:qa"}),
+            ["designer", "architect", "security", "qa"],
+        )
+        self.assertEqual(derive_next_handoff_roles(set()), ["product"])
+
+    def test_pinned_dashboards_and_html_event_cards(self) -> None:
+        repos = [
+            {"project_id": "role-hub", "version": "v0.1.0", "healthy": True, "description": "TG gateway"},
+            {"project_id": "pilot", "version": "", "healthy": False, "description": ""},
+        ]
+        commits = [
+            {"project_id": "role-hub", "sha": "abcdef123456", "title": "feat: <cards>", "date": "2026-12-22"}
+        ]
+        assets_html, assets_hash, assets_mk = format_assets_dashboard_card(
+            repos, commits, project_url="https://example.invalid/proj"
+        )
+        self.assertIn("sha:unknown", assets_html)
+        self.assertIn("&lt;cards&gt;", assets_html)
+        self.assertEqual(len(assets_hash), 16)
+        self.assertEqual(assets_mk["inline_keyboard"][0][1]["url"], "https://example.invalid/proj")
+
+        # Dynamic updated_hhmm MUST NOT change business_hash; child with listed parent_ref is deduped
+        issues = [
+            {
+                "ref": "arch-harness#29",
+                "title": "Unify codes",
+                "handoff_roles": ["architect"],
+                "sub_summary": "0/2",
+                "is_cross_repo": True,
+            },
+            {
+                "ref": "role-hub#44",
+                "title": "Consume codes",
+                "parent_ref": "arch-harness#29",
+                "handoff_roles": ["developer"],
+            },
+        ]
+        act_html1, act_h1, act_mk1 = format_active_dashboard_card(
+            [{"project_id": "autopilot-hub", "pr_number": 175, "title": "T4 rule"}],
+            [{"project_id": "role-hub", "issue_id": 39, "pair_key": "designer:developer"}],
+            issues,
+            agy_ok=True,
+            repo_count=2,
+            active_workers=1,
+            paused=False,
+            updated_hhmm="10:00",
+            stale_note="role-hub delayed",
+        )
+        act_html2, act_h2, _ = format_active_dashboard_card(
+            [{"project_id": "autopilot-hub", "pr_number": 175, "title": "T4 rule"}],
+            [{"project_id": "role-hub", "issue_id": 39, "pair_key": "designer:developer"}],
+            issues,
+            agy_ok=True,
+            repo_count=2,
+            active_workers=1,
+            paused=False,
+            updated_hhmm="10:59",
+            stale_note="role-hub delayed",
+        )
+        self.assertEqual(act_h1, act_h2)
+        self.assertIn("变更于 10:00", act_html1)
+        self.assertIn("变更于 10:59", act_html2)
+        self.assertIn("活跃需求（1", act_html1)
+        self.assertNotIn("role-hub#44", act_html1)
+        self.assertIn("⏸ 暂停派发", act_mk1["inline_keyboard"][0][1]["text"])
+
+        empty_html, _, empty_mk = format_active_dashboard_card(
+            [], [], [], agy_ok=False, repo_count=1, active_workers=0, paused=True
+        )
+        self.assertIn("agy 离线", empty_html)
+        self.assertIn("▶️ 恢复派发", empty_mk["inline_keyboard"][0][1]["text"])
+
+        rel_html, rel_mk = format_release_html_card(
+            "arch-harness", "v0.4.1", "Fix", "https://example.invalid/rel", [(1, "A"), (2, "B"), (3, "C"),
+            (4, "D"), (5, "E"), (6, "F")],
+        )
+        self.assertIn("【arch-harness · 发版】v0.4.1", rel_html)
+        self.assertIn("及其他 1 项", rel_html)
+        assert rel_mk is not None
+        rel_note, _ = format_release_html_card("role-hub", "v0.2.0", "v0.2.0", "", [], notes_excerpt="Hello\nWorld")
+        self.assertIn("Hello", rel_note)
+
+        iss_html, _ = format_new_issue_html_card(
+            "role-hub", 15, "New card", ["ui-change"], "https://example.invalid/i/15",
+            author="alice", handoff_roles=["designer"],
+        )
+        self.assertIn("【role-hub · 新工单】#15 New card", iss_html)
+        self.assertIn("@设计师", iss_html)
+
+        comp_html, _ = format_issue_completed_html_card(
+            "arch-harness", 29, "Done", summary="line1\nline2",
+            sub_issues=["arch-harness#30", "role-hub#44"], url="https://example.invalid/i/29",
+        )
+        self.assertIn("【需求已完成】arch-harness#29 Done", comp_html)
+        self.assertIn("arch-harness#30", comp_html)
+
+        handoff_html, handoff_mk = format_handoff_reminder_html_card(
+            "role-hub", 41, "Cards", from_role="designer", to_roles=["product", "architect"],
+            note="check tokens", url="https://example.invalid/i/41",
+            buttons=[[{"text": "▶️ 启动产品评审", "callback_data": "act:cb_1"}]],
+        )
+        self.assertIn("仅提醒未启动", handoff_html)
+        assert handoff_mk is not None
+        self.assertEqual(len(handoff_mk["inline_keyboard"]), 2)
+
+        t4_html, t4_mk = format_t4_pending_html_card(
+            "autopilot-hub", 175, "Rule", "https://example.invalid/pr/175",
+            head_sha="a" * 40, approve_action_id="cb_t4",
+        )
+        self.assertIn("【autopilot-hub · 待拍板】PR #175", t4_html)
+        assert t4_mk is not None
+        self.assertEqual(t4_mk["inline_keyboard"][0][0]["callback_data"], "act:cb_t4")
+        t4_no_sha, _ = format_t4_pending_html_card("autopilot-hub", 176, "", "")
+        self.assertIn("请核验后审批", t4_no_sha)

@@ -8,11 +8,17 @@ from typing import Any
 
 from role_hub.core.notifications import (
     NotificationTarget,
+    derive_next_handoff_roles,
     extract_issue_numbers_from_text,
+    format_active_dashboard_card,
+    format_assets_dashboard_card,
     format_new_issue_card,
+    format_new_issue_html_card,
     format_new_issues_batch_card,
     format_release_card,
+    format_release_html_card,
     format_t4_pending_card,
+    format_t4_pending_html_card,
     is_t4_pending_check,
     resolve_notification_thread,
     should_emit_health_alert,
@@ -54,6 +60,7 @@ class RoleHubScheduler:
     ) -> None:
         self._dispatcher = dispatcher
         self._regression = regression
+        self._dispatcher.scheduler = self
 
     async def tick_health_probe(
         self,
@@ -173,21 +180,41 @@ class RoleHubScheduler:
                     title = ""
                 closed_issues.append((num, title))
             url = str(detail.get("url") or rel.get("url") or f"https://github.com/{proj.repo}/releases/tag/{tag}")
-            card = format_release_card(
-                proj.project_id,
-                tag,
-                str(detail.get("name") or rel.get("name") or ""),
-                url,
-                closed_issues,
-                notes_excerpt=body,
-            )
-            self._dispatcher._enqueue_tg_alert(
-                proj,
-                card,
-                disable_notification=True,
-                target=NotificationTarget.ANNOUNCE,
-                detail_url=url,
-            )
+            if proj.tg_ui_mode == "html":
+                card, markup = format_release_html_card(
+                    proj.project_id,
+                    tag,
+                    str(detail.get("name") or rel.get("name") or ""),
+                    url,
+                    closed_issues,
+                    notes_excerpt=body,
+                )
+                self._dispatcher._enqueue_tg_alert(
+                    proj,
+                    card,
+                    disable_notification=True,
+                    target=NotificationTarget.ANNOUNCE,
+                    detail_url=url,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+            else:
+                card = format_release_card(
+                    proj.project_id,
+                    tag,
+                    str(detail.get("name") or rel.get("name") or ""),
+                    url,
+                    closed_issues,
+                    notes_excerpt=body,
+                )
+                self._dispatcher._enqueue_tg_alert(
+                    proj,
+                    card,
+                    disable_notification=True,
+                    target=NotificationTarget.ANNOUNCE,
+                    detail_url=url,
+                )
             announced.append(tag)
             seen_list.insert(0, tag)
             seen_set.add(tag)
@@ -220,14 +247,35 @@ class RoleHubScheduler:
                 url = str(iss.get("url") or f"https://github.com/{proj.repo}/issues/{num}")
                 raw_author = iss.get("author")
                 author = str(raw_author.get("login", "")) if isinstance(raw_author, dict) else str(raw_author or "")
-                card = format_new_issue_card(proj.project_id, num, title, labels, url, author=author)
-                self._dispatcher._enqueue_tg_alert(
-                    proj,
-                    card,
-                    disable_notification=True,
-                    target=target,
-                    detail_url=url,
-                )
+                if proj.tg_ui_mode == "html":
+                    card, markup = format_new_issue_html_card(
+                        proj.project_id,
+                        num,
+                        title,
+                        labels,
+                        url,
+                        author=author,
+                        handoff_roles=derive_next_handoff_roles(labels),
+                    )
+                    self._dispatcher._enqueue_tg_alert(
+                        proj,
+                        card,
+                        disable_notification=True,
+                        target=target,
+                        detail_url=url,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                        reply_markup=markup,
+                    )
+                else:
+                    card = format_new_issue_card(proj.project_id, num, title, labels, url, author=author)
+                    self._dispatcher._enqueue_tg_alert(
+                        proj,
+                        card,
+                        disable_notification=True,
+                        target=target,
+                        detail_url=url,
+                    )
         else:
             repo_url = f"https://github.com/{proj.repo}/issues"
             items = [
@@ -271,20 +319,48 @@ class RoleHubScheduler:
             if any(isinstance(item, dict) and is_t4_pending_check(item) for item in rollup):
                 if key not in prev_notified:
                     url = str(pr.get("url") or f"https://github.com/{proj.repo}/pull/{pr_num}")
-                    card = format_t4_pending_card(
-                        proj.project_id,
-                        pr_num,
-                        str(pr.get("title") or ""),
-                        url,
-                        head_sha=sha,
-                    )
-                    self._dispatcher._enqueue_tg_alert(
-                        proj,
-                        card,
-                        disable_notification=False,
-                        target=NotificationTarget.ANNOUNCE,
-                        detail_url=url,
-                    )
+                    if proj.tg_ui_mode == "html":
+                        aid = ""
+                        if sha:
+                            aid = self._dispatcher.store.create_callback_action(
+                                proj.tg_chat_id,
+                                proj.project_id,
+                                "approve_t4",
+                                {"pr_number": pr_num, "head_sha": sha},
+                            )
+                        card, markup = format_t4_pending_html_card(
+                            proj.project_id,
+                            pr_num,
+                            str(pr.get("title") or ""),
+                            url,
+                            head_sha=sha,
+                            approve_action_id=aid,
+                        )
+                        self._dispatcher._enqueue_tg_alert(
+                            proj,
+                            card,
+                            disable_notification=False,
+                            target=NotificationTarget.ANNOUNCE,
+                            detail_url=url,
+                            parse_mode="HTML",
+                            disable_web_page_preview=True,
+                            reply_markup=markup,
+                        )
+                    else:
+                        card = format_t4_pending_card(
+                            proj.project_id,
+                            pr_num,
+                            str(pr.get("title") or ""),
+                            url,
+                            head_sha=sha,
+                        )
+                        self._dispatcher._enqueue_tg_alert(
+                            proj,
+                            card,
+                            disable_notification=False,
+                            target=NotificationTarget.ANNOUNCE,
+                            detail_url=url,
+                        )
                     alerted.append(pr_num)
 
         new_keys = {f"{p['number']}:{p.get('headRefOid') or ''}" for p in prs if int(p["number"]) in alerted}
@@ -344,3 +420,152 @@ class RoleHubScheduler:
         )
         self._dispatcher.store.set_last_patrol_date(proj.project_id, today)
         return True
+
+    def _announce_thread_for_chat(self, group: list[ProjectConfig]) -> int | None:
+        target = next((p for p in group if p.announce_thread_id is not None), group[0])
+        return resolve_notification_thread(
+            target=NotificationTarget.ANNOUNCE,
+            explicit_thread_id=None,
+            default_thread_id=target.default_thread_id,
+            announce_thread_id=target.announce_thread_id,
+            ops_thread_id=target.ops_thread_id,
+        )
+
+    async def tick_assets_dashboard(
+        self,
+        chat_id: int,
+        *,
+        force: bool = False,
+        now_ts: int | None = None,
+    ) -> int:
+        """Refresh pinned dashboard card #1 (repos, versions, and latest 10 commits)."""
+        group = [p for p in self._dispatcher.projects.values() if p.tg_chat_id == chat_id]
+        if not group or not any(p.enable_pinned_dashboards for p in group):
+            return 0
+        repos_data: list[dict[str, Any]] = []
+        commits_agg: list[dict[str, Any]] = []
+        project_url = next((p.project_board_url for p in group if p.project_board_url), "")
+        for proj in group:
+            version = ""
+            healthy = True
+            try:
+                rels = await self._dispatcher.github.alist_releases(proj.repo, limit=3)
+                pub = next((r for r in rels if not r.get("isDraft") and r.get("tagName")), None)
+                if pub is not None:
+                    version = str(pub["tagName"])
+            except Exception:
+                healthy = False
+            try:
+                commits = await self._dispatcher.github.alist_recent_commits(
+                    proj.repo, branch=proj.staging_branch, limit=5
+                )
+                for c in commits:
+                    commits_agg.append({"project_id": proj.project_id, **c})
+                if not version and commits:
+                    version = f"sha:{commits[0]['sha'][:7]}"
+            except Exception:
+                healthy = False
+            repos_data.append(
+                {
+                    "project_id": proj.project_id,
+                    "version": version,
+                    "healthy": healthy,
+                    "description": proj.description,
+                }
+            )
+        commits_agg.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
+        html_text, bhash, markup = format_assets_dashboard_card(
+            repos_data, commits_agg[:10], project_url=project_url
+        )
+        return self._dispatcher.enqueue_pinned_dashboard(
+            chat_id,
+            "assets",
+            html_text,
+            bhash,
+            markup,
+            thread_id=self._announce_thread_for_chat(group),
+            force=force,
+            now_ts=now_ts,
+        )
+
+    async def tick_active_dashboard(
+        self,
+        chat_id: int,
+        *,
+        force: bool = False,
+        now_ts: int | None = None,
+    ) -> int:
+        """Refresh pinned dashboard card #2 (T4/circuit pending + active issues & handoff roles)."""
+        group = [p for p in self._dispatcher.projects.values() if p.tg_chat_id == chat_id]
+        if not group or not any(p.enable_pinned_dashboards for p in group):
+            return 0
+        ts = int(time.time()) if now_ts is None else now_ts
+        hhmm = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+        t4_alerts: list[dict[str, Any]] = []
+        active_issues: list[dict[str, Any]] = []
+        stale_repos: list[str] = []
+        group_ids = {p.project_id for p in group}
+        for proj in group:
+            try:
+                prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=20)
+                for pr in prs:
+                    rollup = pr.get("statusCheckRollup") or []
+                    if isinstance(rollup, list) and any(
+                        isinstance(item, dict) and is_t4_pending_check(item) for item in rollup
+                    ):
+                        t4_alerts.append(
+                            {
+                                "project_id": proj.project_id,
+                                "pr_number": int(pr["number"]),
+                                "title": str(pr.get("title") or ""),
+                            }
+                        )
+            except Exception:
+                stale_repos.append(proj.project_id)
+            try:
+                issues = await self._dispatcher.github.alist_issues(proj.repo, state="open", limit=30)
+                for iss in issues:
+                    num = int(iss["number"])
+                    labels = [
+                        str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in iss.get("labels", [])
+                    ]
+                    active_issues.append(
+                        {
+                            "ref": f"{proj.project_id}#{num}",
+                            "title": str(iss.get("title") or ""),
+                            "handoff_roles": derive_next_handoff_roles(labels),
+                            "parent_ref": "",
+                            "sub_summary": "",
+                            "is_cross_repo": False,
+                        }
+                    )
+            except Exception:
+                if proj.project_id not in stale_repos:
+                    stale_repos.append(proj.project_id)
+        cb_alerts = [c for c in self._dispatcher.store.list_open_circuit_breakers() if c["project_id"] in group_ids]
+        agy_ok = bool(self._dispatcher.last_agy_health.get("ok", True))
+        active_workers = self._dispatcher.store.count_running_tasks()
+        paused = all(self._dispatcher.is_project_paused(p.project_id) for p in group)
+        stale_note = f"上次同步过期：{', '.join(stale_repos)}" if stale_repos else ""
+        html_text, bhash, markup = format_active_dashboard_card(
+            t4_alerts,
+            cb_alerts,
+            active_issues,
+            agy_ok=agy_ok,
+            repo_count=len(group),
+            active_workers=active_workers,
+            max_workers=self._dispatcher.max_concurrency,
+            paused=paused,
+            updated_hhmm=hhmm,
+            stale_note=stale_note,
+        )
+        return self._dispatcher.enqueue_pinned_dashboard(
+            chat_id,
+            "active",
+            html_text,
+            bhash,
+            markup,
+            thread_id=self._announce_thread_for_chat(group),
+            force=force,
+            now_ts=now_ts,
+        )

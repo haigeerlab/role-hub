@@ -215,17 +215,70 @@ class TestModelsAndParsers(unittest.TestCase):
                 "from": {"id": 42, "is_bot": False},
                 "text": "@qa hi",
                 "message_thread_id": 9,
+                "reply_to_message": {"message_id": 4},
             },
         }
         parsed, err, _ = validate_tg_update(valid)
         self.assertIsNone(err)
         assert parsed is not None
+        self.assertEqual(parsed["kind"], "message")
         self.assertEqual(parsed["thread_id"], 9)
+        self.assertEqual(parsed["reply_to_message_id"], 4)
+
+        valid_cb = {
+            "update_id": 11,
+            "callback_query": {
+                "id": "cbq-1",
+                "from": {"id": 42, "is_bot": False},
+                "data": "dash:refresh_active",
+                "message": {"message_id": 7, "chat": {"id": -1001}, "message_thread_id": 1},
+            },
+        }
+        cb_parsed, cb_err, _ = validate_tg_update(valid_cb)
+        self.assertIsNone(cb_err)
+        assert cb_parsed is not None
+        self.assertEqual(cb_parsed["kind"], "callback_query")
+        self.assertEqual(cb_parsed["callback_id"], "cbq-1")
+        self.assertEqual(cb_parsed["data"], "dash:refresh_active")
+        self.assertEqual(cb_parsed["thread_id"], 1)
 
         invalids = [
             "bad",
             {"update_id": -1},
             {"update_id": 1},
+            {"update_id": 1, "callback_query": "bad"},
+            {"update_id": 1, "callback_query": {"id": "", "from": {"id": 1}, "data": "x", "message": {}}},
+            {"update_id": 1, "callback_query": {"id": "a", "from": {}, "data": "x", "message": {}}},
+            {"update_id": 1, "callback_query": {"id": "a", "from": {"id": 1}, "data": "", "message": {}}},
+            {"update_id": 1, "callback_query": {"id": "a", "from": {"id": 1}, "data": "x" * 65, "message": {}}},
+            {"update_id": 1, "callback_query": {"id": "a", "from": {"id": 1}, "data": "ok"}},
+            {
+                "update_id": 1,
+                "callback_query": {
+                    "id": "a",
+                    "from": {"id": 1},
+                    "data": "ok",
+                    "message": {"message_id": 0, "chat": {"id": 1}},
+                },
+            },
+            {
+                "update_id": 1,
+                "callback_query": {
+                    "id": "a",
+                    "from": {"id": 1},
+                    "data": "ok",
+                    "message": {"message_id": 1, "chat": {}},
+                },
+            },
+            {
+                "update_id": 1,
+                "callback_query": {
+                    "id": "a",
+                    "from": {"id": 1},
+                    "data": "ok",
+                    "message": {"message_id": 1, "chat": {"id": 1}, "message_thread_id": "bad"},
+                },
+            },
             {"update_id": 1, "message": {"message_id": 0, "chat": {"id": 1}, "from": {"id": 1}}},
             {"update_id": 1, "message": {"message_id": 1, "chat": {}, "from": {"id": 1}}},
             {"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1}, "from": {}}},
