@@ -225,6 +225,10 @@ class RoleHubScheduler:
         """Poll newly opened GitHub issues with silent cold-start seed and >3 batch coalescing."""
         if not proj.watch_new_issues:
             return []
+        async with self._dispatcher.issue_creation_lock:
+            return await self._tick_new_issue_poll_locked(proj)
+
+    async def _tick_new_issue_poll_locked(self, proj: ProjectConfig) -> list[int]:
         issues = await self._dispatcher.github.alist_issues(proj.repo, state="open", limit=30)
         wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "issue")
         if wm is None:
@@ -233,9 +237,13 @@ class RoleHubScheduler:
             return []
 
         prev_max = int(wm.get("max_issue_id", 0))
-        fresh = sorted((i for i in issues if int(i["number"]) > prev_max), key=lambda x: int(x["number"]))
-        if not fresh:
+        observed = sorted((i for i in issues if int(i["number"]) > prev_max), key=lambda x: int(x["number"]))
+        if not observed:
             return []
+        fresh = [
+            i for i in observed
+            if self._dispatcher.store.get_issue_creation_notice(proj.project_id, int(i["number"])) is None
+        ]
 
         target = NotificationTarget.PROJECT if proj.default_thread_id is not None else NotificationTarget.ANNOUNCE
         if len(fresh) <= 3:
@@ -275,7 +283,7 @@ class RoleHubScheduler:
                         target=target,
                         detail_url=url,
                     )
-        else:
+        elif fresh:
             repo_url = f"https://github.com/{proj.repo}/issues"
             items = [
                 (
@@ -294,7 +302,7 @@ class RoleHubScheduler:
                 detail_url=repo_url,
             )
 
-        new_max = max(prev_max, max(int(i["number"]) for i in fresh))
+        new_max = max(prev_max, max(int(i["number"]) for i in observed))
         self._dispatcher.store.set_poll_watermark(proj.project_id, "issue", {"max_issue_id": new_max})
         return [int(i["number"]) for i in fresh]
 

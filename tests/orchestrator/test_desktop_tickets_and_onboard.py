@@ -173,6 +173,7 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["data"]["issueNumber"], 10)
         self.assertEqual(first["data"]["projectSync"], "DONE")
         self.assertTrue(first["data"]["tgNotified"])
+        self.assertIsNotNone(self.store.get_issue_creation_notice("demo", 10))
         self.assertEqual(len(gh.created_issues), 1)
         self.assertEqual(gh.created_issues[0]["labels"], ["type:chore", "stage:prep", "needs:qa"])
         self.assertIn("skip bench", gh.created_issues[0]["body"])

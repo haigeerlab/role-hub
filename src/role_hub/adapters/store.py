@@ -135,6 +135,14 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   created_at    INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tg_issue_creation_notices (
+  project_id  TEXT NOT NULL,
+  issue_id    INTEGER NOT NULL,
+  event_id    INTEGER NOT NULL REFERENCES outbox_events(event_id),
+  message_id  INTEGER,
+  PRIMARY KEY (project_id, issue_id)
+);
+
 CREATE TABLE IF NOT EXISTS issue_closures (
   project_id   TEXT NOT NULL,
   issue_id     INTEGER NOT NULL,
@@ -544,6 +552,12 @@ class RoleHubStore:
             return items
 
         return self._call(_op)
+
+    def has_active_issue_tasks(self, project_id: str, issue_id: int) -> bool:
+        return self._call(lambda: self._conn_or_raise().execute(
+            "SELECT 1 FROM tasks WHERE project_id = ? AND issue_id = ? AND status IN ('QUEUED', 'RUNNING') LIMIT 1",
+            (project_id, issue_id),
+        ).fetchone() is not None)
 
     def count_active_tasks(self) -> int:
         def _op() -> int:
@@ -959,15 +973,58 @@ class RoleHubStore:
         return self._call(_op)
 
     # --- 9. Outbox events ---
-    def enqueue_outbox(self, target: str, action: str, payload: dict[str, Any]) -> int:
+    def enqueue_outbox(
+        self, target: str, action: str, payload: dict[str, Any], *,
+        notice_refs: tuple[tuple[str, int], ...] = (),
+    ) -> int:
         def _op() -> int:
+            conn = self._conn_or_raise()
             now = _now_ts()
-            cur = self._conn_or_raise().execute(
-                "INSERT INTO outbox_events (target, action, payload_json, status, attempts, next_retry_at, created_at) "
-                "VALUES (?, ?, ?, 'PENDING', 0, ?, ?)",
-                (target, action, json.dumps(payload, ensure_ascii=False), now, now),
-            )
-            return int(cur.lastrowid or 0)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if notice_refs:
+                    existing = conn.execute(
+                        "SELECT e.event_id FROM tg_issue_creation_notices n JOIN outbox_events e "
+                        "ON e.event_id = n.event_id WHERE n.project_id = ? AND n.issue_id = ? AND e.status != 'DEAD'",
+                        notice_refs[0],
+                    ).fetchone()
+                    if existing is not None:
+                        conn.execute("COMMIT")
+                        return int(existing["event_id"])
+                cur = conn.execute(
+                    "INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
+                    "next_retry_at, created_at) VALUES (?, ?, ?, 'PENDING', 0, ?, ?)",
+                    (target, action, json.dumps(payload, ensure_ascii=False), now, now),
+                )
+                event_id = int(cur.lastrowid or 0)
+                for project_id, issue_id in notice_refs:
+                    if issue_id > 0:
+                        conn.execute(
+                            "INSERT INTO tg_issue_creation_notices (project_id, issue_id, event_id) VALUES (?, ?, ?) "
+                            "ON CONFLICT(project_id, issue_id) DO UPDATE SET "
+                            "event_id = excluded.event_id, message_id = NULL",
+                            (project_id, issue_id, event_id),
+                        )
+                conn.execute("COMMIT")
+                return event_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        return self._call(_op)
+
+    def get_issue_creation_notice(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        def _op() -> dict[str, Any] | None:
+            row = self._conn_or_raise().execute(
+                "SELECT n.*, e.status, e.payload_json FROM tg_issue_creation_notices n "
+                "JOIN outbox_events e ON e.event_id = n.event_id WHERE n.project_id = ? AND n.issue_id = ?",
+                (project_id, issue_id),
+            ).fetchone()
+            if row is None or row["status"] == "DEAD":
+                return None
+            result = dict(row)
+            result["payload"] = json.loads(result.pop("payload_json"))
+            return result
 
         return self._call(_op)
 
@@ -993,12 +1050,24 @@ class RoleHubStore:
 
         return self._call(_op)
 
-    def mark_outbox_sent(self, event_id: int) -> None:
+    def mark_outbox_sent(self, event_id: int, *, message_id: int | None = None) -> None:
         def _op() -> None:
-            self._conn_or_raise().execute(
-                "UPDATE outbox_events SET status = 'SENT', last_error = NULL WHERE event_id = ?",
-                (event_id,),
-            )
+            conn = self._conn_or_raise()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE outbox_events SET status = 'SENT', last_error = NULL WHERE event_id = ?",
+                    (event_id,),
+                )
+                if message_id is not None:
+                    conn.execute(
+                        "UPDATE tg_issue_creation_notices SET message_id = ? WHERE event_id = ?",
+                        (message_id, event_id),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
         self._call(_op)
 
@@ -1052,6 +1121,44 @@ class RoleHubStore:
             )
 
         self._call(_op)
+
+    def enqueue_issue_cancellation(self, project_id: str, repo: str, issue_id: int) -> bool:
+        """Persist owner cancellation, retire sessions and queue both GitHub actions in one transaction."""
+        def _op() -> bool:
+            conn = self._conn_or_raise()
+            now = _now_ts()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO issue_closures (project_id, issue_id, close_reason, closed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (project_id, issue_id, CloseReason.CANCELLED.value, now),
+                )
+                if not cur.rowcount:
+                    conn.execute("COMMIT")
+                    return False
+                conn.execute(
+                    "UPDATE sessions SET conversation_id = NULL, status = 'RETIRED', updated_at = ? "
+                    "WHERE project_id = ? AND issue_id = ?",
+                    (now, project_id, issue_id),
+                )
+                shared = {"project_id": project_id, "repo": repo, "issue_id": issue_id}
+                for action, payload in (
+                    ("add_label", {**shared, "labels": ["cancelled"]}),
+                    ("close_issue", {**shared, "reason": "cancelled"}),
+                ):
+                    conn.execute(
+                        "INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
+                        "next_retry_at, created_at) VALUES ('github', ?, ?, 'PENDING', 0, ?, ?)",
+                        (action, json.dumps(payload, ensure_ascii=False), now, now),
+                    )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        return self._call(_op)
 
     def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
         def _op() -> bool:
@@ -1373,6 +1480,9 @@ class RoleHubStore:
 
     def get_intake_draft(self, req_key: str) -> dict[str, Any] | None:
         return self._call(lambda: intake_store.get_intake_draft(self._conn_or_raise(), req_key))
+
+    def find_intake_mother(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        return self._call(lambda: intake_store.find_intake_mother(self._conn_or_raise(), project_id, issue_id))
 
     def update_intake_draft_state(self, req_key: str, **kwargs: Any) -> None:
         self._call(lambda: intake_store.update_intake_draft_state(self._conn_or_raise(), req_key, **kwargs))

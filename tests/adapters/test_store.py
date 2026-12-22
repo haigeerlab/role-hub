@@ -41,6 +41,7 @@ class TestRoleHubStore(unittest.TestCase):
             "deploy_batches",
             "signoffs",
             "outbox_events",
+            "tg_issue_creation_notices",
             "issue_closures",
             "checklist_items",
             "managed_worktrees",

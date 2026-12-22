@@ -312,6 +312,25 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.tg_calls), 2)
         self.assertIn("新增 5 条工单", str(self.tg_calls[1][1]["text"]))
 
+    async def test_gateway_creation_notice_suppresses_poll_without_hiding_external_issue(self) -> None:
+        self.issues = [{"number": 5, "title": "Old", "labels": []}]
+        self.assertEqual(await self.sched.tick_new_issue_poll(self.proj_a), [])
+        payload = {"chat_id": self.proj_a.tg_chat_id, "text": "Created #7"}
+        refs = ((self.proj_a.project_id, 7),)
+        notice_id = self.store.enqueue_outbox("telegram", "send_message", payload, notice_refs=refs)
+        self.assertEqual(notice_id, self.store.enqueue_outbox("telegram", "send_message", payload, notice_refs=refs))
+        self.issues.extend([
+            {"number": 6, "title": "External", "labels": []},
+            {"number": 7, "title": "Gateway", "labels": []},
+        ])
+        self.assertEqual(await self.sched.tick_new_issue_poll(self.proj_a), [6])
+        await self.dispatcher.flush_outbox_once()
+        self.assertEqual(len(self.tg_calls), 2)
+        self.assertEqual(self.tg_calls[0][1]["text"], "Created #7")
+        self.assertIn("External", self.tg_calls[1][1]["text"])
+        self.assertEqual(self.store.get_poll_watermark(self.proj_a.project_id, "issue")["max_issue_id"], 7)
+        self.assertEqual(await self.sched.tick_new_issue_poll(self.proj_a), [])
+
     async def test_t4_pr_poll_urgent_and_dedup(self) -> None:
         self.open_prs = [
             {

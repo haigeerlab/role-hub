@@ -211,6 +211,7 @@ class TestPhase2Orchestrator(unittest.IsolatedAsyncioTestCase):
         self.fail_project_scope = False
         self.issue_seq = 100
         self.created_titles: list[str] = []
+        self.issue_views: dict[int, dict[str, Any]] = {}
 
         def fake_post(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
             method = url.rsplit("/", 1)[-1]
@@ -238,6 +239,9 @@ class TestPhase2Orchestrator(unittest.IsolatedAsyncioTestCase):
                 )
             if argv[1:3] == ["issue", "edit"] and "--add-project" in argv and self.fail_project_scope:
                 return subprocess.CompletedProcess(argv, 1, stdout="", stderr="missing project scope")
+            if argv[1:3] == ["issue", "view"]:
+                data = self.issue_views.get(int(argv[3]), {"state": "OPEN", "labels": [{"name": "stage:prep"}]})
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data), stderr="")
             if argv[1:3] == ["issue", "list"]:
                 repo = argv[argv.index("--repo") + 1]
                 if repo.endswith("arch-harness"):
@@ -464,14 +468,69 @@ class TestPhase2Orchestrator(unittest.IsolatedAsyncioTestCase):
         blocked_val = consume_call[consume_call.index("--blocked-by") + 1]
         self.assertTrue(blocked_val.endswith("/issues/102"))
         self.assertNotIn("/issues/101", blocked_val)
+        for call in self.gh_calls:
+            if call[1:3] == ["issue", "create"]:
+                labels = {call[i + 1] for i, arg in enumerate(call) if arg == "--label"}
+                self.assertTrue({"type:feature", "needs:qa", "stage:prep"}.issubset(labels))
 
-        # Close mother issue -> Topic renamed to ✅ and closed; 2nd call is a no-op
-        closed = await self.dispatcher.intake.close_issue_topic_if_any("arch-harness", 101)
-        self.assertTrue(closed)
+        # Confirmed mother/children share one durable creation notice.
+        refs = [("arch-harness", 101), ("arch-harness", 102), ("role-hub", 103)]
+        event_ids = {self.store.get_issue_creation_notice(pid, num)["event_id"] for pid, num in refs}
+        self.assertEqual(len(event_ids), 1)
+        await self.dispatcher.flush_outbox_once()
+        self.assertIsNotNone(self.store.get_issue_creation_notice("arch-harness", 101)["message_id"])
+        cancelled = await self.dispatcher.handle_tg_update({
+            "update_id": 13,
+            "message": {"message_id": 13, "chat": {"id": -1009}, "from": {"id": 1},
+                        "message_thread_id": 888, "text": "/cancel #101"},
+        })
+        self.assertTrue(cancelled["ok"])
+        self.assertEqual(set(cancelled["data"]["cancelledChildren"]), {"arch-harness#102", "role-hub#103"})
+        self.assertEqual(cancelled["data"]["retainedChildren"], [])
+        for pid, num in refs:
+            self.assertTrue(self.store.has_issue_closure(pid, num))
+        await self.dispatcher.flush_outbox_once()
+        close_calls = [c for c in self.gh_calls if c[1:3] == ["issue", "close"]]
+        self.assertEqual({int(c[3]) for c in close_calls}, {101, 102, 103})
+        self.assertTrue(any(m == "editMessageReplyMarkup" and "已取消" in str(p) for m, p in self.tg_calls))
         closed_again = await self.dispatcher.intake.close_issue_topic_if_any("arch-harness", 101)
         self.assertFalse(closed_again)
         self.assertEqual(sum(1 for m, _ in self.tg_calls if m == "editForumTopic"), 1)
         self.assertEqual(sum(1 for m, _ in self.tg_calls if m == "closeForumTopic"), 1)
+
+    async def test_cancel_mother_keeps_started_unknown_or_unauthorized_children(self) -> None:
+        from dataclasses import replace
+
+        self.dispatcher.projects["role-hub"] = replace(self.proj_rh, owner_tg_ids=frozenset({2}))
+        tasks = [
+            {"key": "safe", "project_id": "arch-harness"},
+            {"key": "started", "project_id": "arch-harness"},
+            {"key": "active", "project_id": "arch-harness"},
+            {"key": "other-owner", "project_id": "role-hub"},
+        ]
+        self.store.upsert_intake_draft(
+            "old-draft", -1009, 26, 1, "role-hub", 1, "old",
+            status="CREATED", plan={"main_project": "arch-harness", "sub_tasks": tasks},
+            created_state={"mother_number": 200, "sub_numbers": {
+                "safe": 201, "started": 202, "active": 203, "other-owner": 204,
+            }},
+        )
+        self.issue_views[202] = {"state": "OPEN", "labels": [{"name": "stage:in-dev"}]}
+        self.store.create_task(project_id="arch-harness", issue_id=203, from_role="owner", to_role="qa",
+                               mode="async_fire", payload={})
+        result = await self.dispatcher._handle_command(self.proj_arch, "/cancel", ("#200",), from_id=1)
+        self.assertEqual(result["data"]["cancelledChildren"], ["arch-harness#201"])
+        self.assertEqual(len(result["data"]["retainedChildren"]), 3)
+        self.assertTrue(self.store.has_issue_closure("arch-harness", 200))
+        self.assertTrue(self.store.has_issue_closure("arch-harness", 201))
+        for pid, issue_id in [("arch-harness", 202), ("arch-harness", 203), ("role-hub", 204)]:
+            self.assertFalse(self.store.has_issue_closure(pid, issue_id))
+        self.assertEqual(self.store.get_intake_draft("old-draft")["status"], "CANCELLED")
+        again = await self.dispatcher._handle_command(self.proj_arch, "/cancel", ("#200",), from_id=1)
+        self.assertEqual(again["data"]["cancelledChildren"], [])
+        await self.dispatcher.flush_outbox_once()
+        calls = [c for c in self.gh_calls if c[1:3] == ["issue", "close"]]
+        self.assertEqual(len(calls), 2)
 
     async def test_single_small_does_not_open_topic_and_progress_stop(self) -> None:
         self.agy.response_payload = {
@@ -560,6 +619,9 @@ class TestPhase2Orchestrator(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(c_res["ok"])
         self.assertIsNone(c_res["data"]["topicThreadId"])
+        create_call = next(c for c in self.gh_calls if c[1:3] == ["issue", "create"])
+        labels = {create_call[i + 1] for i, arg in enumerate(create_call) if arg == "--label"}
+        self.assertEqual(labels, {"type:feature", "needs:qa", "stage:prep"})
         self.assertEqual(sum(1 for m, _ in self.tg_calls if m == "createForumTopic"), 0)
 
     async def test_active_dashboard_projects_parent_and_sub_summary(self) -> None:
