@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from role_hub.adapters import git_worktree, github_pr
+from role_hub.adapters.git_delivery_context import delivery_context
 from role_hub.core.models import TaskStatus
 from role_hub.orchestrator import development_delivery
 from role_hub.orchestrator.project_config import ProjectConfig
@@ -115,9 +116,9 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("delivery interrupted")
 
         with patch.object(development_delivery, "deliver_pr", side_effect=cancel):
-            self.assertFalse(await development_delivery.finish_delivery(
+            self.assertEqual(await development_delivery.finish_delivery(
                 self.d, self.proj, "task", 7, self.path, self.head, None, None, None,
-            ))
+            ), {"ok": False, "cancelled": True})
         self.store.complete_task.assert_called_once_with("task", TaskStatus.CANCELLED)
         self.d._enqueue_tg_alert.assert_not_called()
 
@@ -146,8 +147,11 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
             git(wt, "add", "readme.txt")
             git(wt, "commit", "-m", "docs: change")
             head = git(wt, "rev-parse", "HEAD")
-            git(repo, "commit", "--allow-empty", "-m", "advanced base")
-            git(repo, "push", str(bare), "main")
+            other = root / "other"
+            git(root, "clone", "--branch", "main", str(bare), str(other))
+            git(other, "-c", "user.name=Tester", "-c", "user.email=tester@example.invalid",
+                "commit", "--allow-empty", "-m", "advanced base")
+            git(other, "push", "origin", "main")
             real_git = git_worktree._run_git
 
             def redirect(path, args, **kwargs):
@@ -170,3 +174,26 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "automatic issue-closing"):
                     git_worktree.push_managed_development_head(*args[:6], new_head, args[-1])
                 self.assertEqual(git(bare, "rev-parse", f"refs/heads/{branch}"), head)
+
+
+    def test_effective_hook_contents_permissions_and_new_entries_are_fingerprinted(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", temp, *args], check=True, capture_output=True)
+
+            git("init", "-b", "main")
+            hook_dir = repo / "custom-hooks"
+            hook_dir.mkdir()
+            git("config", "core.hooksPath", "custom-hooks")
+            hook = hook_dir / "pre-push"
+            hook.write_text("# fixture\n", encoding="utf-8")
+            original = delivery_context(repo)
+            git("config", "branch.other.description", "unrelated")
+            self.assertEqual(delivery_context(repo), original)
+            hook.chmod(0o755)
+            chmod_digest = delivery_context(repo)
+            self.assertNotEqual(chmod_digest, original)
+            (hook_dir / "reference-transaction").write_text("# fixture\n", encoding="utf-8")
+            self.assertNotEqual(delivery_context(repo), chmod_digest)

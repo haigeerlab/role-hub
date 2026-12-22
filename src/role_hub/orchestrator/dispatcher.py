@@ -1264,8 +1264,8 @@ class RoleHubDispatcher:
                         self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 try:
-                    await development_delivery.prepare_context(self, proj, issue_id)
                     workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
+                    await development_delivery.prepare_context(self, proj, issue_id)
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
                     if idem_key:
@@ -1404,10 +1404,12 @@ class RoleHubDispatcher:
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                 return {"ok": False, "cancelled": True}
-            if managed_delivery and not await development_delivery.finish_delivery(
-                self, proj, task_id, issue_id, workdir, parsed_res.head_sha, idem_key, reply_thread_id, stop_event,
-            ):
-                return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+            if managed_delivery:
+                delivery_error = await development_delivery.finish_delivery(
+                    self, proj, task_id, issue_id, workdir, parsed_res.head_sha, idem_key, reply_thread_id, stop_event,
+                )
+                if delivery_error is not None:
+                    return delivery_error
 
             new_conv = run_res.get("conversation_id") or conv_id
             self.store.upsert_session(proj.project_id, issue_id, role_id, new_conv, turn_count + 1, "ACTIVE")

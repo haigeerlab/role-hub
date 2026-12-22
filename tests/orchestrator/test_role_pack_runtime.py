@@ -197,5 +197,30 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
                                                          "TG start", mode="accept-edits")
         self.assertTrue(outcome["ok"])
         self.assertEqual(self.store.get_task(task)["status"], "PASS")
-        deliver.assert_awaited_once_with(self.dispatcher, proj, 7, self.root, head)
+        deliver.assert_awaited_once()
+        self.assertEqual(deliver.await_args.args[:5], (self.dispatcher, proj, 7, self.root, head))
         self.assertEqual(self.store.get_poll_watermark(proj.project_id, "development_pr:7")["pr"], 11)
+
+
+    async def test_tg_managed_development_returns_cancelled_during_delivery(self) -> None:
+        proj = replace(self.proj, release_flow=True)
+        self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, 8),))
+        task = self._make_task(8, "owner", "dev-hotfix")
+        result = {"ok": True, "structured_output": {
+            "schemaVersion": 1, "role": "dev-hotfix", "status": "PASS", "summary": "complete",
+            "artifacts": [], "checklistItems": [], "signoffAction": "NONE", "headSha": "a" * 40,
+            "needsOwner": False, "ownerReason": None,
+        }}
+
+        async def interrupt(*args):
+            args[-1].set()
+            raise RuntimeError("interrupted")
+
+        with (patch.object(self.agy, "arun_role", AsyncMock(return_value=result)),
+              patch("role_hub.orchestrator.issue_control.ensure_development_worktree", return_value=self.root),
+              patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()),
+              patch("role_hub.orchestrator.development_delivery.deliver_pr", side_effect=interrupt)):
+            outcome = await self.dispatcher.execute_task(proj, task, "dev-hotfix", 8,
+                                                         "TG start", mode="accept-edits")
+        self.assertEqual(outcome, {"ok": False, "cancelled": True})
+        self.assertEqual(self.store.get_task(task)["status"], "CANCELLED")

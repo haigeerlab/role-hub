@@ -41,7 +41,7 @@ def _run_git(
         else None
     )
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        ["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -471,9 +471,10 @@ def push_managed_development_head(
         raise RuntimeError("development target branch could not be verified")
     base = fields[0]
     if _run_git(repo, ["cat-file", "-e", f"{base}^{{commit}}"], clean_git_env=True).returncode:
-        fetched = _run_git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", base],
+        fetched = _run_git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", base_ref],
                            timeout_sec=90.0, clean_git_env=True)
-        if fetched.returncode:
+        if (fetched.returncode or _run_git(repo, ["cat-file", "-e", f"{base}^{{commit}}"],
+                                           clean_git_env=True).returncode):
             raise RuntimeError("development target commit unavailable")
     common = _run_git(repo, ["merge-base", base, head], clean_git_env=True)
     if common.returncode or not is_valid_sha40(common.stdout.strip()) or common.stdout.strip() == head:

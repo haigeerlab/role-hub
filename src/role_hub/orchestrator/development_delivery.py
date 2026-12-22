@@ -22,9 +22,12 @@ async def prepare_context(dispatcher: Any, proj: Any, issue_id: int) -> None:
     dispatcher.store.set_poll_watermark(proj.project_id, key, {"fingerprint": actual})
 
 
-async def deliver_pr(dispatcher: Any, proj: Any, issue_id: int, workdir: Path, head: str) -> dict[str, Any]:
+async def deliver_pr(
+    dispatcher: Any, proj: Any, issue_id: int, workdir: Path, head: str, stop_event: Any = None,
+) -> dict[str, Any]:
     def authorized() -> bool:
         return (issue_id > 0 and proj.release_flow and not blocked(dispatcher, proj, issue_id)
+                and not (stop_event is not None and stop_event.is_set())
                 and bool(dispatcher.store.get_issue_creation_notice(proj.project_id, issue_id)))
 
     if not authorized():
@@ -41,6 +44,8 @@ async def deliver_pr(dispatcher: Any, proj: Any, issue_id: int, workdir: Path, h
     }
     if str(workdir.resolve()) not in registered:
         raise RuntimeError("development worktree is not registered for this issue")
+    if not authorized():
+        raise RuntimeError("development delivery interrupted")
     pushed = await asyncio.to_thread(
         push_managed_development_head, proj.local_path, workdir, proj.worktree_root, proj.repo,
         proj.staging_branch, branch, head,
@@ -54,27 +59,28 @@ async def deliver_pr(dispatcher: Any, proj: Any, issue_id: int, workdir: Path, h
 async def finish_delivery(
     dispatcher: Any, proj: Any, task_id: str, issue_id: int, workdir: Path, head: str,
     idem_key: str | None, thread_id: int | None, stop_event: Any,
-) -> bool:
+) -> dict[str, Any] | None:
     try:
-        pr = await deliver_pr(dispatcher, proj, issue_id, workdir, head)
+        pr = await deliver_pr(dispatcher, proj, issue_id, workdir, head, stop_event)
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
         pr = None
+    if pr is not None:
+        dispatcher.store.set_poll_watermark(proj.project_id, f"development_pr:{issue_id}", {
+            "pr": pr["number"], "head": head, "base": proj.staging_branch,
+        })
     if blocked(dispatcher, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
         dispatcher.store.complete_task(task_id, TaskStatus.CANCELLED)
         if idem_key:
             dispatcher.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-        return False
+        return {"ok": False, "cancelled": True}
     if pr is None:
         dispatcher.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
         if idem_key:
             dispatcher.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
         dispatcher._enqueue_tg_alert(proj, f"#{issue_id} PR 交付未完成，已保留提交，可重试。", thread_id=thread_id)
-        return False
-    dispatcher.store.set_poll_watermark(proj.project_id, f"development_pr:{issue_id}", {
-        "pr": pr["number"], "head": head, "base": proj.staging_branch,
-    })
+        return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
     dispatcher._enqueue_tg_alert(
         proj, f"#{issue_id} 已提交 PR #{pr['number']}，等待 CI 和合并门禁。",
         detail_url=f"https://github.com/{proj.repo}/pull/{pr['number']}", thread_id=thread_id,
     )
-    return True
+    return None
