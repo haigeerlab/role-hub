@@ -303,9 +303,9 @@ agy_mode: "accept-edits"
 sandbox: true
 model_tier: "flagship_multimodal"
 effort: "medium"
-timeout_sec: 300
+timeout_sec: 600
 max_turns_before_restart: 12
-allowed_mcp: ["mobbin_mobbin", "stitch_StitchMCP", "playwright"]
+allowed_mcp: ["stitch_StitchMCP", "playwright"]
 allowed_cli: ["gh", "git"]
 ```
 

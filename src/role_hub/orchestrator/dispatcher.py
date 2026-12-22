@@ -147,6 +147,7 @@ def assemble_role_prompt(
     issue_id: int,
     deploy_sha: str | None = None,
     playbook_text: str = "",
+    catalog_dir: str | None = None,
     allowed_mcp: tuple[str, ...] = (),
     allowed_cli: tuple[str, ...] = (),
     allow_kb_ask: bool = True,
@@ -162,6 +163,12 @@ def assemble_role_prompt(
         else ""
     )
     playbook_block = f"### Role Playbook\n{playbook_text.strip()}\n\n" if playbook_text.strip() else ""
+    catalog_block = (
+        f"### On-Demand Role Catalog\n"
+        f"Open `{catalog_dir.strip()}/INDEX.md` and read only the card relevant to the current task.\n\n"
+        if catalog_dir and catalog_dir.strip()
+        else ""
+    )
     tool_lines = ""
     if allowed_mcp:
         tool_lines += f"Allowed MCP: {', '.join(allowed_mcp)}\n"
@@ -178,6 +185,7 @@ def assemble_role_prompt(
         f"{persona_text.strip()}\n\n"
         f"{scope_block}"
         f"{playbook_block}"
+        f"{catalog_block}"
         f"{constraints_text.strip()}\n\n"
         "## 2. Structured Task Payload\n"
         f"Issue: #{issue_id}\n{sha_line}"
@@ -988,11 +996,13 @@ class RoleHubDispatcher:
         rdir = self.roles_dir / role_id
         persona_file = rdir / "persona.md"
         playbook_file = rdir / "playbook.md"
+        catalog_index = rdir / "catalog" / "INDEX.md"
         contract_file = rdir / "contract.yaml"
         tools_file = rdir / "tools.yaml"
 
         persona_text = persona_file.read_text(encoding="utf-8") if persona_file.is_file() else f"Role: {role_id}"
         playbook_text = playbook_file.read_text(encoding="utf-8") if playbook_file.is_file() else ""
+        catalog_dir = str((rdir / "catalog").resolve()) if catalog_index.is_file() else None
 
         contract_data: dict[str, Any] = {}
         if contract_file.is_file():
@@ -1059,6 +1069,7 @@ class RoleHubDispatcher:
         return {
             "persona_text": persona_text,
             "playbook_text": playbook_text,
+            "catalog_dir": catalog_dir,
             "contract_summary": " | ".join(parts),
             "effort": effort,
             "timeout_sec": timeout_sec,
@@ -1147,6 +1158,7 @@ class RoleHubDispatcher:
                     issue_id=issue_id,
                     deploy_sha=deploy_sha,
                     playbook_text=pack["playbook_text"],
+                    catalog_dir=pack["catalog_dir"],
                     allowed_mcp=pack["allowed_mcp"],
                     allowed_cli=pack["allowed_cli"],
                     allow_kb_ask=pack["allow_kb_ask"],
