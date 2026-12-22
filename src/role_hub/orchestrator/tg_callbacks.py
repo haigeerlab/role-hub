@@ -1,0 +1,412 @@
+"""Telegram Phase 1 callback, pinned dashboard outbox, and handoff helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+from role_hub.core.models import ErrorCode, error_envelope, ok_envelope
+from role_hub.core.notifications import (
+    NotificationTarget,
+    format_handoff_reminder_html_card,
+    format_issue_completed_html_card,
+)
+from role_hub.core.parsers import compute_request_hash, redact_secrets
+from role_hub.core.routing import parse_callback_action
+
+_HANDOFF_BUTTON_LABELS: dict[str, str] = {
+    "product": "启动产品评审",
+    "designer": "启动设计",
+    "architect": "启动架构",
+    "security": "启动安全审计",
+    "qa": "启动测试",
+    "developer": "启动开发",
+}
+
+
+def enqueue_pinned_dashboard(
+    dispatcher: Any,
+    chat_id: int,
+    board_kind: str,
+    text: str,
+    business_hash: str,
+    reply_markup: dict[str, Any] | None,
+    *,
+    thread_id: int | None = None,
+    force: bool = False,
+    min_edit_interval_sec: int = 60,
+    now_ts: int | None = None,
+) -> int:
+    """Enqueue an idempotent pinned dashboard upsert with hash dedup and edit throttling."""
+    now = int(time.time()) if now_ts is None else now_ts
+    existing = dispatcher.store.get_pinned_dashboard(chat_id, board_kind)
+    if existing is not None and not force:
+        if str(existing["business_hash"]) == business_hash:
+            return 0
+        if (now - int(existing["last_edited_at"])) < min_edit_interval_sec:
+            return 0
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "board_kind": board_kind,
+        "thread_id": thread_id,
+        "text": redact_secrets(text),
+        "business_hash": business_hash,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "force": bool(force),
+        "now_ts": now,
+    }
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    return dispatcher.store.enqueue_outbox("telegram", "upsert_pinned_dashboard", payload)
+
+
+def enqueue_handoff_reminder(
+    dispatcher: Any,
+    proj: Any,
+    issue_id: int,
+    title: str,
+    *,
+    from_role: str,
+    to_roles: list[str] | tuple[str, ...],
+    note: str = "",
+    url: str | None = None,
+    thread_id: int | None = None,
+) -> int:
+    """Send a handoff reminder card WITHOUT auto-starting any AI role (Owner must click or @)."""
+    issue_url = url if url is not None else f"https://github.com/{proj.repo}/issues/{issue_id}"
+    btn_row: list[dict[str, str]] = []
+    for role_id in to_roles[:3]:
+        aid = dispatcher.store.create_callback_action(
+            proj.tg_chat_id,
+            proj.project_id,
+            "trigger_role",
+            {
+                "issue_id": issue_id,
+                "role_id": role_id,
+                "note": note or f"接手 #{issue_id} {title}",
+                "thread_id": thread_id,
+            },
+        )
+        btn_row.append(
+            {"text": f"▶️ {_HANDOFF_BUTTON_LABELS.get(role_id, role_id)}", "callback_data": f"act:{aid}"}
+        )
+    buttons = [btn_row] if btn_row else None
+    card_html, markup = format_handoff_reminder_html_card(
+        proj.project_id,
+        issue_id,
+        title,
+        from_role=from_role,
+        to_roles=to_roles,
+        note=note,
+        url=issue_url,
+        buttons=buttons,
+    )
+    return dispatcher._enqueue_tg_alert(
+        proj,
+        card_html,
+        thread_id=thread_id,
+        disable_notification=True,
+        target=NotificationTarget.ANNOUNCE,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=markup,
+    )
+
+
+def enqueue_issue_completed_card(
+    dispatcher: Any,
+    proj: Any,
+    issue_id: int,
+    title: str,
+    *,
+    summary: str = "",
+    sub_issues: list[str] | tuple[str, ...] = (),
+    url: str | None = None,
+    thread_id: int | None = None,
+) -> int:
+    """Send a quiet completion card decoupled from release announcements."""
+    issue_url = url if url is not None else f"https://github.com/{proj.repo}/issues/{issue_id}"
+    card_html, markup = format_issue_completed_html_card(
+        proj.project_id,
+        issue_id,
+        title,
+        summary=summary,
+        sub_issues=sub_issues,
+        url=issue_url,
+    )
+    return dispatcher._enqueue_tg_alert(
+        proj,
+        card_html,
+        thread_id=thread_id,
+        disable_notification=True,
+        target=NotificationTarget.ANNOUNCE,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=markup,
+    )
+
+
+async def handle_callback_query(
+    dispatcher: Any, parsed: dict[str, Any], chat_projs: list[Any]
+) -> dict[str, Any]:
+    chat_id = int(parsed["chat_id"])
+    msg_id = int(parsed["message_id"])
+    callback_id = str(parsed["callback_id"])
+    from_id = int(parsed["from_id"])
+    data = str(parsed["data"])
+    dispatcher.store.advance_tg_cursor(dispatcher.bot_id, int(parsed["update_id"]))
+
+    union_owners = frozenset().union(*(p.owner_tg_ids for p in chat_projs))
+    decision = parse_callback_action(
+        from_id=from_id,
+        from_is_bot=bool(parsed["from_is_bot"]),
+        data=data,
+        owner_tg_ids=union_owners,
+    )
+    if not decision["allowed"]:
+        dispatcher._audit("cb_denied", chat=chat_id, user=from_id, data=data)
+        await dispatcher._answer_cb_safe(callback_id, str(decision["toast"]), show_alert=True)
+        err_code = decision["error_code"] or ErrorCode.ERR_AUTH_DENIED
+        return error_envelope(err_code, str(decision["toast"])).to_dict()
+
+    owned_projects = [p for p in chat_projs if from_id in p.owner_tg_ids]
+    owned_project_ids = {p.project_id for p in owned_projects}
+    action = str(decision["action"])
+    if action == "dash:toggle_pause":
+        all_paused = all(dispatcher.is_project_paused(p.project_id) for p in owned_projects)
+        for p in owned_projects:
+            if all_paused:
+                dispatcher._paused_projects.discard(p.project_id)
+            else:
+                dispatcher._paused_projects.add(p.project_id)
+        toast = "已恢复你名下项目派发" if all_paused else "已暂停你名下项目派发"
+        await dispatcher._answer_cb_safe(callback_id, toast)
+        if dispatcher.scheduler is not None:
+            await dispatcher.scheduler.tick_active_dashboard(chat_id, force=True)
+        return ok_envelope({"action": action, "paused": not all_paused}).to_dict()
+
+    if action == "dash:refresh_assets":
+        await dispatcher._answer_cb_safe(callback_id, "正在刷新资产看板…")
+        if dispatcher.scheduler is not None:
+            await dispatcher.scheduler.tick_assets_dashboard(chat_id, force=True)
+        return ok_envelope({"action": action}).to_dict()
+
+    if action == "dash:refresh_active":
+        await dispatcher._answer_cb_safe(callback_id, "正在刷新活跃总览…")
+        if dispatcher.scheduler is not None:
+            await dispatcher.scheduler.tick_active_dashboard(chat_id, force=True)
+        return ok_envelope({"action": action}).to_dict()
+
+    action_id = str(decision["action_id"])
+    consumed = dispatcher.store.consume_callback_action(
+        action_id, chat_id, from_id, allowed_project_ids=owned_project_ids
+    )
+    if not consumed["ok"]:
+        reason = str(consumed.get("reason", "invalid"))
+        if reason == "auth_denied":
+            dispatcher._audit("cb_denied", chat=chat_id, user=from_id, data=data, reason="project_owner_mismatch")
+            await dispatcher._answer_cb_safe(callback_id, "无权操作该项目", show_alert=True)
+            return error_envelope(ErrorCode.ERR_AUTH_DENIED, "not owner of target project").to_dict()
+        msg_map = {
+            "already_consumed": "该操作已被处理，无需重复点击",
+            "expired": "该按钮已过期，请刷新看板",
+        }
+        toast = msg_map.get(reason, "无效或已失效的操作")
+        await dispatcher._answer_cb_safe(callback_id, toast, show_alert=True)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, toast).to_dict()
+
+    proj = dispatcher.projects.get(str(consumed["project_id"]))
+    if proj is None or from_id not in proj.owner_tg_ids:
+        await dispatcher._answer_cb_safe(callback_id, "无权操作该项目", show_alert=True)
+        return error_envelope(ErrorCode.ERR_AUTH_DENIED, "not owner of target project").to_dict()
+
+    act_type = str(consumed["action_type"])
+    act_payload = dict(consumed["payload"])
+    if act_type == "approve_t4":
+        return await _handle_approve_t4(dispatcher, proj, chat_id, msg_id, callback_id, act_payload)
+    if act_type == "trigger_role":
+        return await _handle_trigger_role(
+            dispatcher, proj, parsed, chat_id, msg_id, callback_id, action_id, act_payload
+        )
+
+    await dispatcher._answer_cb_safe(callback_id, "不支持的回调动作", show_alert=True)
+    return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unsupported callback action {act_type}").to_dict()
+
+
+async def _handle_approve_t4(
+    dispatcher: Any,
+    proj: Any,
+    chat_id: int,
+    msg_id: int,
+    callback_id: str,
+    act_payload: dict[str, Any],
+) -> dict[str, Any]:
+    pr_number = int(act_payload["pr_number"])
+    expected_sha = str(act_payload.get("head_sha") or "")
+    prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=30)
+    target_pr = next((p for p in prs if int(p.get("number", 0)) == pr_number), None)
+    if target_pr is None:
+        await dispatcher._answer_cb_safe(callback_id, f"PR #{pr_number} 已关闭或不可见", show_alert=True)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "pr not open").to_dict()
+    live_sha = str(target_pr.get("headRefOid") or "")
+    if not expected_sha or not live_sha or live_sha != expected_sha:
+        await dispatcher._answer_cb_safe(
+            callback_id, f"PR #{pr_number} HEAD 缺失或已变更，旧审批按钮失效", show_alert=True
+        )
+        dispatcher.store.enqueue_outbox(
+            "telegram",
+            "edit_reply_markup",
+            {
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "reply_markup": {
+                    "inline_keyboard": [[{"text": "⚠️ SHA 已变更，已失效", "callback_data": "expired"}]]
+                },
+            },
+        )
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "t4 approval sha mismatch").to_dict()
+    dispatcher.store.enqueue_outbox(
+        "github",
+        "comment",
+        {"project_id": proj.project_id, "repo": proj.repo, "issue_id": pr_number, "body": "/t4-approve"},
+    )
+    dispatcher.store.enqueue_outbox(
+        "telegram",
+        "edit_reply_markup",
+        {
+            "chat_id": chat_id,
+            "message_id": msg_id,
+            "reply_markup": {
+                "inline_keyboard": [[{"text": "✅ 已批准 T4", "url": str(target_pr.get("url") or "")}]]
+                if target_pr.get("url")
+                else []
+            },
+        },
+    )
+    await dispatcher._answer_cb_safe(callback_id, f"已提交 PR #{pr_number} T4 放行评论")
+    return ok_envelope({"action": "approve_t4", "project": proj.project_id, "pr": pr_number}).to_dict()
+
+
+async def _handle_trigger_role(
+    dispatcher: Any,
+    proj: Any,
+    parsed: dict[str, Any],
+    chat_id: int,
+    msg_id: int,
+    callback_id: str,
+    action_id: str,
+    act_payload: dict[str, Any],
+) -> dict[str, Any]:
+    issue_id = int(act_payload.get("issue_id", 0))
+    role_id = str(act_payload["role_id"])
+    note = str(act_payload.get("note") or f"接手 #{issue_id}")
+    reply_tid = act_payload.get("thread_id")
+    idem_key = f"cb:{action_id}"
+    claim = dispatcher.store.enqueue_task_and_advance_tg_cursor(
+        bot_id=dispatcher.bot_id,
+        update_id=int(parsed["update_id"]),
+        idem_key=idem_key,
+        request_hash=compute_request_hash({"action_id": action_id, "role_id": role_id}),
+        task_spec={
+            "project_id": proj.project_id,
+            "issue_id": issue_id,
+            "from_role": "owner",
+            "to_role": role_id,
+            "mode": "tg_handoff_button",
+            "payload": {"text": note},
+        },
+    )
+    if claim.get("task_id"):
+        bg = asyncio.create_task(
+            dispatcher.execute_task(
+                proj,
+                str(claim["task_id"]),
+                role_id,
+                issue_id,
+                note,
+                mode="plan" if role_id in ("product", "architect", "security", "qa") else "accept-edits",
+                reply_thread_id=reply_tid,
+            )
+        )
+        dispatcher._background_tasks.add(bg)
+        bg.add_done_callback(dispatcher._background_tasks.discard)
+    done_markup = {"inline_keyboard": [[{"text": f"✅ 已启动 {role_id}", "callback_data": "done"}]]}
+    dispatcher.store.enqueue_outbox(
+        "telegram",
+        "edit_reply_markup",
+        {"chat_id": chat_id, "message_id": msg_id, "reply_markup": done_markup},
+    )
+    await dispatcher._answer_cb_safe(callback_id, f"已启动 {role_id}")
+    return ok_envelope(
+        {"action": "trigger_role", "project": proj.project_id, "role": role_id, "issue": issue_id}
+    ).to_dict()
+
+
+async def flush_upsert_pinned_dashboard(dispatcher: Any, eid: int, payload: dict[str, Any]) -> bool:
+    """Process one upsert_pinned_dashboard outbox event; returns True if sent, False if skipped."""
+    chat_id = int(payload["chat_id"])
+    board_kind = str(payload["board_kind"])
+    tid = payload.get("thread_id")
+    text = str(payload["text"])
+    bhash = str(payload["business_hash"])
+    parse_mode = payload.get("parse_mode")
+    disable_preview = bool(payload.get("disable_web_page_preview", True))
+    reply_markup = payload.get("reply_markup")
+    now_ts = int(payload.get("now_ts") or time.time())
+    existing = dispatcher.store.get_pinned_dashboard(chat_id, board_kind)
+    force_refresh = bool(payload.get("force", False))
+    if existing is not None and not force_refresh and str(existing["business_hash"]) == bhash:
+        dispatcher.store.mark_outbox_sent(eid)
+        return False
+    same_target = existing is not None and existing.get("thread_id") == tid
+    msg_id: int
+    recreated = False
+    if same_target and existing is not None:
+        try:
+            res = await dispatcher.telegram.aedit_message_text(
+                chat_id,
+                int(existing["message_id"]),
+                text,
+                parse_mode=parse_mode,
+                disable_web_page_preview=disable_preview,
+                reply_markup=reply_markup,
+            )
+            msg_id = int(res.get("message_id", existing["message_id"]))
+        except RuntimeError as exc:
+            err_l = str(exc).lower()
+            if "message to edit not found" in err_l or "message_id_invalid" in err_l:
+                created = await dispatcher.telegram.asend_message(
+                    chat_id,
+                    text,
+                    thread_id=tid,
+                    disable_notification=True,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=disable_preview,
+                    reply_markup=reply_markup,
+                )
+                msg_id = int(created["message_id"])
+                recreated = True
+            else:
+                raise
+    else:
+        created = await dispatcher.telegram.asend_message(
+            chat_id,
+            text,
+            thread_id=tid,
+            disable_notification=True,
+            parse_mode=parse_mode,
+            disable_web_page_preview=disable_preview,
+            reply_markup=reply_markup,
+        )
+        msg_id = int(created["message_id"])
+        recreated = True
+    if recreated:
+        try:
+            await dispatcher.telegram.apin_chat_message(chat_id, msg_id, disable_notification=True)
+        except RuntimeError:
+            pass
+    dispatcher.store.upsert_pinned_dashboard(chat_id, board_kind, tid, msg_id, bhash, last_edited_at=now_ts)
+    dispatcher.store.mark_outbox_sent(eid)
+    return True
