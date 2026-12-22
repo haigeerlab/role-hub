@@ -8,7 +8,7 @@
 - `src/role_hub/adapters/`：L2 薄 I/O 适配层（SQLite WAL 单线程序列化、Telegram Bot API、GitHub `gh` CLI、Git Worktree 三校验、无头 `agy` 沙箱执行、Unix Socket `0600` IPC 与备忘录）
 - `src/role_hub/orchestrator/`：L3 单例编排核（`dispatcher`、`regression` 60s 防抖与代次保护、`scheduler` 零 Token 巡检）
 - `src/role_hub/cli/`：L4 薄入口壳（`role-hubd`、`role-hub-bridge`、`role-hub-mcp`、`role-hub doctor`）
-- `roles/`：静态 5 角色声明式护栏包（`product` / `designer` / `architect` / `dev-hotfix` / `qa`）
+- `roles/`：静态 6 角色声明式护栏包（`product` / `designer` / `architect` / `dev-hotfix` / `qa` / `security`）
 
 ## 快速开始
 
