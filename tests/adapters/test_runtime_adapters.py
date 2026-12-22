@@ -105,6 +105,7 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(captured[0][-1], "tagName,name,isDraft,isPrerelease,publishedAt")
         self.assertEqual(captured[1][:4], ["gh", "release", "view", "v1.0.0"])
         self.assertEqual(captured[2][:4], ["gh", "pr", "list", "--repo"])
+        self.assertIn("baseRefName", captured[2][-1].split(","))
 
     def test_github_argv_body_file_safety(self) -> None:
         captured: list[list[str]] = []

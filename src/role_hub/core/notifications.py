@@ -19,6 +19,7 @@ from role_hub.core.cards import (
     format_t4_pending_html_card,
     truncate_html_lines,
 )
+from role_hub.core.parsers import format_t4_approval_command
 
 __all__ = [
     "NotificationTarget",
@@ -268,16 +269,17 @@ def format_t4_pending_card(
     url: str,
     *,
     head_sha: str = "",
+    base_ref: str = "",
 ) -> str:
     """Format an urgent P0 T4 approval alert card."""
-    short_sha = head_sha[:12] if head_sha else ""
+    command = format_t4_approval_command(base_ref, head_sha)
     lines = [f"🔔【{project_id} · 待拍板】PR #{pr_number} 触发 T4 门禁"]
     if title.strip():
         lines.append(f"标题：{title.strip()}")
-    if short_sha:
-        lines.append(f"SHA：{short_sha}（请核验后执行 /t4-approve）")
+    if command:
+        lines.append(f"请核验后执行：{command}")
     else:
-        lines.append("请核验后执行 /t4-approve")
+        lines.append("审批目标信息缺失，请在 GitHub 核验后审批。")
     if url:
         lines.append(f"🔗 {url}")
     return truncate_tg_message("\n".join(lines), detail_url=url or None)

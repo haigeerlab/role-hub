@@ -21,6 +21,7 @@ from role_hub.core.notifications import (
     resolve_notification_thread,
     should_emit_health_alert,
 )
+from role_hub.core.parsers import format_t4_approval_command
 from role_hub.orchestrator import dashboards
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
@@ -307,7 +308,7 @@ class RoleHubScheduler:
         return [int(i["number"]) for i in fresh]
 
     async def tick_t4_pr_poll(self, proj: ProjectConfig) -> list[int]:
-        """Poll open PRs for pending T4-guard checks and emit urgent P0 alerts deduped by (pr, sha)."""
+        """Poll open PRs for pending T4 checks and dedupe by PR, base ref and HEAD."""
         if not proj.watch_t4_prs:
             return []
         prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=20)
@@ -315,10 +316,12 @@ class RoleHubScheduler:
         prev_notified = {str(k) for k in wm.get("notified", [])}
         open_keys: set[str] = set()
         alerted: list[int] = []
+        new_keys: set[str] = set()
         for pr in prs:
             pr_num = int(pr["number"])
             sha = str(pr.get("headRefOid") or "")
-            key = f"{pr_num}:{sha}"
+            base_ref = str(pr.get("baseRefName") or "")
+            key = f"{pr_num}:{base_ref}:{sha}"
             open_keys.add(key)
             rollup = pr.get("statusCheckRollup") or []
             if not isinstance(rollup, list):
@@ -328,12 +331,12 @@ class RoleHubScheduler:
                     url = str(pr.get("url") or f"https://github.com/{proj.repo}/pull/{pr_num}")
                     if proj.tg_ui_mode == "html":
                         aid = ""
-                        if sha:
+                        if format_t4_approval_command(base_ref, sha):
                             aid = self._dispatcher.store.create_callback_action(
                                 proj.tg_chat_id,
                                 proj.project_id,
                                 "approve_t4",
-                                {"pr_number": pr_num, "head_sha": sha},
+                                {"pr_number": pr_num, "head_sha": sha, "base_ref": base_ref},
                             )
                         card, markup = format_t4_pending_html_card(
                             proj.project_id,
@@ -341,6 +344,7 @@ class RoleHubScheduler:
                             str(pr.get("title") or ""),
                             url,
                             head_sha=sha,
+                            base_ref=base_ref,
                             approve_action_id=aid,
                         )
                         self._dispatcher._enqueue_tg_alert(
@@ -360,6 +364,7 @@ class RoleHubScheduler:
                             str(pr.get("title") or ""),
                             url,
                             head_sha=sha,
+                            base_ref=base_ref,
                         )
                         self._dispatcher._enqueue_tg_alert(
                             proj,
@@ -369,8 +374,8 @@ class RoleHubScheduler:
                             detail_url=url,
                         )
                     alerted.append(pr_num)
+                    new_keys.add(key)
 
-        new_keys = {f"{p['number']}:{p.get('headRefOid') or ''}" for p in prs if int(p["number"]) in alerted}
         keep_notified = sorted(open_keys & (prev_notified | new_keys))
         if set(keep_notified) != prev_notified:
             self._dispatcher.store.set_poll_watermark(proj.project_id, "t4_pr", {"notified": keep_notified})

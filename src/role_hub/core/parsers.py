@@ -80,6 +80,15 @@ def is_valid_sha40(value: Any) -> bool:
     return isinstance(value, str) and bool(HEX_SHA40_RE.match(value))
 
 
+def format_t4_approval_command(base_ref: Any, head_sha: Any) -> str | None:
+    """Bind an explicit owner approval to a complete GitHub PR target."""
+    if not isinstance(base_ref, str) or not re.fullmatch(r"[^\s:\x00-\x1f\x7f]+", base_ref):
+        return None
+    if not is_valid_sha40(head_sha):
+        return None
+    return f"/t4-approve {base_ref}:{head_sha[:12]}"
+
+
 def is_valid_project_id(value: Any) -> bool:
     return isinstance(value, str) and bool(PROJECT_ID_RE.match(value)) and ".." not in value
 

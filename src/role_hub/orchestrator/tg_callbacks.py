@@ -17,6 +17,7 @@ from role_hub.core.notifications import (
 )
 from role_hub.core.parsers import compute_request_hash, redact_secrets
 from role_hub.core.routing import parse_callback_action
+from role_hub.orchestrator.t4_approval import handle_approve_t4
 
 _HANDOFF_BUTTON_LABELS: dict[str, str] = {
     "product": "启动产品评审",
@@ -228,7 +229,7 @@ async def handle_callback_query(
     act_type = str(consumed["action_type"])
     act_payload = dict(consumed["payload"])
     if act_type == "approve_t4":
-        return await _handle_approve_t4(dispatcher, proj, chat_id, msg_id, callback_id, act_payload)
+        return await handle_approve_t4(dispatcher, proj, chat_id, msg_id, callback_id, act_payload)
     if act_type == "trigger_role":
         return await _handle_trigger_role(
             dispatcher, proj, parsed, chat_id, msg_id, callback_id, action_id, act_payload
@@ -240,60 +241,6 @@ async def handle_callback_query(
 
     await dispatcher._answer_cb_safe(callback_id, "不支持的回调动作", show_alert=True)
     return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unsupported callback action {act_type}").to_dict()
-
-
-async def _handle_approve_t4(
-    dispatcher: Any,
-    proj: Any,
-    chat_id: int,
-    msg_id: int,
-    callback_id: str,
-    act_payload: dict[str, Any],
-) -> dict[str, Any]:
-    pr_number = int(act_payload["pr_number"])
-    expected_sha = str(act_payload.get("head_sha") or "")
-    prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=30)
-    target_pr = next((p for p in prs if int(p.get("number", 0)) == pr_number), None)
-    if target_pr is None:
-        await dispatcher._answer_cb_safe(callback_id, f"PR #{pr_number} 已关闭或不可见", show_alert=True)
-        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "pr not open").to_dict()
-    live_sha = str(target_pr.get("headRefOid") or "")
-    if not expected_sha or not live_sha or live_sha != expected_sha:
-        await dispatcher._answer_cb_safe(
-            callback_id, f"PR #{pr_number} HEAD 缺失或已变更，旧审批按钮失效", show_alert=True
-        )
-        dispatcher.store.enqueue_outbox(
-            "telegram",
-            "edit_reply_markup",
-            {
-                "chat_id": chat_id,
-                "message_id": msg_id,
-                "reply_markup": {
-                    "inline_keyboard": [[{"text": "⚠️ SHA 已变更，已失效", "callback_data": "expired"}]]
-                },
-            },
-        )
-        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "t4 approval sha mismatch").to_dict()
-    dispatcher.store.enqueue_outbox(
-        "github",
-        "comment",
-        {"project_id": proj.project_id, "repo": proj.repo, "issue_id": pr_number, "body": "/t4-approve"},
-    )
-    dispatcher.store.enqueue_outbox(
-        "telegram",
-        "edit_reply_markup",
-        {
-            "chat_id": chat_id,
-            "message_id": msg_id,
-            "reply_markup": {
-                "inline_keyboard": [[{"text": "✅ 已批准 T4", "url": str(target_pr.get("url") or "")}]]
-                if target_pr.get("url")
-                else []
-            },
-        },
-    )
-    await dispatcher._answer_cb_safe(callback_id, f"已提交 PR #{pr_number} T4 放行评论")
-    return ok_envelope({"action": "approve_t4", "project": proj.project_id, "pr": pr_number}).to_dict()
 
 
 async def _handle_trigger_role(

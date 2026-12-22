@@ -7,6 +7,8 @@ import html
 import json
 from typing import Any
 
+from role_hub.core.parsers import format_t4_approval_command
+
 _HANDOFF_ROLE_LABELS: dict[str, str] = {
     "product": "@产品",
     "designer": "@设计师",
@@ -427,19 +429,20 @@ def format_t4_pending_html_card(
     url: str,
     *,
     head_sha: str = "",
+    base_ref: str = "",
     approve_action_id: str = "",
     max_chars: int = 3200,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Format an urgent P0 HTML T4 approval alert card bound to (repo, pr, head_sha)."""
-    short_sha = head_sha[:12] if head_sha else ""
+    """Format an urgent P0 HTML T4 approval alert card bound to PR base and HEAD."""
+    command = format_t4_approval_command(base_ref, head_sha)
     header = [f"🔔 <b>【{escape_html(project_id)} · 待拍板】PR #{pr_number} 触发 T4 门禁</b>"]
     body: list[str] = []
     if title.strip():
         body.append(f"标题：{escape_html(title.strip())}")
-    if short_sha:
-        body.append(f"SHA：<code>{escape_html(short_sha)}</code>（强绑定当前 HEAD，变更后按钮自动失效）")
+    if command:
+        body.append(f"审批口令：<code>{escape_html(command)}</code>（目标分支或 HEAD 变更后按钮失效）")
     else:
-        body.append("请核验后审批")
+        body.append("审批目标信息缺失，请在 GitHub 核验后审批。")
     exp_lines = ["命中受保护路径或治理红线，请确认 Diff 与 CI 绿灯后再放行。"]
     html_text = truncate_html_lines(
         header,
@@ -450,7 +453,7 @@ def format_t4_pending_html_card(
         overflow_url=url,
     )
     row: list[dict[str, str]] = []
-    if approve_action_id:
+    if command and approve_action_id:
         row.append({"text": "✅ 批准 T4", "callback_data": f"act:{approve_action_id}"})
     if url:
         row.append({"text": "🔗 查看 PR", "url": url})
