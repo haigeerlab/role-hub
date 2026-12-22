@@ -271,3 +271,55 @@ class TestPhase2SecurityRegressions(unittest.IsolatedAsyncioTestCase):
             res = AgyRunner(agy_bin="agy").run_role("hi", "s.json", cwd=td, empty_gh_config_dir=td, cancel_event=ev)
             self.assertTrue(res.get("cancelled"))
             mock_popen.assert_not_called()
+
+    async def test_answer_mode_skips_issue_creation_and_schema_resolver(self) -> None:
+        from role_hub.orchestrator.intake_issues import resolve_intake_schema_path
+
+        with tempfile.TemporaryDirectory() as sd:
+            role_schema = Path(sd) / "role_result.schema.json"
+            role_schema.write_text("{}", encoding="utf-8")
+            self.assertEqual(resolve_intake_schema_path(role_schema), role_schema)
+            intake_schema = Path(sd) / "intake_analysis.schema.json"
+            intake_schema.write_text("{}", encoding="utf-8")
+            self.assertEqual(resolve_intake_schema_path(role_schema), intake_schema)
+
+        class _AnswerAgy(AgyRunner):
+            def __init__(self) -> None:
+                super().__init__(agy_bin="agy")
+
+            async def arun_role(self, *args: object, **kwargs: object) -> dict[str, object]:
+                return {
+                    "ok": True,
+                    "error_code": None,
+                    "structured_output": {
+                        "mode": "answer",
+                        "title": "版本汇总",
+                        "answer": "role-hub: main\narch-harness: v0.4.0",
+                    },
+                    "conversation_id": "c-ans",
+                    "usage": {},
+                }
+
+        self.dispatcher.agy_runner = _AnswerAgy()
+        res = await self.dispatcher.handle_tg_update(
+            {
+                "update_id": 200,
+                "message": {
+                    "message_id": 200,
+                    "chat": {"id": -1005},
+                    "from": {"id": 1},
+                    "message_thread_id": 10,
+                    "text": "@产品 统计各仓库最新版本",
+                },
+            }
+        )
+        self.assertEqual(res["data"]["action"], "intake_queued")
+        req_key = str(res["data"]["reqKey"])
+        for t in list(self.dispatcher._background_tasks):
+            await t
+        draft = self.store.get_intake_draft(req_key)
+        assert draft is not None
+        self.assertEqual(draft["status"], "ANSWERED")
+        self.assertEqual(self.issue_seq, 10)  # zero issues created
+        ans_msg = next(p for m, p in self.tg_calls if m == "sendMessage" and "只读答复" in str(p.get("text", "")))
+        self.assertNotIn("reply_markup", ans_msg)

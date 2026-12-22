@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "required": ["mode"],
+  "properties": {
+    "mode": { "type": "string", "enum": ["answer", "clarify", "plan"] },
+    "title": { "type": "string", "maxLength": 120 },
+    "answer": { "type": "string", "maxLength": 2800 },
+    "summary": { "type": "string", "maxLength": 600 },
+    "question": { "type": "string", "maxLength": 400 },
+    "options": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["label"],
+        "properties": {
+          "label": { "type": "string", "maxLength": 32 },
+          "value": { "type": "string", "maxLength": 120 },
+          "detail": { "type": "string", "maxLength": 120 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": ["title", "main_project", "kind"],
+      "properties": {
+        "title": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "main_project": { "type": "string" },
+        "kind": { "type": "string", "enum": ["single_small", "single_heavy", "cross_repo"] },
+        "first_handoff_roles": { "type": "array", "items": { "type": "string" } },
+        "acceptance_criteria": { "type": "array", "items": { "type": "string" } },
+        "sub_tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "project_id", "title"],
+            "properties": {
+              "key": { "type": "string" },
+              "project_id": { "type": "string" },
+              "title": { "type": "string", "maxLength": 120 },
+              "body": { "type": "string" },
+              "labels": { "type": "array", "items": { "type": "string" } },
+              "blocked_by_keys": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

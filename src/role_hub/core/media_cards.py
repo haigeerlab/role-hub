@@ -93,3 +93,11 @@ def format_visual_review_html_card(
     if url:
         kb.append([{"text": "🔗 查看 Issue", "url": url}])
     return text, ({"inline_keyboard": kb} if kb else None)
+
+
+def format_intake_answer_html_card(title: str, answer: str) -> str:
+    """Render concise HTML answer card for pure read-only @product queries (no Issue created)."""
+    header = [f"💬 <b>【只读答复】{escape_html(title.strip() or '只读答复')}</b>"]
+    body = [escape_html(line) for line in answer.strip().splitlines()]
+    footer = ["<i>纯只读查询未建单；如需落地改动请补充需求或 @产品 拆单。</i>"]
+    return truncate_html_lines(header, body, footer_lines=footer)

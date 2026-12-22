@@ -21,6 +21,7 @@ from role_hub.core.intake import (
     should_coalesce_message,
     validate_intake_plan,
 )
+from role_hub.core.media_cards import format_intake_answer_html_card
 from role_hub.core.models import ROLE_DISPLAY_NAMES, ErrorCode, error_envelope, ok_envelope
 from role_hub.core.parsers import redact_secrets
 from role_hub.orchestrator import intake_issues
@@ -258,9 +259,11 @@ class IntakeController:
                 except RuntimeError as exc:
                     att_lines.append(f"- {att['kind']} (下载失败): {redact_secrets(str(exc))}")
             prompt_parts = [
-                f"用户需求：{raw_text}",
+                f"用户消息：{raw_text}",
                 f"可用项目：{', '.join(f'{pid}({repo})' for pid, repo in allowed_projects.items())}",
-                "请做只读需求分析，若缺关键决策输出 mode=clarify JSON，否则输出 mode=plan JSON。",
+                "请做只读分析并严格输出 JSON 之一："
+                "纯问答/统计/只读调研（无改动意图）→ mode=answer（填 title 与 answer，不建单）；"
+                "有改动意图但缺关键决策 → mode=clarify；改动需求明确 → mode=plan。",
             ]
             if att_lines:
                 prompt_parts.append("附件：\n" + "\n".join(att_lines))
@@ -268,7 +271,7 @@ class IntakeController:
             project_name = primary_proj.project_board_name or None
             run_res = await self._d.agy_runner.arun_role(
                 "\n\n".join(prompt_parts),
-                self._d.schema_path,
+                intake_issues.resolve_intake_schema_path(self._d.schema_path),
                 cwd=Path(primary_proj.local_path),
                 empty_gh_config_dir=sandbox_dir,
                 mode="plan",
@@ -299,6 +302,12 @@ class IntakeController:
             return error_envelope(ErrorCode.ERR_AGY_OFFLINE, err).to_dict()
 
         analysis = parse_intake_analysis(run_res.get("structured_output"), fallback_project=primary_proj.project_id)
+        if analysis["mode"] == "answer":
+            card_html = format_intake_answer_html_card(analysis["title"], analysis["answer"])
+            await self._deliver_intake_card(chat_id, tid, run_state.get("progress_msg_id"), card_html, None)
+            self._d.store.update_intake_draft_state(req_key, status="ANSWERED")
+            self._d._enqueue_reaction(primary_proj, anchor_msg_id, "✅")
+            return ok_envelope({"action": "answer", "reqKey": req_key}).to_dict()
         if analysis["mode"] == "clarify":
             self._d.store.update_intake_draft_state(req_key, status="CLARIFYING")
             row_btns: list[dict[str, str]] = []
@@ -355,12 +364,13 @@ class IntakeController:
         return ok_envelope({"action": "preview", "reqKey": req_key, "plan": plan}).to_dict()
 
     async def _deliver_intake_card(
-        self, chat_id: int, tid: int | None, progress_mid: int | None, html: str, markup: dict[str, Any]
+        self, chat_id: int, tid: int | None, progress_mid: int | None, html: str, markup: dict[str, Any] | None
     ) -> int | None:
         if progress_mid is not None:
             try:
+                edit_mk = markup if markup is not None else {"inline_keyboard": []}
                 res = await self._d.telegram.aedit_message_text(
-                    chat_id, progress_mid, html, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup
+                    chat_id, progress_mid, html, parse_mode="HTML", disable_web_page_preview=True, reply_markup=edit_mk
                 )
                 return int(res.get("message_id", progress_mid))
             except RuntimeError:

@@ -8,6 +8,7 @@ import unittest
 from role_hub.core.media_cards import (
     DEFAULT_TG_BOT_COMMANDS,
     filter_image_artifacts,
+    format_intake_answer_html_card,
     format_visual_review_html_card,
 )
 
@@ -83,3 +84,11 @@ class TestCoreMediaCards(unittest.TestCase):
         self.assertIn("回归走查", html_fail)
         self.assertIn("⚠️ FAIL", html_fail)
         self.assertIsNone(mk_fail)
+
+    def test_format_intake_answer_html_card(self) -> None:
+        card = format_intake_answer_html_card("版本<总览>", "role-hub: v0.1.0\narch: <dev>")
+        self.assertIn("只读答复", card)
+        self.assertIn("版本&lt;总览&gt;", card)
+        self.assertIn("arch: &lt;dev&gt;", card)
+        self.assertIn("纯只读查询未建单", card)
+        self.assertLessEqual(len(card), 3200)
