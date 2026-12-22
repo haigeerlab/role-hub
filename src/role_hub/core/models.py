@@ -154,6 +154,30 @@ ROLE_CHECKLIST_PREFIXES: dict[str, str] = {
     RoleId.SECURITY.value: "SEC",
 }
 
+STANDARD_GITHUB_LABELS: tuple[dict[str, str], ...] = (
+    {"name": "type:feature", "color": "1d76db", "description": "role-hub: feature request"},
+    {"name": "type:bug", "color": "d73a4a", "description": "role-hub: bug fix"},
+    {"name": "type:chore", "color": "6f42c1", "description": "role-hub: chore or governance decision"},
+    {"name": "type:followup", "color": "5319e7", "description": "role-hub: follow-up item"},
+    {"name": "stage:prep", "color": "c5def5", "description": "role-hub stage: preparation"},
+    {"name": "stage:in-dev", "color": "0e8a16", "description": "role-hub stage: in development"},
+    {"name": "stage:in-staging", "color": "fbca04", "description": "role-hub stage: in staging"},
+    {"name": "stage:changes-requested", "color": "d93f0b", "description": "role-hub stage: changes requested"},
+    {"name": "needs:qa", "color": "0075ca", "description": "role-hub gate: requires QA verification"},
+    {"name": "needs:arch", "color": "bfd4f2", "description": "role-hub gate: requires architect review"},
+    {"name": "needs:security", "color": "d93f0b", "description": "role-hub gate: requires security audit"},
+    {"name": "ui-change", "color": "f9d0c4", "description": "role-hub gate: includes UI changes"},
+    {"name": "signoff:arch", "color": "0e8a16", "description": "role-hub signoff: architect approved"},
+    {"name": "signoff:design", "color": "0e8a16", "description": "role-hub signoff: designer approved"},
+    {"name": "signoff:qa", "color": "0e8a16", "description": "role-hub signoff: QA passed"},
+    {"name": "signoff:security", "color": "0e8a16", "description": "role-hub signoff: security approved"},
+    {"name": "status:ready-for-prod", "color": "0e8a16", "description": "role-hub status: ready for production"},
+    {"name": "priority:p0", "color": "b60205", "description": "role-hub priority: urgent P0"},
+    {"name": "override:closed", "color": "e99695", "description": "role-hub: owner override closed"},
+    {"name": "cancelled", "color": "cfd3d7", "description": "role-hub: cancelled by owner"},
+)
+STANDARD_GITHUB_LABEL_NAMES: frozenset[str] = frozenset(item["name"] for item in STANDARD_GITHUB_LABELS)
+
 ROLE_RESULT_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": [

@@ -400,7 +400,7 @@ def validate_bridge_request(payload: Any) -> tuple[dict[str, Any] | None, ErrorC
     if payload.get("schemaVersion") != SCHEMA_VERSION or type(payload.get("schemaVersion")) is not int:
         return None, ErrorCode.ERR_CONTRACT_INVALID, f"bridge schemaVersion must be {SCHEMA_VERSION}"
     action = payload.get("action")
-    if action not in ("send", "wait", "inbox", "status"):
+    if action not in ("send", "wait", "inbox", "status", "ticket_create", "tickets"):
         return None, ErrorCode.ERR_CONTRACT_INVALID, f"unsupported bridge action: {action!r}"
 
     if action == "send":
@@ -447,6 +447,10 @@ def validate_bridge_request(payload: Any) -> tuple[dict[str, Any] | None, ErrorC
         project_id = payload.get("project")
         if project_id is not None and not is_valid_project_id(project_id):
             return None, ErrorCode.ERR_CONTRACT_INVALID, "invalid project identifier"
+    elif action in ("ticket_create", "tickets"):
+        from role_hub.core.tickets import validate_bridge_ticket_request
+
+        return validate_bridge_ticket_request(payload, is_valid_project_id=is_valid_project_id)
     return payload, None, None
 
 

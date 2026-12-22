@@ -62,6 +62,7 @@ from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
 from role_hub.orchestrator import tg_callbacks, visual_delivery
 from role_hub.orchestrator.intake_flow import IntakeController
+from role_hub.orchestrator.tickets import dispatch_bridge_ticket_action
 
 DEFAULT_SECURITY_GLOBS = (
     "CONSTRAINTS.md",
@@ -1093,12 +1094,8 @@ class RoleHubDispatcher:
             last_green = self.store.get_project_cursor(pid)["last_green_sha"] if pid else None
             paused_val = self.is_project_paused(pid) if pid else self.paused
             return ok_envelope(
-                {
-                    "paused": paused_val,
-                    "agyHealth": self.last_agy_health,
-                    "activeTasks": self.store.count_active_tasks(),
-                    "lastGreenSha": last_green,
-                }
+                {"paused": paused_val, "agyHealth": self.last_agy_health,
+                 "activeTasks": self.store.count_active_tasks(), "lastGreenSha": last_green}
             ).to_dict()
 
         if action == "inbox":
@@ -1146,6 +1143,8 @@ class RoleHubDispatcher:
                 }
             ).to_dict()
 
+        if action in ("ticket_create", "tickets"):
+            return await dispatch_bridge_ticket_action(self, req)
         # action == "send"
         proj = self.projects.get(req["project"])
         if proj is None:

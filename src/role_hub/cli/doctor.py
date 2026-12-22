@@ -16,8 +16,9 @@ import yaml
 from role_hub.adapters.agy_runner import AgyRunner
 from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.telegram import TelegramAdapter
-from role_hub.core.models import ok_envelope
+from role_hub.core.models import STANDARD_GITHUB_LABELS, ok_envelope
 from role_hub.core.parsers import redact_secrets
+from role_hub.core.tickets import compute_missing_labels
 from role_hub.orchestrator.dispatcher import load_projects_config
 
 STATIC_ROLES = ("product", "designer", "architect", "dev-hotfix", "qa", "security")
@@ -96,10 +97,11 @@ def run_doctor(
         checks["socket_mode"] = {"ok": True, "status": "SKIPPED"}
 
     cfg_file = config_path or ((state_dir / "projects.yaml") if state_dir is not None else None)
+    loaded_projects: dict[str, Any] = {}
     if cfg_file is not None and cfg_file.is_file():
         try:
-            projects = load_projects_config(cfg_file)
-            checks["projects_config"] = {"ok": True, "status": "PASS", "projectCount": len(projects)}
+            loaded_projects = load_projects_config(cfg_file)
+            checks["projects_config"] = {"ok": True, "status": "PASS", "projectCount": len(loaded_projects)}
         except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
             checks["projects_config"] = {"ok": False, "status": "FAIL", "error": redact_secrets(str(exc))[:200]}
     else:
@@ -108,6 +110,7 @@ def run_doctor(
     if offline:
         checks["telegram"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
         checks["gh_auth"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
+        checks["repo_labels"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
         checks["agy_health"] = {"ok": True, "status": "SKIPPED", "reason": "offline mode"}
     else:
         token, token_source = _load_tg_token(state_dir)
@@ -135,12 +138,41 @@ def run_doctor(
         gh = github_adapter if github_adapter is not None else GitHubAdapter()
         try:
             gh_res = gh.check_auth()
-            checks["gh_auth"] = {
+            gh_entry: dict[str, Any] = {
                 "ok": bool(gh_res.get("ok")),
                 "status": "PASS" if gh_res.get("ok") else "BLOCKED",
             }
+            if "has_project_scope" in gh_res:
+                gh_entry["has_project_scope"] = bool(gh_res["has_project_scope"])
+            checks["gh_auth"] = gh_entry
         except Exception as exc:
             checks["gh_auth"] = {"ok": False, "status": "FAIL", "error": redact_secrets(str(exc))[:200]}
+
+        list_labels_fn = getattr(gh, "list_labels", None)
+        if not loaded_projects or not callable(list_labels_fn):
+            checks["repo_labels"] = {"ok": True, "status": "SKIPPED", "missingByProject": {}}
+        else:
+            missing_by_proj: dict[str, Any] = {}
+            for pid, proj in loaded_projects.items():
+                try:
+                    existing = list_labels_fn(proj.repo)
+                    names = {str(item.get("name") or "") for item in existing if isinstance(item, dict)}
+                    missing = [spec["name"] for spec in compute_missing_labels(names, STANDARD_GITHUB_LABELS)]
+                    if missing:
+                        missing_by_proj[pid] = missing
+                except Exception as exc:
+                    missing_by_proj[pid] = {"error": redact_secrets(str(exc))[:160]}
+            labels_ok = not missing_by_proj
+            checks["repo_labels"] = {
+                "ok": labels_ok,
+                "status": "PASS" if labels_ok else "FAIL",
+                "missingByProject": missing_by_proj,
+                "fixHint": (
+                    ""
+                    if labels_ok
+                    else "run: role-hub onboard --sync-labels --config <projects.yaml> --confirm --json"
+                ),
+            }
 
         runner = agy_runner if agy_runner is not None else AgyRunner()
         health = runner.check_health()
@@ -161,6 +193,7 @@ def run_doctor(
             overall_ok
             and checks["telegram"]["ok"]
             and checks["gh_auth"]["ok"]
+            and checks["repo_labels"]["ok"]
             and checks["agy_health"]["ok"]
             and checks["projects_config"]["ok"]
         )
@@ -169,6 +202,10 @@ def run_doctor(
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "onboard":
+        from role_hub.cli import onboard
+
+        return onboard.main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "doctor":
         raw_argv = raw_argv[1:]
     parser = argparse.ArgumentParser(description="role-hub environment doctor")

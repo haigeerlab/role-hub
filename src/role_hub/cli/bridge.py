@@ -52,6 +52,24 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status")
     p_status.add_argument("--project", default=None)
 
+    p_tcreate = sub.add_parser("ticket-create")
+    p_tcreate.add_argument("--project", required=True)
+    p_tcreate.add_argument("--title", required=True)
+    p_tcreate.add_argument("--type", choices=["feature", "bug", "chore"], default="feature")
+    p_tcreate.add_argument("--summary", default="")
+    p_tcreate.add_argument("--in-scope", action="append", default=[])
+    p_tcreate.add_argument("--out-of-scope", action="append", default=[])
+    p_tcreate.add_argument("--acceptance", action="append", default=[])
+    p_tcreate.add_argument("--related-ref", action="append", default=[])
+    p_tcreate.add_argument("--label", action="append", default=[])
+    p_tcreate.add_argument("--idempotency-key", required=True)
+
+    p_tickets = sub.add_parser("tickets")
+    p_tickets.add_argument("--project", default=None)
+    p_tickets.add_argument("--state", choices=["open", "closed", "all"], default="all")
+    p_tickets.add_argument("--limit", type=int, default=15)
+    p_tickets.add_argument("--query", default="")
+
     args = parser.parse_args(argv)
     token = os.environ.get("ROLE_HUB_BRIDGE_TOKEN") or (
         Path(args.token_file).read_text(encoding="utf-8").strip() if Path(args.token_file).exists() else ""
@@ -78,6 +96,30 @@ def main(argv: list[str] | None = None) -> int:
             "project": args.project,
             "issue": args.issue,
             "unreadOnly": args.unread_only,
+        }
+    elif args.cmd == "ticket-create":
+        payload = {
+            "schemaVersion": SCHEMA_VERSION,
+            "action": "ticket_create",
+            "project": args.project,
+            "title": args.title,
+            "type": args.type,
+            "summary": args.summary,
+            "inScope": args.in_scope,
+            "outOfScope": args.out_of_scope,
+            "acceptance": args.acceptance,
+            "relatedRefs": args.related_ref,
+            "extraLabels": args.label,
+            "idempotencyKey": args.idempotency_key,
+        }
+    elif args.cmd == "tickets":
+        payload = {
+            "schemaVersion": SCHEMA_VERSION,
+            "action": "tickets",
+            "project": args.project,
+            "state": args.state,
+            "limit": args.limit,
+            "query": args.query,
         }
     else:
         payload = {"schemaVersion": SCHEMA_VERSION, "action": "status", "project": args.project}

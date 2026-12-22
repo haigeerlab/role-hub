@@ -75,6 +75,41 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "role_hub_ticket_create",
+        "description": "Idempotently create a standardized GitHub Issue with scope/non-goals and notify Telegram.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "title": {"type": "string"},
+                "type": {"type": "string", "enum": ["feature", "bug", "chore"], "default": "feature"},
+                "summary": {"type": "string"},
+                "in_scope": {"type": "array", "items": {"type": "string"}},
+                "out_of_scope": {"type": "array", "items": {"type": "string"}},
+                "acceptance": {"type": "array", "items": {"type": "string"}},
+                "related_refs": {"type": "array", "items": {"type": "string"}},
+                "extra_labels": {"type": "array", "items": {"type": "string"}},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["project", "title", "idempotency_key"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "role_hub_tickets",
+        "description": "List recent GitHub Issues across one or all onboarded role-hub projects (0 Token).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "state": {"type": "string", "enum": ["open", "closed", "all"], "default": "all"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                "query": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_NAMES = frozenset(tool["name"] for tool in MCP_TOOLS)
@@ -183,6 +218,58 @@ def _build_ipc_payload(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] 
         if not _is_strict_int(timeout) or not (1 <= timeout <= 600):
             return None, "timeout must be an integer between 1 and 600"
         return {"action": "wait", "taskId": task_id, "timeout": timeout}, None
+
+    if name == "role_hub_ticket_create":
+        project = args.get("project")
+        title = args.get("title")
+        ticket_type = args.get("type", "feature")
+        idem_key = args.get("idempotency_key")
+        summary = args.get("summary", "")
+        if not _is_nonempty_str(project) or not _is_nonempty_str(title) or not _is_nonempty_str(idem_key):
+            return None, "project, title, and idempotency_key must be non-empty strings"
+        if ticket_type not in ("feature", "bug", "chore"):
+            return None, "type must be one of ('feature', 'bug', 'chore')"
+        if not isinstance(summary, str):
+            return None, "summary must be a string"
+        list_fields = ("in_scope", "out_of_scope", "acceptance", "related_refs", "extra_labels")
+        for lf in list_fields:
+            val = args.get(lf, [])
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                return None, f"{lf} must be a list of strings"
+        from role_hub.core.tickets import validate_desktop_extra_labels
+
+        cleaned_extra = [x.strip() for x in args.get("extra_labels", []) if x.strip()]
+        label_err = validate_desktop_extra_labels(cleaned_extra)
+        if label_err is not None:
+            return None, label_err
+        return {
+            "action": "ticket_create",
+            "project": project,
+            "title": title,
+            "type": ticket_type,
+            "summary": summary,
+            "inScope": args.get("in_scope", []),
+            "outOfScope": args.get("out_of_scope", []),
+            "acceptance": args.get("acceptance", []),
+            "relatedRefs": args.get("related_refs", []),
+            "extraLabels": args.get("extra_labels", []),
+            "idempotencyKey": idem_key,
+        }, None
+
+    if name == "role_hub_tickets":
+        project = args.get("project")
+        state = args.get("state", "all")
+        limit = args.get("limit", 15)
+        query = args.get("query", "")
+        if project is not None and not _is_nonempty_str(project):
+            return None, "project must be a non-empty string"
+        if state not in ("open", "closed", "all"):
+            return None, "state must be one of ('open', 'closed', 'all')"
+        if not _is_strict_int(limit) or not (1 <= limit <= 50):
+            return None, "limit must be an integer between 1 and 50"
+        if not isinstance(query, str):
+            return None, "query must be a string"
+        return {"action": "tickets", "project": project, "state": state, "limit": limit, "query": query}, None
 
     return None, f"unknown tool: {name}"
 
