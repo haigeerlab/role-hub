@@ -476,13 +476,10 @@ class RoleHubDispatcher:
             return ok_envelope({"action": "ignore", "reason": route.reason}).to_dict()
 
         if route.action == "mention" and not proj.enables_role(route.target_role or ""):
-            self.store.enqueue_task_and_advance_tg_cursor(
-                bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
-                request_hash=req_hash, task_spec=None,
+            return self._reject_release_update(
+                proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+                "role disabled for project", "当前项目采用发布关单流程，请使用产品、开发或架构师。",
             )
-            self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-            self._enqueue_tg_alert(proj, "当前项目采用发布关单流程，请使用产品、开发或架构师。", thread_id=thread_id)
-            return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "role disabled for project").to_dict()
 
         # Commands execute immediately (0 Token) with strict idempotency replay guard
         if route.action == "command":
@@ -556,22 +553,16 @@ class RoleHubDispatcher:
             if target_role in {"developer", "dev-feature", "dev-hotfix"}:
                 target_role = "dev-hotfix"
                 if issue_id <= 0:
-                    self.store.enqueue_task_and_advance_tg_cursor(
-                        bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
-                        request_hash=req_hash, task_spec=None,
+                    return self._reject_release_update(
+                        proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+                        "development requires open issue", "请指定有效工单 #ID 或使用开始开发按钮。",
                     )
-                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-                    self._enqueue_tg_alert(proj, "请指定有效工单 #ID 或使用开始开发按钮。", thread_id=thread_id)
-                    return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "development requires open issue").to_dict()
 
         if issue_control.blocked(self, proj, issue_id):
-            self.store.enqueue_task_and_advance_tg_cursor(
-                bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
-                request_hash=req_hash, task_spec=None,
+            return self._reject_release_update(
+                proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_LOCK_BUSY,
+                "issue is paused or closed", f"工单 #{issue_id} 已暂停或关闭。",
             )
-            self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-            self._enqueue_tg_alert(proj, f"工单 #{issue_id} 已暂停或关闭。", thread_id=thread_id)
-            return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue is paused or closed").to_dict()
 
         # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
         if self.is_project_paused(proj.project_id):
@@ -650,6 +641,22 @@ class RoleHubDispatcher:
                 "lane": route.lane,
             }
         ).to_dict()
+
+    def _reject_release_update(
+        self, proj: ProjectConfig, parsed: dict[str, Any], idem_key: str, req_hash: str,
+        thread_id: int | None, code: ErrorCode, reason: str, notice: str,
+    ) -> dict[str, Any]:
+        claim = self.store.enqueue_task_and_advance_tg_cursor(
+            bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key, request_hash=req_hash, task_spec=None,
+        )
+        if claim["action"] == "CONFLICT":
+            return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "idempotency conflict").to_dict()
+        if claim["action"] != "PROCEED":
+            return claim.get("response") or ok_envelope({"action": claim["action"]}).to_dict()
+        response = error_envelope(code, reason).to_dict()
+        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=response)
+        self._enqueue_tg_alert(proj, notice, thread_id=thread_id)
+        return response
 
     async def _answer_cb_safe(self, callback_id: str, text: str, *, show_alert: bool = False) -> None:
         try:
@@ -1174,18 +1181,18 @@ class RoleHubDispatcher:
         try:
             if not proj.enables_role(role_id):
                 self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                if kwargs.get("idem_key"):
+                    self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
                 return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
             if proj.release_flow and role_id in {"developer", "dev-feature", "dev-hotfix"}:
                 if issue_id <= 0:
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                    if kwargs.get("idem_key"):
+                        self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 role_id = "dev-hotfix"
             return await self._execute_task(proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs)
         finally:
-            if kwargs.get("idem_key") and proj.release_flow:
-                task = self.store.get_task(task_id)
-                if task and task["status"] == TaskStatus.BLOCKED.value:
-                    self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
             self._issue_stop_events.pop(task_id, None)
             self._get_task_event(task_id).set()
 
@@ -1236,6 +1243,8 @@ class RoleHubDispatcher:
                 return {"ok": False, "cancelled": True}
             if not self.store.try_mark_task_running(task_id):
                 self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_LOCK_BUSY)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
                 evt.set()
                 return {"ok": False, "error_code": ErrorCode.ERR_LOCK_BUSY.value}
 
@@ -1260,8 +1269,10 @@ class RoleHubDispatcher:
             if proj.release_flow and role_id == "dev-hotfix" and effective_mode != "plan":
                 try:
                     workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
-                except (RuntimeError, ValueError, OSError):
+                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
                     self._enqueue_tg_alert(proj, f"#{issue_id} 无法创建或恢复独立工作树", thread_id=reply_thread_id)
                     return {"ok": False, "error_code": ErrorCode.ERR_WORKTREE_CONFLICT.value}
             constraints_file = workdir / "CONSTRAINTS.md"

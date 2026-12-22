@@ -152,3 +152,23 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await issue_control.cleanup_issue_worktrees(d, proj, 1, discard=True))
                 self.assertEqual(cleanup.call_args.kwargs["expected_head"], "b" * 40)
             self.assertFalse(store.list_active_worktrees("plugin", 1))
+
+    async def test_retryable_role_failure_keeps_idempotency_retryable(self) -> None:
+        from role_hub.core.models import IdemState
+        from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            tid = store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="architect",
+                                    mode="tg", payload={"text": "fixture"})
+            store.claim_idempotency_key("retry-test", "payload-hash")
+            async def execute(*args, **kwargs):
+                store.complete_task(tid, TaskStatus.BLOCKED)
+                store.complete_idempotency_key("retry-test", IdemState.FAILED_RETRYABLE)
+                return {"ok": False}
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _get_task_event=Mock(return_value=asyncio.Event()),
+                                _execute_task=execute)
+            await RoleHubDispatcher.execute_task(d, proj, tid, "architect", 1, "fixture", idem_key="retry-test")
+            self.assertEqual(store.claim_idempotency_key("retry-test", "payload-hash")["action"], "PROCEED")

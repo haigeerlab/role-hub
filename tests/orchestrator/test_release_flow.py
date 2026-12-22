@@ -57,7 +57,9 @@ class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
         self.github.aincludes_commit.return_value = False
         self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
         self.github.aincludes_commit.return_value = True
-        self.github.alist_open_prs_with_status.return_value = [{"baseRefName": "main", "body": "Refs #1"}]
+        self.github.alist_open_prs_with_status.return_value = [
+            {"baseRefName": "main", "isCrossRepository": False, "body": "Refs #1"},
+        ]
         self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
         self.github.alist_open_prs_with_status.return_value = []
         set_control_state(self.d, self.proj, 1, {"state": "paused"})
@@ -84,8 +86,8 @@ class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
 
     async def test_crlf_reference_and_unrelated_ci_do_not_stick_release_pending(self) -> None:
         self.pr["body"] = "Summary\r\n\r\nRefs #1\r\n"
-        result, _ = await release_flow.close_released_issues(self.d, self.proj, self.release)
-        self.assertEqual(result, [(1, "fixture")])
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release),
+                         ([(1, "fixture")], False))
 
     async def test_closed_issue_or_unreleased_merge_does_not_trigger_retry(self) -> None:
         self.pr["statusCheckRollup"] = []
@@ -130,6 +132,24 @@ class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
         self.github.aget_issue.side_effect = lambda repo, num: {"state": "CLOSED" if num == 2 else "OPEN"}
         await release_flow.close_completed_mothers(self.d, self.proj)
         self.assertFalse(self.store.has_issue_closure("plugin", 1))
+        self.github.alist_merged_prs.return_value.append({**self.pr, "number": 8, "isCrossRepository": True})
         self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
         await release_flow.close_completed_mothers(self.d, self.proj)
         self.assertEqual(self.store.get_issue_close_reason("plugin", 1), "released")
+
+    async def test_multi_pr_requires_every_local_merge_and_ci_to_be_included(self) -> None:
+        second = {**self.pr, "number": 8, "mergeCommit": {"oid": "d" * 40}}
+        self.github.alist_merged_prs.return_value = [self.pr, second]
+        self.github.aincludes_commit.side_effect = lambda repo, sha, target: sha != "d" * 40
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+        self.github.aincludes_commit.side_effect = None
+        second["statusCheckRollup"] = [{"status": "COMPLETED", "conclusion": "FAILURE"}]
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+        second["statusCheckRollup"] = [{"status": "IN_PROGRESS", "conclusion": ""}]
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], True))
+        second["statusCheckRollup"] = self.pr["statusCheckRollup"]
+        self.github.alist_open_prs_with_status.return_value = [
+            {"baseRefName": "main", "isCrossRepository": True, "body": "Refs #1"},
+        ]
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release),
+                         ([(1, "fixture")], False))

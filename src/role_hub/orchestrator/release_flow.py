@@ -18,6 +18,10 @@ def _references(pr: dict[str, Any]) -> set[int]:
             if (match := _REFERENCE.fullmatch(line))}
 
 
+def _local_target(pr: dict[str, Any], proj: Any) -> bool:
+    return pr.get("baseRefName") == proj.staging_branch and pr.get("isCrossRepository") is False
+
+
 async def close_released_issues(
     dispatcher: Any, proj: Any, release: dict[str, Any],
 ) -> tuple[list[tuple[int, str]], bool]:
@@ -31,13 +35,11 @@ async def close_released_issues(
     open_prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
     pending_refs: set[int] = set()
     for pr in open_prs:
-        if pr.get("baseRefName") == proj.staging_branch:
+        if _local_target(pr, proj):
             pending_refs.update(_references(pr))
     candidates: dict[int, list[dict[str, Any]]] = {}
     for pr in prs:
-        if pr.get("state") != "MERGED" or pr.get("baseRefName") != proj.staging_branch:
-            continue
-        if pr.get("isCrossRepository") is not False:
+        if pr.get("state") != "MERGED" or not _local_target(pr, proj):
             continue
         for num in _references(pr):
             if (dispatcher.store.get_issue_creation_notice(proj.project_id, num)
@@ -122,10 +124,11 @@ async def close_completed_mothers(dispatcher: Any, proj: Any) -> None:
             continue
         # Check the mother's own PRs as well as its children: a mother can contain implementation work.
         open_prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
-        if any(num in _references(pr) and pr.get("baseRefName") == proj.staging_branch for pr in open_prs):
+        if any(num in _references(pr) and _local_target(pr, proj) for pr in open_prs):
             continue
         merged = await dispatcher.github.alist_merged_prs(proj.repo)
-        related = [pr for pr in merged if num in _references(pr) and pr.get("baseRefName") == proj.staging_branch]
+        related = [pr for pr in merged if num in _references(pr) and _local_target(pr, proj)
+                   and pr.get("state") == "MERGED"]
         evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"mother_release:{num}") or {}
         if related and sorted(int(pr["number"]) for pr in related) != evidence.get("prs"):
             continue

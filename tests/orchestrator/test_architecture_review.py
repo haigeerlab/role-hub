@@ -48,7 +48,8 @@ class TestArchitectureReview(unittest.TestCase):
         dispatcher = SimpleNamespace(store=store)
         raw = {"number": 1, "baseRefOid": base, "headRefOid": head, "baseRefName": "main", "isCrossRepository": False}
         self.assertTrue(approval_review_passed(dispatcher, proj, raw))
-        for change in ({"baseRefOid": "c" * 40}, {"headRefOid": "c" * 40}, {"baseRefName": "dev"}):
+        for change in ({"baseRefOid": "c" * 40}, {"headRefOid": "c" * 40}, {"baseRefName": "dev"},
+                       {"isCrossRepository": True}, {"isCrossRepository": None}):
             self.assertFalse(approval_review_passed(dispatcher, proj, {**raw, **change}))
         store.get_poll_watermark.return_value = {**evidence, "state": "blocked"}
         self.assertFalse(approval_review_passed(dispatcher, proj, raw))
@@ -89,12 +90,15 @@ class TestArchitectureReviewIntegration(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*d._background_tasks)
             self.assertEqual(review.call_count, 1)
             architecture_review.request_review(d, proj, raw)
+            self.assertFalse(d._background_tasks)
             self.assertEqual(review.call_count, 1)
             evidence = store.get_poll_watermark("plugin", "pr_arch_review:1")
             store.set_poll_watermark("plugin", "pr_arch_review:1", {**evidence, "reviewed_at": 0})
             architecture_review.request_review(d, proj, raw)
             await asyncio.gather(*d._background_tasks)
             self.assertEqual(review.call_count, 2)
+            evidence = store.get_poll_watermark("plugin", "pr_arch_review:1")
+            store.set_poll_watermark("plugin", "pr_arch_review:1", {**evidence, "reviewed_at": 0})
             architecture_review.request_review(d, proj, raw)
             self.assertFalse(d._background_tasks)
             architecture_review.request_review(d, proj, {**raw, "number": 2, "isCrossRepository": True})

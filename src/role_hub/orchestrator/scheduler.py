@@ -165,11 +165,13 @@ class RoleHubScheduler:
 
         seen_list = [str(t) for t in wm.get("seen_tags", [])]
         seen_set = set(seen_list)
-        pending_tags = dict(wm.get("pending_tags") or {}) if isinstance(wm.get("pending_tags"), dict) else {
-            tag: 0 for tag in wm.get("pending_tags", [])
+        now = int(time.time())
+        raw_pending = wm.get("pending_tags") or {}
+        pending_tags = {
+            tag: value if isinstance(value, dict) else {"first": now, "retry_at": int(value), "failures": 0}
+            for tag, value in (raw_pending.items() if isinstance(raw_pending, dict) else ((t, 0) for t in raw_pending))
         }
         announced: list[str] = []
-        now = int(time.time())
         existing_pending = set(pending_tags)
         for rel in published:
             tag = str(rel["tagName"])
@@ -190,7 +192,7 @@ class RoleHubScheduler:
                 except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
                     retry = True
                 if retry:
-                    pending_tags[tag] = now + 300
+                    pending_tags[tag] = {"first": now, "retry_at": now + 300, "failures": 0}
             for num in issue_nums:
                 title = ""
                 try:
@@ -242,22 +244,28 @@ class RoleHubScheduler:
                 proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
             )
         if proj.release_flow:
-            # Keep a bounded recent retry queue; each tag is isolated and cooled down.
-            pending_tags = dict(sorted(pending_tags.items(), key=lambda pair: pair[1], reverse=True)[:5])
+            # Process eligible historical retries independently, then retain the newest bounded queue.
             for tag in existing_pending & pending_tags.keys():
-                if pending_tags[tag] > now:
+                entry = pending_tags[tag]
+                if entry["first"] + 7 * 86400 < now or entry["failures"] >= 3:
+                    pending_tags.pop(tag, None)
+                    continue
+                if entry["retry_at"] > now:
                     continue
                 try:
                     pending_rel = next((r for r in published if r["tagName"] == tag), None)
                     if pending_rel is None:
                         pending_rel = await self._dispatcher.github.aget_release(proj.repo, tag)
                     _, retry = await release_flow.close_released_issues(self._dispatcher, proj, pending_rel)
+                    entry["failures"] = 0
                 except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
                     retry = True
-                if retry:
-                    pending_tags[tag] = now + 300
+                    entry["failures"] += 1
+                if retry and entry["failures"] < 3:
+                    entry["retry_at"] = now + 300
                 else:
                     pending_tags.pop(tag, None)
+            pending_tags = dict(sorted(pending_tags.items(), key=lambda pair: pair[1]["first"], reverse=True)[:5])
             self._dispatcher.store.set_poll_watermark(
                 proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
             )

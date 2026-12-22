@@ -46,6 +46,8 @@ async def cancel_intake_or_issue(
         )
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue already closed for another reason").to_dict()
     if proj.release_flow and not controls_verified:
+        if close_reason == CloseReason.CANCELLED.value:
+            return ok_envelope({"action": "already_cancelled", "issue": issue_id}).to_dict()
         from role_hub.orchestrator.issue_control import control_buttons
         dispatcher._enqueue_tg_alert(
             proj, f"请使用工单 #{issue_id} 的取消按钮确认清理。", thread_id=thread_id,
