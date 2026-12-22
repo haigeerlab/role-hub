@@ -101,6 +101,7 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(gh.get_release("haigeerlab/demo", "v1.0.0"), {})
         self.assertEqual(gh.list_open_prs_with_status("haigeerlab/demo", limit=5), [])
         self.assertEqual(captured[0][:4], ["gh", "release", "list", "--repo"])
+        self.assertEqual(captured[0][-1], "tagName,name,isDraft,isPrerelease,publishedAt")
         self.assertEqual(captured[1][:4], ["gh", "release", "view", "v1.0.0"])
         self.assertEqual(captured[2][:4], ["gh", "pr", "list", "--repo"])
 

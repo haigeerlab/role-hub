@@ -101,7 +101,7 @@ class GitHubAdapter:
                 "--limit",
                 str(limit),
                 "--json",
-                "tagName,name,isDraft,isPrerelease,publishedAt,url",
+                "tagName,name,isDraft,isPrerelease,publishedAt",
             ]
         )
         data = json.loads(proc.stdout)
