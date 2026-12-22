@@ -13,11 +13,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from role_hub.adapters import tg_media
 from role_hub.core.models import ROLE_DISPLAY_NAMES
 from role_hub.core.parsers import redact_secrets
 
 HttpPostFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
 HttpGetFn = Callable[[str, float, int], bytes]
+HttpPostRawFn = tg_media.HttpPostRawFn
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
@@ -72,12 +74,16 @@ class TelegramAdapter:
         role_tokens: dict[str, str] | None = None,
         http_post: HttpPostFn | None = None,
         http_get: HttpGetFn | None = None,
+        http_post_raw: HttpPostRawFn | None = None,
         api_base: str = "https://api.telegram.org",
     ) -> None:
         self._bot_token = bot_token
         self._role_tokens = dict(role_tokens or {})
         self._http_post = http_post or _default_http_post
         self._http_get = http_get or _default_http_get
+        self._http_post_raw = http_post_raw or (
+            lambda u, b, ct, to: tg_media.default_http_post_raw(u, b, ct, to, _build_ssl_context())
+        )
         self._api_base = api_base.rstrip("/")
 
     def _secrets(self) -> tuple[str, ...]:
@@ -407,3 +413,41 @@ class TelegramAdapter:
         self, file_id: str, dest_dir: Path, *, max_bytes: int = 10 * 1024 * 1024
     ) -> Path:
         return await asyncio.to_thread(self.download_file, file_id, dest_dir, max_bytes=max_bytes)
+
+    def set_my_commands(self, commands: list[dict[str, str]] | tuple[dict[str, str], ...]) -> bool:
+        return bool(self._call_api("setMyCommands", {"commands": list(commands)}, timeout=10.0).get("result", True))
+
+    async def aset_my_commands(self, commands: list[dict[str, str]] | tuple[dict[str, str], ...]) -> bool:
+        return await asyncio.to_thread(self.set_my_commands, commands)
+
+    def send_photo(self, chat_id: int, photo_path: str | Path, allowed_root: str | Path, **kw: Any) -> dict[str, Any]:
+        return tg_media.send_photo_file(
+            self._api_base, self._bot_token, chat_id, photo_path, allowed_root,
+            http_post_raw=self._http_post_raw, secrets=self._secrets(), **kw,
+        )
+
+    async def asend_photo(
+        self, chat_id: int, photo_path: str | Path, allowed_root: str | Path, **kw: Any
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.send_photo, chat_id, photo_path, allowed_root, **kw)
+
+    def send_media_group(
+        self,
+        chat_id: int,
+        photo_paths: list[str | Path] | tuple[str | Path, ...],
+        allowed_root: str | Path,
+        **kw: Any,
+    ) -> list[dict[str, Any]]:
+        return tg_media.send_media_group_files(
+            self._api_base, self._bot_token, chat_id, photo_paths, allowed_root,
+            http_post_raw=self._http_post_raw, secrets=self._secrets(), **kw,
+        )
+
+    async def asend_media_group(
+        self,
+        chat_id: int,
+        photo_paths: list[str | Path] | tuple[str | Path, ...],
+        allowed_root: str | Path,
+        **kw: Any,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.send_media_group, chat_id, photo_paths, allowed_root, **kw)
