@@ -22,6 +22,11 @@ def _local_target(pr: dict[str, Any], proj: Any) -> bool:
     return pr.get("baseRefName") == proj.staging_branch and pr.get("isCrossRepository") is False
 
 
+def _possibly_local_target(pr: dict[str, Any], proj: Any) -> bool:
+    # Missing metadata cannot establish that an associated PR is unrelated.
+    return pr.get("baseRefName") in {None, "", proj.staging_branch} and pr.get("isCrossRepository") is not True
+
+
 async def close_released_issues(
     dispatcher: Any, proj: Any, release: dict[str, Any],
 ) -> tuple[list[tuple[int, str]], bool]:
@@ -35,11 +40,14 @@ async def close_released_issues(
     open_prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
     pending_refs: set[int] = set()
     for pr in open_prs:
-        if _local_target(pr, proj):
+        if _possibly_local_target(pr, proj):
             pending_refs.update(_references(pr))
     candidates: dict[int, list[dict[str, Any]]] = {}
     for pr in prs:
+        if not _possibly_local_target(pr, proj):
+            continue
         if pr.get("state") != "MERGED" or not _local_target(pr, proj):
+            pending_refs.update(_references(pr))
             continue
         for num in _references(pr):
             if (dispatcher.store.get_issue_creation_notice(proj.project_id, num)
@@ -124,9 +132,12 @@ async def close_completed_mothers(dispatcher: Any, proj: Any) -> None:
             continue
         # Check the mother's own PRs as well as its children: a mother can contain implementation work.
         open_prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
-        if any(num in _references(pr) and _local_target(pr, proj) for pr in open_prs):
+        if any(num in _references(pr) and _possibly_local_target(pr, proj) for pr in open_prs):
             continue
         merged = await dispatcher.github.alist_merged_prs(proj.repo)
+        if any(num in _references(pr) and _possibly_local_target(pr, proj)
+               and (pr.get("state") != "MERGED" or not _local_target(pr, proj)) for pr in merged):
+            continue
         related = [pr for pr in merged if num in _references(pr) and _local_target(pr, proj)
                    and pr.get("state") == "MERGED"]
         evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"mother_release:{num}") or {}

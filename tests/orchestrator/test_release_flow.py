@@ -153,3 +153,27 @@ class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release),
                          ([(1, "fixture")], False))
+
+    async def test_missing_open_pr_metadata_fails_closed(self) -> None:
+        self.github.alist_open_prs_with_status.return_value = [{"baseRefName": "main", "body": "Refs #1"}]
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], False))
+        self.assertFalse(self.store.has_issue_closure("plugin", 1))
+
+    async def test_pending_queue_expires_and_keeps_newest_five(self) -> None:
+        from unittest.mock import Mock, patch
+
+        from role_hub.orchestrator.scheduler import RoleHubScheduler
+
+        self.github.alist_issues = AsyncMock(return_value=[])
+        self.github.alist_releases = AsyncMock(return_value=[])
+        self.github.aget_release = AsyncMock(side_effect=RuntimeError("missing tag"))
+        self.d._enqueue_tg_alert = Mock()
+        now = 10 * 86400
+        pending = {f"v{i}": {"first": now - 100 + i, "retry_at": now + 300, "failures": 0} for i in range(6)}
+        pending["expired"] = {"first": 0, "retry_at": 0, "failures": 0}
+        pending["failed"] = {"first": now - 101, "retry_at": 0, "failures": 2}
+        self.store.set_poll_watermark("plugin", "release", {"seen_tags": [], "pending_tags": pending})
+        with patch("role_hub.orchestrator.scheduler.time.time", return_value=now):
+            await RoleHubScheduler(self.d, Mock()).tick_release_poll(self.proj)
+        result = self.store.get_poll_watermark("plugin", "release")["pending_tags"]
+        self.assertEqual(set(result), {"v1", "v2", "v3", "v4", "v5"})

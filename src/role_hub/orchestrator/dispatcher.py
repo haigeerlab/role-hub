@@ -476,8 +476,8 @@ class RoleHubDispatcher:
             return ok_envelope({"action": "ignore", "reason": route.reason}).to_dict()
 
         if route.action == "mention" and not proj.enables_role(route.target_role or ""):
-            return self._reject_release_update(
-                proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+            return issue_control.reject_release_update(
+                self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
                 "role disabled for project", "当前项目采用发布关单流程，请使用产品、开发或架构师。",
             )
 
@@ -553,14 +553,14 @@ class RoleHubDispatcher:
             if target_role in {"developer", "dev-feature", "dev-hotfix"}:
                 target_role = "dev-hotfix"
                 if issue_id <= 0:
-                    return self._reject_release_update(
-                        proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+                    return issue_control.reject_release_update(
+                        self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
                         "development requires open issue", "请指定有效工单 #ID 或使用开始开发按钮。",
                     )
 
         if issue_control.blocked(self, proj, issue_id):
-            return self._reject_release_update(
-                proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_LOCK_BUSY,
+            return issue_control.reject_release_update(
+                self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_LOCK_BUSY,
                 "issue is paused or closed", f"工单 #{issue_id} 已暂停或关闭。",
             )
 
@@ -641,22 +641,6 @@ class RoleHubDispatcher:
                 "lane": route.lane,
             }
         ).to_dict()
-
-    def _reject_release_update(
-        self, proj: ProjectConfig, parsed: dict[str, Any], idem_key: str, req_hash: str,
-        thread_id: int | None, code: ErrorCode, reason: str, notice: str,
-    ) -> dict[str, Any]:
-        claim = self.store.enqueue_task_and_advance_tg_cursor(
-            bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key, request_hash=req_hash, task_spec=None,
-        )
-        if claim["action"] == "CONFLICT":
-            return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "idempotency conflict").to_dict()
-        if claim["action"] != "PROCEED":
-            return claim.get("response") or ok_envelope({"action": claim["action"]}).to_dict()
-        response = error_envelope(code, reason).to_dict()
-        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=response)
-        self._enqueue_tg_alert(proj, notice, thread_id=thread_id)
-        return response
 
     async def _answer_cb_safe(self, callback_id: str, text: str, *, show_alert: bool = False) -> None:
         try:

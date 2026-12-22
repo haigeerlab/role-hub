@@ -17,7 +17,7 @@ from role_hub.adapters.git_worktree import (
     remove_managed_worktree,
     verify_safe_delete_target,
 )
-from role_hub.core.models import ErrorCode, TaskStatus, error_envelope, ok_envelope
+from role_hub.core.models import ErrorCode, IdemState, TaskStatus, error_envelope, ok_envelope
 
 
 def control_state(dispatcher: Any, proj: Any, issue_id: int) -> dict[str, Any]:
@@ -288,3 +288,24 @@ async def _handle_issue_control(
         return result
     await dispatcher._answer_cb_safe(callback_id, "工单状态已变化，请使用当前按钮", show_alert=True)
     return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue control state changed").to_dict()
+
+
+def reject_release_update(
+    self: Any, proj: Any, parsed: dict[str, Any], idem_key: str, req_hash: str,
+    thread_id: int | None, code: ErrorCode, reason: str, notice: str,
+) -> dict[str, Any]:
+    claim = self.store.enqueue_task_and_advance_tg_cursor(
+        bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key, request_hash=req_hash, task_spec=None,
+    )
+    if claim["action"] == "CONFLICT":
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "idempotency conflict").to_dict()
+    if claim["action"] == "FAILED_TERMINAL":
+        return claim.get("response") or error_envelope(
+            ErrorCode.ERR_CONTRACT_INVALID, "previous request failed terminally",
+        ).to_dict()
+    if claim["action"] != "PROCEED":
+        return claim.get("response") or ok_envelope({"action": claim["action"]}).to_dict()
+    response = error_envelope(code, reason).to_dict()
+    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=response)
+    self._enqueue_tg_alert(proj, notice, thread_id=thread_id)
+    return response

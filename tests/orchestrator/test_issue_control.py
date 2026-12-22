@@ -172,3 +172,35 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
                                 _execute_task=execute)
             await RoleHubDispatcher.execute_task(d, proj, tid, "architect", 1, "fixture", idem_key="retry-test")
             self.assertEqual(store.claim_idempotency_key("retry-test", "payload-hash")["action"], "PROCEED")
+
+    def test_remote_branch_cleanup_requires_original_lease(self) -> None:
+        from role_hub.adapters.git_worktree import discard_remote_issue_branch, remote_issue_branch_head
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            remote = Path(temp) / "origin.git"
+            repo.mkdir()
+            remote.mkdir()
+            def git(path: Path, *args: str) -> str:
+                return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True,
+                                      check=True).stdout.strip()
+            git(repo, "init", "-b", "main")
+            git(remote, "init", "--bare")
+            git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "init")
+            git(repo, "remote", "add", "origin", str(remote))
+            branch = "rolehub/issue-4"
+            git(repo, "branch", branch)
+            git(repo, "push", "origin", branch)
+            old = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(remote_issue_branch_head(repo, branch, old), old)
+            git(repo, "switch", branch)
+            git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "new")
+            new = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", "origin", branch)
+            self.assertFalse(discard_remote_issue_branch(repo, branch, new, old))
+            self.assertEqual(remote_issue_branch_head(repo, branch, new), new)
+            self.assertTrue(discard_remote_issue_branch(repo, branch, new, new))
+            self.assertEqual(remote_issue_branch_head(repo, branch, new), "")
+            self.assertEqual(git(repo, "rev-parse", "main"), old)
