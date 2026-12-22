@@ -399,9 +399,10 @@ class IntakeController:
     async def confirm_and_create_issues(
         self, req_key: str, *, chat_id: int, msg_id: int, callback_id: str, from_id: int
     ) -> dict[str, Any]:
-        return await intake_issues.confirm_and_create_issues(
-            self._d, req_key, chat_id=chat_id, msg_id=msg_id, callback_id=callback_id, from_id=from_id
-        )
+        async with self._d.issue_creation_lock:
+            return await intake_issues.confirm_and_create_issues(
+                self._d, req_key, chat_id=chat_id, msg_id=msg_id, callback_id=callback_id, from_id=from_id
+            )
 
     async def handle_intake_callback(
         self,

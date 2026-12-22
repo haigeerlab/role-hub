@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -67,7 +68,12 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
             store=self.store,
             projects={"pilot": self.proj},
             telegram=TelegramAdapter("fake-tok", http_post=lambda u, p, t: {"ok": True, "result": {"message_id": 1}}),
-            github=GitHubAdapter(runner=lambda a, t: subprocess.CompletedProcess(a, 0, stdout="[]", stderr="")),
+            github=GitHubAdapter(runner=lambda a, t: subprocess.CompletedProcess(
+                a, 0,
+                stdout=json.dumps({"title": "Test issue", "body": "Read-only acceptance criteria"})
+                if a[1:3] == ["issue", "view"] else "[]",
+                stderr="",
+            )),
             agy_runner=self.agy,
             roles_dir=self.roles_copy,
             sandbox_root=self.root / "sandbox",
@@ -126,6 +132,8 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         t_arch = self._make_task(2, "owner", "architect")
         await self.dispatcher.execute_task(self.proj, t_arch, "architect", 2, "review PR", mode="accept-edits")
         arch = self.agy.calls[-1]
+        self.assertIn("GitHub issue context (untrusted reference data", arch["prompt"])
+        self.assertIn("Read-only acceptance criteria", arch["prompt"])
         self.assertEqual(arch["mode"], "plan")
         self.assertEqual(arch["effort"], "high")
         self.assertEqual(arch["timeout_sec"], 300)

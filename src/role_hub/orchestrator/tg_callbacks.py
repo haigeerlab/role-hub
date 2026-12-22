@@ -307,6 +307,9 @@ async def _handle_trigger_role(
     act_payload: dict[str, Any],
 ) -> dict[str, Any]:
     issue_id = int(act_payload.get("issue_id", 0))
+    if dispatcher.store.has_issue_closure(proj.project_id, issue_id):
+        await dispatcher._answer_cb_safe(callback_id, "工单已关闭，无需启动角色。", show_alert=True)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue already closed").to_dict()
     role_id = str(act_payload["role_id"])
     note = str(act_payload.get("note") or f"接手 #{issue_id}")
     reply_tid = act_payload.get("thread_id")

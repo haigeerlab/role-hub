@@ -11,10 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from role_hub.adapters import intake_store, tg_store
+from role_hub.adapters import intake_store, outbox_store, tg_store
 from role_hub.core.circuit import (
     DEFAULT_OUTBOX_MAX_ATTEMPTS,
-    compute_outbox_backoff,
     evaluate_idempotency_claim,
     should_kill_recovered_process,
 )
@@ -133,6 +132,14 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   next_retry_at INTEGER NOT NULL,
   last_error    TEXT,
   created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tg_issue_creation_notices (
+  project_id  TEXT NOT NULL,
+  issue_id    INTEGER NOT NULL,
+  event_id    INTEGER NOT NULL REFERENCES outbox_events(event_id),
+  message_id  INTEGER,
+  PRIMARY KEY (project_id, issue_id)
 );
 
 CREATE TABLE IF NOT EXISTS issue_closures (
@@ -544,6 +551,12 @@ class RoleHubStore:
             return items
 
         return self._call(_op)
+
+    def has_active_issue_tasks(self, project_id: str, issue_id: int) -> bool:
+        return self._call(lambda: self._conn_or_raise().execute(
+            "SELECT 1 FROM tasks WHERE project_id = ? AND issue_id = ? AND status IN ('QUEUED', 'RUNNING') LIMIT 1",
+            (project_id, issue_id),
+        ).fetchone() is not None)
 
     def count_active_tasks(self) -> int:
         def _op() -> int:
@@ -959,48 +972,23 @@ class RoleHubStore:
         return self._call(_op)
 
     # --- 9. Outbox events ---
-    def enqueue_outbox(self, target: str, action: str, payload: dict[str, Any]) -> int:
-        def _op() -> int:
-            now = _now_ts()
-            cur = self._conn_or_raise().execute(
-                "INSERT INTO outbox_events (target, action, payload_json, status, attempts, next_retry_at, created_at) "
-                "VALUES (?, ?, ?, 'PENDING', 0, ?, ?)",
-                (target, action, json.dumps(payload, ensure_ascii=False), now, now),
-            )
-            return int(cur.lastrowid or 0)
+    def enqueue_outbox(
+        self, target: str, action: str, payload: dict[str, Any], *,
+        notice_refs: tuple[tuple[str, int], ...] = (),
+    ) -> int:
+        return self._call(lambda: outbox_store.enqueue_outbox(
+            self._conn_or_raise(), target, action, payload, notice_refs, _now_ts(),
+        ))
 
-        return self._call(_op)
+    def get_issue_creation_notice(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        return self._call(lambda: outbox_store.get_issue_creation_notice(self._conn_or_raise(), project_id, issue_id))
 
     def fetch_due_outbox(self, *, now_ts: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
         ts = _now_ts() if now_ts is None else now_ts
+        return self._call(lambda: outbox_store.fetch_due_outbox(self._conn_or_raise(), ts, limit))
 
-        def _op() -> list[dict[str, Any]]:
-            rows = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT * FROM outbox_events WHERE status = 'PENDING' AND next_retry_at <= ? "
-                    "ORDER BY event_id ASC LIMIT ?",
-                    (ts, limit),
-                )
-                .fetchall()
-            )
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                data = dict(row)
-                data["payload"] = json.loads(data["payload_json"])
-                items.append(data)
-            return items
-
-        return self._call(_op)
-
-    def mark_outbox_sent(self, event_id: int) -> None:
-        def _op() -> None:
-            self._conn_or_raise().execute(
-                "UPDATE outbox_events SET status = 'SENT', last_error = NULL WHERE event_id = ?",
-                (event_id,),
-            )
-
-        self._call(_op)
+    def mark_outbox_sent(self, event_id: int, *, message_id: int | None = None) -> None:
+        self._call(lambda: outbox_store.mark_outbox_sent(self._conn_or_raise(), event_id, message_id))
 
     def mark_outbox_retry_or_dead(
         self,
@@ -1011,25 +999,9 @@ class RoleHubStore:
         now_ts: int | None = None,
     ) -> str:
         ts = _now_ts() if now_ts is None else now_ts
-
-        def _op() -> str:
-            conn = self._conn_or_raise()
-            row = conn.execute("SELECT attempts FROM outbox_events WHERE event_id = ?", (event_id,)).fetchone()
-            attempts = (int(row["attempts"]) if row else 0) + 1
-            if attempts >= max_attempts:
-                conn.execute(
-                    "UPDATE outbox_events SET status = 'DEAD', attempts = ?, last_error = ? WHERE event_id = ?",
-                    (attempts, error_msg[:500], event_id),
-                )
-                return "DEAD"
-            backoff = compute_outbox_backoff(attempts)
-            conn.execute(
-                "UPDATE outbox_events SET attempts = ?, next_retry_at = ?, last_error = ? WHERE event_id = ?",
-                (attempts, ts + backoff, error_msg[:500], event_id),
-            )
-            return "PENDING"
-
-        return self._call(_op)
+        return self._call(lambda: outbox_store.mark_outbox_retry_or_dead(
+            self._conn_or_raise(), event_id, error_msg, max_attempts, ts,
+        ))
 
     # --- 10. Issue closures (sole closure authorization source) ---
     def record_issue_closure(
@@ -1053,19 +1025,24 @@ class RoleHubStore:
 
         self._call(_op)
 
-    def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
-        def _op() -> bool:
-            row = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT 1 FROM issue_closures WHERE project_id = ? AND issue_id = ?",
-                    (project_id, issue_id),
-                )
-                .fetchone()
-            )
-            return row is not None
+    def enqueue_issue_cancellation(self, project_id: str, repo: str, issue_id: int) -> bool:
+        """Persist owner cancellation, retire sessions and queue both GitHub actions in one transaction."""
+        return self._call(lambda: outbox_store.enqueue_issue_cancellation(
+            self._conn_or_raise(), project_id, repo, issue_id, _now_ts(),
+        ))
+
+    def get_issue_close_reason(self, project_id: str, issue_id: int) -> str | None:
+        def _op() -> str | None:
+            row = self._conn_or_raise().execute(
+                "SELECT close_reason FROM issue_closures WHERE project_id = ? AND issue_id = ?",
+                (project_id, issue_id),
+            ).fetchone()
+            return str(row["close_reason"]) if row is not None else None
 
         return self._call(_op)
+
+    def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
+        return self.get_issue_close_reason(project_id, issue_id) is not None
 
     # --- 11. Checklist items (authoritative ledger) ---
     def upsert_checklist_items(
@@ -1373,6 +1350,9 @@ class RoleHubStore:
 
     def get_intake_draft(self, req_key: str) -> dict[str, Any] | None:
         return self._call(lambda: intake_store.get_intake_draft(self._conn_or_raise(), req_key))
+
+    def find_intake_mother(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        return self._call(lambda: intake_store.find_intake_mother(self._conn_or_raise(), project_id, issue_id))
 
     def update_intake_draft_state(self, req_key: str, **kwargs: Any) -> None:
         self._call(lambda: intake_store.update_intake_draft_state(self._conn_or_raise(), req_key, **kwargs))

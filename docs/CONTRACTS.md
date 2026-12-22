@@ -192,6 +192,7 @@ projects:
 > - `repo_path` / `--repo-path` 为必填的本地绝对路径（拒绝符号链接逃逸、非目录、非 Git 目录与无 `origin` 目录）；网关经 `git rev-parse --path-format=absolute --git-common-dir` 还原主仓根路径并与 `git remote get-url origin` 规范化 slug 共同比对 `projects.yaml`。
 > - `project` 为可选参数：省略时由网关根据 `repo_path` 自动推导唯一合法项目；显式传入时必须与推导结果严格一致，否则直接返回 `ERR_CONTRACT_INVALID` 拒绝。
 > - **单仓与跨仓纪律**：单仓需求必须传目标仓 `repo_path`；跨仓需求按受影响仓库各自建单（通过 GitHub Project 看板汇聚），严禁借壳建到 `role-hub`。
+> - **版本闸门**：CLI/MCP 建单前查询网关的 `ticketCreateContractVersion`；守护进程未支持当前契约时直接拒绝，升级守护进程后再试。
 > - **预览闸门**：传入 `dry_run: true` / `--dry-run` 时完整执行校验与归属解析，返回 `{dryRun: true, project, repo, title, labels, projectBoardName, tgThreadId}`，不写 GitHub Issue、不发 TG、不占用幂等键。
 
 ### 3.2 `send` 成功响应示例

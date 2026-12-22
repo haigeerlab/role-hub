@@ -4,18 +4,20 @@
 
 ## 一、模块依赖与里程碑总表
 
-| Module ID | 里程碑 | 核心职责 | 依赖 | 验收门槛 |
-| :--- | :--- | :--- | :--- | :--- |
-| `bootstrap` | M0 | 新建 `haigeerlab/role-hub` 仓，迁入 7 份 v1.2 定稿文档与 `CONSTRAINTS.md`；执行 `arch-harness init`（经纬 SLGH + `ext-python`）与 `git config core.hooksPath .githooks` | — | `arch-harness check --json` 通过；`pre-commit` 正反拦截生效 |
-| `gate0-probes` | M0 | 跑通 `G0-1`（`agy` 无头调用/订阅计费/沙箱拒访 `~/.role-hub/`/空 `GH_CONFIG_DIR`）、`G0-2`（桌面端 `wait` 唤醒与取消）、`G0-3`（TG Bot 可见性与 Actions `deploy_workflow` 字段） | `bootstrap` | 三项实证输出留痕并固化实际命令参数 |
-| `core-kernel` | M1 | L1 `src/role_hub/core/` 全部纯函数（`models` / `state_machine` / `signoff` / `routing` / `circuit` / `parsers`） | `bootstrap` | `coverage --source=src/role_hub/core --fail-under=95` 全绿且 0 I/O |
-| `sqlite-store` | M1 | `adapters/store.py` 10 表 SQLite WAL、单线程 `ThreadPoolExecutor(max_workers=1)`、幂等崩溃恢复、`signoffs` 与 `issue_closures`、`outbox_events` | `core-kernel` | 并发幂等/同键异载荷/崩溃重入/部分唯一索引测试全绿 |
-| `runtime-adapters` | M2 | `telegram`（单 Bot 轮询+游标）、`github`（`gh` 只读/受控写入）、`git_worktree`（三校验+`sandbox_root` 归属标记）、`agy_runner`（指纹回收+隔离）、`ipc_server`（Unix Socket `0600` + `peercred` + per-client 令牌）、`memos` | `sqlite-store`、`gate0-probes` | L2 适配测试与 `AB-02`–`AB-05`、`AB-08`、`AB-09` 全绿 |
-| `orchestrator-daemon` | M2 | `orchestrator/{dispatcher,regression,scheduler}`（5 道闸、60s 防抖、批次继承 `last_green_sha`、Outbox 二次验签、10s/60s 告警）+ `cli/{daemon,bridge,mcp_server,doctor}` + `/pause`·`/resume` + `launchd` plist | `runtime-adapters` | L3 并发仿真与 `AB-01`、`AB-07` 全绿；`role-hub doctor` 通过 |
-| `role-harnesses` | M3 | 静态 5 角色包 `roles/{product,designer,architect,dev-hotfix,qa}/`（`persona.md` + `contract.yaml` + `tools.yaml` + `check.py`）与正反双链路夹具 | `orchestrator-daemon` | L4 全部 `check.py` 正反夹具与 `AB-06` 全绿 |
-| `pilot-e2e` | M3 | 独立轻量 Pilot 仓（2 页 UI + `DESIGN.md` + `tokens.json` + Playwright）实机 L5 全链路冒烟 | `role-harnesses` | 跑通 `S9`–`S11` 与 PRD 6.3 全部 6 条验收标准，零事故后准入 `live-saas-fe` |
+| Module id | Responsibility | Depends on | Milestone | Status |
+| --- | --- | --- | --- | --- |
+| bootstrap | 新建 `haigeerlab/role-hub` 仓，迁入 7 份 v1.2 定稿文档与 `CONSTRAINTS.md`；执行 `arch-harness init`（经纬 SLGH + `ext-python`）与 `git config core.hooksPath .githooks`<br>验收：`arch-harness check --json` 通过；`pre-commit` 正反拦截生效 | — | M0 | done |
+| gate0-probes | 跑通 `G0-1`（`agy` 无头调用/订阅计费/沙箱拒访 `~/.role-hub/`/空 `GH_CONFIG_DIR`）、`G0-2`（桌面端 `wait` 唤醒与取消）、`G0-3`（TG Bot 可见性与 Actions `deploy_workflow` 字段）<br>验收：三项实证输出留痕并固化实际命令参数 | bootstrap | M0 | done |
+| core-kernel | L1 `src/role_hub/core/` 全部纯函数（`models` / `state_machine` / `signoff` / `routing` / `circuit` / `parsers`）<br>验收：`coverage --source=src/role_hub/core --fail-under=95` 全绿且 0 I/O | bootstrap | M1 | done |
+| sqlite-store | `adapters/store.py` 10 表 SQLite WAL、单线程 `ThreadPoolExecutor(max_workers=1)`、幂等崩溃恢复、`signoffs` 与 `issue_closures`、`outbox_events`<br>验收：并发幂等/同键异载荷/崩溃重入/部分唯一索引测试全绿 | core-kernel | M1 | done |
+| runtime-adapters | `telegram`（单 Bot 轮询+游标）、`github`（`gh` 只读/受控写入）、`git_worktree`（三校验+`sandbox_root` 归属标记）、`agy_runner`（指纹回收+隔离）、`ipc_server`（Unix Socket `0600` + `peercred` + per-client 令牌）、`memos`<br>验收：L2 适配测试与 `AB-02`–`AB-05`、`AB-08`、`AB-09` 全绿 | sqlite-store, gate0-probes | M2 | done |
+| orchestrator-daemon | `orchestrator/{dispatcher,regression,scheduler}`（5 道闸、60s 防抖、批次继承 `last_green_sha`、Outbox 二次验签、10s/60s 告警）+ `cli/{daemon,bridge,mcp_server,doctor}` + `/pause`·`/resume` + `launchd` plist<br>验收：L3 并发仿真与 `AB-01`、`AB-07` 全绿；`role-hub doctor` 通过 | runtime-adapters | M2 | done |
+| role-harnesses | 静态 5 角色包 `roles/{product,designer,architect,dev-hotfix,qa}/`（`persona.md` + `contract.yaml` + `tools.yaml` + `check.py`）与正反双链路夹具<br>验收：L4 全部 `check.py` 正反夹具与 `AB-06` 全绿 | orchestrator-daemon | M3 | done |
+| pilot-e2e | 独立轻量 Pilot 仓（2 页 UI + `DESIGN.md` + `tokens.json` + Playwright）实机 L5 全链路冒烟<br>验收：跑通 `S9`–`S11` 与 PRD 6.3 全部 6 条验收标准，零事故后准入 `live-saas-fe` | role-harnesses | M3 | done |
 
 ## 二、单向构建顺序
+
+Build order: bootstrap → gate0-probes → core-kernel → sqlite-store → runtime-adapters → orchestrator-daemon → role-harnesses → pilot-e2e
 
 ```text
 M0: bootstrap ──► gate0-probes

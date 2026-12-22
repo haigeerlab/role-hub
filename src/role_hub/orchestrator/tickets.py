@@ -177,6 +177,7 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
                 "disable_notification": True,
                 "reply_markup": markup,
             },
+            notice_refs=((proj.project_id, issue_num),),
         )
         tg_notified = True
     except Exception:

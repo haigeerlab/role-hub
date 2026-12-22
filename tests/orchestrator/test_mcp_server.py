@@ -12,7 +12,7 @@ from typing import Any
 
 from role_hub.adapters.ipc_server import BridgeIpcServer
 from role_hub.cli.mcp_server import _load_bridge_token, handle_jsonrpc_message
-from role_hub.core.models import ErrorCode, ok_envelope
+from role_hub.core.models import TICKET_CREATE_CONTRACT_VERSION, ErrorCode, ok_envelope
 
 
 class TestMcpServer(unittest.IsolatedAsyncioTestCase):
@@ -24,12 +24,16 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
         self.token_file.write_text("tok-initial", encoding="utf-8")
         os.chmod(self.token_file, 0o600)
         self.seen_requests: list[dict[str, Any]] = []
+        self.ticket_contract_version = TICKET_CREATE_CONTRACT_VERSION
 
         async def handler(req: dict[str, Any]) -> dict[str, Any]:
             self.seen_requests.append(req)
             action = req["action"]
             if action == "status":
-                return ok_envelope({"paused": False, "activeTasks": 0, "project": req.get("project")}).to_dict()
+                return ok_envelope({
+                    "paused": False, "activeTasks": 0, "project": req.get("project"),
+                    "ticketCreateContractVersion": self.ticket_contract_version,
+                }).to_dict()
             if action == "inbox":
                 return ok_envelope({"items": [], "unreadOnly": req.get("unreadOnly")}).to_dict()
             if action == "send":
@@ -188,6 +192,24 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
         )
         assert reloaded is not None
         self.assertFalse(reloaded["result"]["isError"])
+
+    async def test_ticket_create_rejects_legacy_daemon_before_write(self) -> None:
+        self.ticket_contract_version = 1
+        resp = await asyncio.to_thread(
+            self._call,
+            {"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
+                "name": "role_hub_ticket_create",
+                "arguments": {
+                    "repo_path": "/repos/pilot", "project": "pilot", "title": "Preview",
+                    "idempotency_key": "legacy-preview", "dry_run": True,
+                },
+            }},
+        )
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+        body = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(body["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+        self.assertEqual([req["action"] for req in self.seen_requests], ["status"])
 
     def test_error_codes_and_offline_socket(self) -> None:
         self.assertEqual(self._call("not-a-dict")["error"]["code"], -32600)

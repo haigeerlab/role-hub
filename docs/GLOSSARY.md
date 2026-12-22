@@ -117,7 +117,7 @@
 | `/deployed [#ID] <sha>` | `owner` | `0` | 声明测试环境已部署不可变 `deploy_sha`（省略 `<sha>` 时只允许取最近一次成功部署 Workflow Run 的 `head_sha`，禁读浮动分支 tip），触发部署批次与播报卡 |
 | `/retry` | `owner` | 视任务 | 在限流或临时网络故障后重试队列中被暂停的任务 |
 | `/fallback` | `owner` | 视任务 | 在 `ERR_QUOTA_EXCEEDED` 时授权当前队列临时降级至低耗模型继续 |
-| `/cancel #ID` | `owner` | `0` | 终止进行中的任务，打 `cancelled` 关闭 Issue 并回收对应 Worktree/分支 |
+| `/cancel #ID` | `owner` | `0` | 终止进行中的任务，打 `cancelled` 关闭 Issue 并回收对应 Worktree/分支；跨仓母单联动取消本次拆单中有权限且仍处于准备阶段、无活跃任务/Worktree/签收的子单，其他子单在回执中列明。 |
 | `/override-close #ID <理由>` | `owner` | `0` | 紧急 P0 特批关单：打 `override:closed` 并自动新建关联 `type:followup` 遗留走查单 |
 | `/pause` | `owner` | `0` | 全局紧急暂停开关，冻结新 AI 任务派发（不丢入队消息、保留 `/status` 探活） |
 | `/resume` | `owner` | `0` | 解除全局暂停，按优先级恢复队列派发 |

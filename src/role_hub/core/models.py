@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any
 
 SCHEMA_VERSION = 1
+TICKET_CREATE_CONTRACT_VERSION = 2
 
 
 class RoleId(str, Enum):

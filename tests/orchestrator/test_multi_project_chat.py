@@ -242,6 +242,10 @@ class TestMultiProjectChat(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.assertEqual(stat_res["data"]["project"], "role-hub")
+        await self.dispatcher.flush_outbox_once()
+        status_card = next(p for p in self.sent if "网关状态：" in str(p.get("text", "")))
+        self.assertEqual(status_card["message_thread_id"], 11)
+        self.assertTrue(status_card["disable_notification"])
 
         # Shared-chat outbound alerts carry [project_id] prefix and default_thread_id
         self.dispatcher._enqueue_tg_alert(self.proj_b, "测试告警")

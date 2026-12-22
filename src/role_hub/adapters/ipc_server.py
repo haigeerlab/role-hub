@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from role_hub.core.models import ErrorCode, error_envelope
+from role_hub.core.models import SCHEMA_VERSION, TICKET_CREATE_CONTRACT_VERSION, ErrorCode, error_envelope
 from role_hub.core.parsers import redact_secrets, validate_bridge_request
 
 RequestHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -171,6 +171,17 @@ def send_ipc_request(
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Synchronous Unix-socket client helper for role-hub-bridge CLI."""
+    if payload.get("action") == "ticket_create":
+        probe = send_ipc_request(
+            socket_path, client_token, {"schemaVersion": SCHEMA_VERSION, "action": "status"}, timeout=timeout
+        )
+        if not probe.get("ok"):
+            return probe
+        if (probe.get("data") or {}).get("ticketCreateContractVersion") != TICKET_CREATE_CONTRACT_VERSION:
+            return error_envelope(
+                ErrorCode.ERR_CONTRACT_INVALID,
+                "Running role-hub daemon lacks the safe ticket-create contract; restart the updated daemon.",
+            ).to_dict()
     req = dict(payload)
     req["clientToken"] = client_token
     wire = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")

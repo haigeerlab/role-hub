@@ -13,7 +13,7 @@ from role_hub.core.intake import (
     format_mother_created_html_card,
     should_open_topic_for_kind,
 )
-from role_hub.core.models import ErrorCode, error_envelope, ok_envelope
+from role_hub.core.models import ALL_TYPE_LABELS, ErrorCode, StageLabel, TypeLabel, error_envelope, ok_envelope
 from role_hub.core.notifications import NotificationTarget
 from role_hub.core.parsers import redact_secrets
 
@@ -100,7 +100,9 @@ async def confirm_and_create_issues(
     try:
         if not state.get("mother_url"):
             body = build_mother_issue_body(plan)
-            m_url = await d.github.acreate_issue(main_proj.repo, plan["title"], body, ["type:feature"])
+            m_url = await d.github.acreate_issue(
+                main_proj.repo, plan["title"], body, [TypeLabel.FEATURE.value, StageLabel.PREP.value, "needs:qa"]
+            )
             state["mother_url"] = m_url
             state["mother_number"] = parse_issue_number_from_url(m_url) or 0
             d.store.update_intake_draft_state(req_key, status="CREATING", created_state=state)
@@ -119,8 +121,14 @@ async def confirm_and_create_issues(
             ]
             if not state["sub_urls"].get(skey):
                 sbody = build_sub_issue_body(plan, st, mother_ref, dep_refs)
+                labels = [label for label in st.get("labels", ()) if not label.startswith("stage:")]
+                if not any(label in ALL_TYPE_LABELS for label in labels):
+                    labels.insert(0, TypeLabel.FEATURE.value)
+                if "needs:qa" not in labels:
+                    labels.append("needs:qa")
+                labels.append(StageLabel.PREP.value)
                 s_url = await d.github.acreate_issue(
-                    sp.repo, st["title"], sbody, st.get("labels", ()), parent=mother_url, blocked_by=dep_urls
+                    sp.repo, st["title"], sbody, labels, parent=mother_url, blocked_by=dep_urls
                 )
                 state["sub_urls"][skey] = s_url
                 state["sub_numbers"][skey] = parse_issue_number_from_url(s_url) or 0
@@ -219,6 +227,11 @@ async def confirm_and_create_issues(
         parse_mode="HTML",
         disable_web_page_preview=True,
         reply_markup=markup,
+        notice_refs=((main_proj.project_id, mother_num),) + tuple(
+            (sub_by_key[key]["project_id"], int(number))
+            for key, number in state["sub_numbers"].items() if number
+        ),
+        creation_mother=(main_proj.project_id, mother_num),
     )
     d.store.enqueue_outbox(
         "telegram",

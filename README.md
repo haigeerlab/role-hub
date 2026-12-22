@@ -43,7 +43,7 @@ pip install -e ".[dev]"
 - **共享总览与运维 Topic**：同群多项目可共享 `announce_thread_id`（总览/发版/T4 待拍板）与 `ops_thread_id`（运维告警），每张卡片首行统一带 `【project_id · 类型】`。
 - **四级推送漏斗**：
   - **P0（响铃）**：T4 待拍板、健康探活故障（按群去重 + 冷却防刷屏）、熔断/阻断故障；
-  - **P1（静默 `disable_notification`）**：发版播报（自动聚合关联 Issue）、新建单（单批 >3 条自动合并）、部署就绪、恢复通知、有待办时的每日巡检；
+  - **P1（静默 `disable_notification`）**：发版播报（自动聚合关联 Issue）、新建单（网关已入队的创建卡片持久化去重，其他新单单批 >3 条自动合并）、部署就绪、恢复通知、有待办时的每日巡检；
   - **P2（原地改卡 `editMessageText`）**：`enqueue_issue_status_card` 按哈希幂等更新单张状态卡（原消息删除时自动重建）；
   - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。

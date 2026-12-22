@@ -26,7 +26,7 @@ class _NoopAgy(AgyRunner):
     async def acheck_health(self, *, timeout_sec: float = 15.0) -> dict[str, Any]:
         return {"ok": True, "error_code": None}
 
-    async def arun_role(self, **kwargs: Any) -> dict[str, Any]:
+    async def arun_role(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return {
             "ok": True,
             "conversation_id": "conv-1",

@@ -105,6 +105,16 @@ def get_intake_draft(conn: sqlite3.Connection, req_key: str) -> dict[str, Any] |
     return _decode_draft(row)
 
 
+def find_intake_mother(conn: sqlite3.Connection, project_id: str, issue_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM tg_intake_drafts WHERE status IN ('CREATED', 'PARTIAL', 'CANCELLED') "
+        "AND json_extract(plan_json, '$.main_project') = ? "
+        "AND json_extract(created_state_json, '$.mother_number') = ?",
+        (project_id, issue_id),
+    ).fetchone()
+    return _decode_draft(row)
+
+
 def update_intake_draft_state(
     conn: sqlite3.Connection,
     req_key: str,
