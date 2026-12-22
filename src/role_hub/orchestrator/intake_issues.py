@@ -89,6 +89,10 @@ async def confirm_and_create_issues(
     state.setdefault("sub_urls", {})
     state.setdefault("sub_numbers", {})
     main_proj = d.projects[plan["main_project"]]
+    if main_proj.release_flow:
+        plan["first_handoff_roles"] = [r for r in plan.get("first_handoff_roles", []) if main_proj.enables_role(r)]
+        if not plan["first_handoff_roles"]:
+            plan["first_handoff_roles"] = ["developer"]
     tid = draft.get("thread_id")
     sub_by_key = {s["key"]: s for s in plan.get("sub_tasks", [])}
     sub_refs_for_body: list[tuple[str, str, list[str]]] = []
@@ -100,9 +104,10 @@ async def confirm_and_create_issues(
     try:
         if not state.get("mother_url"):
             body = build_mother_issue_body(plan)
-            m_url = await d.github.acreate_issue(
-                main_proj.repo, plan["title"], body, [TypeLabel.FEATURE.value, StageLabel.PREP.value, "needs:qa"]
-            )
+            labels = [TypeLabel.FEATURE.value, StageLabel.PREP.value]
+            if not main_proj.release_flow:
+                labels.append("needs:qa")
+            m_url = await d.github.acreate_issue(main_proj.repo, plan["title"], body, labels)
             state["mother_url"] = m_url
             state["mother_number"] = parse_issue_number_from_url(m_url) or 0
             d.store.update_intake_draft_state(req_key, status="CREATING", created_state=state)
@@ -124,7 +129,9 @@ async def confirm_and_create_issues(
                 labels = [label for label in st.get("labels", ()) if not label.startswith("stage:")]
                 if not any(label in ALL_TYPE_LABELS for label in labels):
                     labels.insert(0, TypeLabel.FEATURE.value)
-                if "needs:qa" not in labels:
+                if sp.release_flow:
+                    labels = [label for label in labels if label not in {"needs:qa", "ui-change"}]
+                elif "needs:qa" not in labels:
                     labels.append("needs:qa")
                 labels.append(StageLabel.PREP.value)
                 s_url = await d.github.acreate_issue(
@@ -207,6 +214,9 @@ async def confirm_and_create_issues(
             },
         )
         btn_row.append({"text": f"▶️ {_HANDOFF_BTN.get(rid, rid)}", "callback_data": f"act:{aid}"})
+    if main_proj.release_flow:
+        from role_hub.orchestrator.issue_control import control_buttons
+        btn_row.extend(control_buttons(d, main_proj, mother_num, target_tid))
     card_html, markup = format_mother_created_html_card(
         main_proj.project_id,
         mother_num,

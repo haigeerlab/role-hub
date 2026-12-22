@@ -1,0 +1,122 @@
+"""Close managed plugin issues only after proven merge, CI, and a published release."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from role_hub.core.parsers import is_valid_sha40
+from role_hub.core.pr_approvals import evaluate_ci_green
+from role_hub.orchestrator.issue_control import blocked, cleanup_issue_worktrees
+
+# A deliberate same-repository PR association, not arbitrary issue mentions in release notes.
+_REFERENCE = re.compile(r"(?im)^\s*Refs?[ \t]+#([1-9][0-9]*)[ \t]*$")
+
+
+def _references(pr: dict[str, Any]) -> set[int]:
+    return {int(n) for n in _REFERENCE.findall(str(pr.get("body") or ""))}
+
+
+async def close_released_issues(
+    dispatcher: Any, proj: Any, release: dict[str, Any],
+) -> tuple[list[tuple[int, str]], bool]:
+    if not proj.release_flow or release.get("isDraft") or release.get("isPrerelease"):
+        return [], False
+    tag = str(release.get("tagName") or "")
+    if not tag or not release.get("publishedAt"):
+        return [], False
+    release_sha = await dispatcher.github.aresolve_release_commit(proj.repo, tag)
+    prs = await dispatcher.github.alist_merged_prs(proj.repo)
+    open_prs = await dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
+    pending_refs: set[int] = set()
+    for pr in open_prs:
+        if pr.get("baseRefName") == proj.staging_branch:
+            pending_refs.update(_references(pr))
+    candidates: dict[int, list[dict[str, Any]]] = {}
+    for pr in prs:
+        if pr.get("state") != "MERGED" or pr.get("baseRefName") != proj.staging_branch:
+            continue
+        if pr.get("isCrossRepository") is not False:
+            continue
+        for num in _references(pr):
+            if (dispatcher.store.get_issue_creation_notice(proj.project_id, num)
+                    and not dispatcher.store.has_issue_closure(proj.project_id, num)):
+                candidates.setdefault(num, []).append(pr)
+
+    closed: list[tuple[int, str]] = []
+    retry = False
+    for num, related in candidates.items():
+        if num in pending_refs:
+            continue  # A subsequent release must contain the still-open work.
+        verified = True
+        for pr in related:
+            sha = str((pr.get("mergeCommit") or {}).get("oid") or "")
+            checks = tuple(pr.get("statusCheckRollup") or ())
+            if not is_valid_sha40(sha) or not evaluate_ci_green(checks)[0]:
+                verified = False
+                retry = True
+                break
+            if not await dispatcher.github.aincludes_commit(proj.repo, sha, release_sha):
+                verified = False
+                break
+        if not verified:
+            continue
+        issue = await dispatcher.github.aget_issue(proj.repo, num)
+        if str(issue.get("state") or "").upper() != "OPEN":
+            continue
+        if dispatcher.store.has_active_issue_tasks(proj.project_id, num) or blocked(dispatcher, proj, num):
+            retry = True
+            continue
+        # A cross-repository mother is reconciled independently after its children close.
+        draft = dispatcher.store.find_intake_mother(proj.project_id, num)
+        if draft and draft["plan"].get("sub_tasks"):
+            continue
+        latest = related[0]
+        if not await cleanup_issue_worktrees(
+            dispatcher, proj, num, discard=False, released_head=str(latest.get("headRefOid") or ""),
+        ):
+            retry = True
+            continue
+        pr_refs = ", ".join(f"#{int(pr['number'])}" for pr in related)
+        comment = f"已随版本 `{tag}` 发布（PR {pr_refs}，CI 通过）。"
+        if dispatcher.store.enqueue_release_closure(proj.project_id, proj.repo, num, comment):
+            closed.append((num, str(issue.get("title") or "")))
+    return closed, retry
+
+
+async def close_completed_mothers(dispatcher: Any, proj: Any) -> None:
+    """A coordination mother closes after all of its tracked children actually closed for release."""
+    if not proj.release_flow:
+        return
+    issues = await dispatcher.github.alist_issues(proj.repo, state="open", limit=50)
+    for issue in issues:
+        num = int(issue["number"])
+        if dispatcher.store.has_issue_closure(proj.project_id, num) or blocked(dispatcher, proj, num):
+            continue
+        if not dispatcher.store.get_issue_creation_notice(proj.project_id, num):
+            continue
+        if dispatcher.store.has_active_issue_tasks(proj.project_id, num):
+            continue
+        if dispatcher.store.list_active_worktrees(proj.project_id, num):
+            continue
+        draft = dispatcher.store.find_intake_mother(proj.project_id, num)
+        if not draft or draft.get("status") != "CREATED":
+            continue
+        subs = draft["plan"].get("sub_tasks") or []
+        if not subs:
+            continue
+        numbers = draft["created_state"].get("sub_numbers", {})
+        completed = True
+        for sub in subs:
+            child = dispatcher.projects.get(sub["project_id"])
+            child_id = numbers.get(sub["key"])
+            if (child is None or child.tg_chat_id != proj.tg_chat_id or not child.release_flow or not child_id
+                    or dispatcher.store.get_issue_close_reason(child.project_id, int(child_id)) != "released"):
+                completed = False
+                break
+            info = await dispatcher.github.aget_issue(child.repo, int(child_id))
+            if str(info.get("state") or "").upper() != "CLOSED":
+                completed = False
+                break
+        if completed:
+            dispatcher.store.enqueue_release_closure(proj.project_id, proj.repo, num, "关联子单均已发布并关闭。")

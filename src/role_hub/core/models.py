@@ -109,6 +109,7 @@ ALL_TYPE_LABELS = frozenset(label.value for label in TypeLabel)
 
 class CloseReason(str, Enum):
     QA_PASS = "qa_pass"
+    RELEASED = "released"
     CANCELLED = "cancelled"
     OVERRIDE_CLOSE = "override_close"
     INVALID = "invalid"

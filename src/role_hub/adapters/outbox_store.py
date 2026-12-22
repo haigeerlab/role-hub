@@ -115,12 +115,19 @@ def mark_outbox_retry_or_dead(
 
 
 def enqueue_issue_cancellation(conn: sqlite3.Connection, project_id: str, repo: str, issue_id: int, now: int) -> bool:
+    return enqueue_issue_closure(conn, project_id, repo, issue_id, CloseReason.CANCELLED, now, label="cancelled")
+
+
+def enqueue_issue_closure(
+    conn: sqlite3.Connection, project_id: str, repo: str, issue_id: int, reason: CloseReason, now: int,
+    *, label: str = "", comment: str = "",
+) -> bool:
     conn.execute("BEGIN IMMEDIATE")
     try:
         cur = conn.execute(
             "INSERT OR IGNORE INTO issue_closures (project_id, issue_id, close_reason, closed_at) "
             "VALUES (?, ?, ?, ?)",
-            (project_id, issue_id, CloseReason.CANCELLED.value, now),
+            (project_id, issue_id, reason.value, now),
         )
         if not cur.rowcount:
             conn.execute("COMMIT")
@@ -131,10 +138,13 @@ def enqueue_issue_cancellation(conn: sqlite3.Connection, project_id: str, repo: 
             (now, project_id, issue_id),
         )
         shared = {"project_id": project_id, "repo": repo, "issue_id": issue_id}
-        for action, payload in (
-            ("add_label", {**shared, "labels": ["cancelled"]}),
-            ("close_issue", {**shared, "reason": "cancelled"}),
-        ):
+        actions = []
+        if label:
+            actions.append(("add_label", {**shared, "labels": [label]}))
+        if comment:
+            actions.append(("comment", {**shared, "body": comment}))
+        actions.append(("close_issue", {**shared, "reason": reason.value}))
+        for action, payload in actions:
             conn.execute(
                 "INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
                 "next_retry_at, created_at) VALUES ('github', ?, ?, 'PENDING', 0, ?, ?)",

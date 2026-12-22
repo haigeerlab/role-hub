@@ -8,7 +8,7 @@ from typing import Any, Callable
 from role_hub.core.parsers import is_valid_sha40
 
 PR_STATUS_JSON_FIELDS = (
-    "number,title,url,state,isDraft,baseRefName,headRefOid,"
+    "number,title,body,url,state,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,"
     "autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,"
     "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup"
 )
@@ -98,3 +98,24 @@ def merge_pr(
     if delete_branch:
         args.append("--delete-branch")
     run_fn(args, timeout=30.0)
+
+
+def close_registered_branch_prs(run_fn: Callable[..., Any], repo: str, branch: str, expected_head: str) -> None:
+    """Close only open same-repository PRs for an already verified managed issue branch."""
+    if not branch.startswith("rolehub/issue-") or not is_valid_sha40(expected_head):
+        raise ValueError("invalid managed issue branch or remote head")
+    proc = run_fn(["pr", "list", "--repo", repo, "--state", "open", "--head", branch,
+                   "--limit", "50", "--json", "number,headRefName,headRefOid,isCrossRepository,state"])
+    prs = json.loads(proc.stdout)
+    if not isinstance(prs, list):
+        raise RuntimeError("invalid branch PR lookup")
+    for pr in prs:
+        if (pr.get("isCrossRepository") is not False or pr.get("headRefName") != branch
+                or pr.get("state") != "OPEN"):
+            continue
+        if pr.get("headRefOid") != expected_head:
+            raise RuntimeError("registered branch PR head changed")
+        number = pr.get("number")
+        if type(number) is not int or number <= 0:
+            raise RuntimeError("invalid PR number")
+        run_fn(["pr", "close", str(number), "--repo", repo])

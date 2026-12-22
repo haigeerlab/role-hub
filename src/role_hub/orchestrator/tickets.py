@@ -63,9 +63,11 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
     if proj is None:
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown project: {resolved_pid}").to_dict()
 
-    labels: list[str] = [f"type:{ticket['type']}", StageLabel.PREP.value, "needs:qa"]
+    labels: list[str] = [f"type:{ticket['type']}", StageLabel.PREP.value]
+    if not proj.release_flow:
+        labels.append("needs:qa")
     for extra in ticket["extra_labels"]:
-        if extra not in labels:
+        if extra not in labels and not (proj.release_flow and extra in {"needs:qa", "ui-change"}):
             labels.append(extra)
 
     board_name = str(getattr(proj, "project_board_name", "") or "").strip()
@@ -165,6 +167,10 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
             project_board_name=board_name,
             project_sync=project_sync,
         )
+        if proj.release_flow:
+            from role_hub.orchestrator.issue_control import control_buttons
+            markup = markup or {"inline_keyboard": []}
+            markup["inline_keyboard"].append(control_buttons(dispatcher, proj, issue_num, tg_thread_id, start=True))
         dispatcher.store.enqueue_outbox(
             "telegram",
             "send_message",

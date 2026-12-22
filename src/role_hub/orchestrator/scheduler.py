@@ -18,7 +18,7 @@ from role_hub.core.notifications import (
     resolve_notification_thread,
     should_emit_health_alert,
 )
-from role_hub.orchestrator import dashboards, pr_approval_poll
+from role_hub.orchestrator import dashboards, pr_approval_poll, release_flow
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 
@@ -133,7 +133,7 @@ class RoleHubScheduler:
 
     async def tick_deploy_poll(self, proj: ProjectConfig) -> dict[str, Any] | None:
         """Poll GitHub Actions deploy workflow for a new immutable headSha."""
-        if not proj.deploy_workflow.strip():
+        if proj.release_flow or not proj.deploy_workflow.strip():
             return None
         runs = await self._dispatcher.github.alist_deploy_runs(proj.repo, proj.deploy_workflow, limit=5)
         for run in runs:
@@ -148,8 +148,11 @@ class RoleHubScheduler:
         """Poll published GitHub releases and emit quiet P1 cards to the announce thread."""
         if not proj.watch_releases:
             return []
+        if proj.release_flow:
+            await release_flow.close_completed_mothers(self._dispatcher, proj)
         releases = await self._dispatcher.github.alist_releases(proj.repo, limit=5)
-        published = [r for r in releases if not r.get("isDraft") and r.get("tagName")]
+        published = [r for r in releases if not r.get("isDraft") and r.get("tagName")
+                     and (not proj.release_flow or not r.get("isPrerelease"))]
         wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "release")
         if wm is None:
             seeded = [str(r["tagName"]) for r in published][:50]
@@ -158,15 +161,27 @@ class RoleHubScheduler:
 
         seen_list = [str(t) for t in wm.get("seen_tags", [])]
         seen_set = set(seen_list)
+        pending_tags = set(wm.get("pending_tags", [])) if proj.release_flow else set()
         announced: list[str] = []
+        for tag in sorted(pending_tags):
+            pending_rel = next((r for r in published if r["tagName"] == tag), None)
+            if pending_rel is None:
+                pending_rel = await self._dispatcher.github.aget_release(proj.repo, tag)
+            _, retry = await release_flow.close_released_issues(self._dispatcher, proj, pending_rel)
+            if not retry:
+                pending_tags.discard(tag)
         for rel in published:
             tag = str(rel["tagName"])
             if tag in seen_set:
                 continue
             detail = await self._dispatcher.github.aget_release(proj.repo, tag)
             body = str(detail.get("body") or "")
-            issue_nums = extract_issue_numbers_from_text(body)[:5]
+            issue_nums = [] if proj.release_flow else extract_issue_numbers_from_text(body)[:5]
             closed_issues: list[tuple[int, str]] = []
+            if proj.release_flow:
+                closed_issues, retry = await release_flow.close_released_issues(self._dispatcher, proj, rel)
+                if retry:
+                    pending_tags.add(tag)
             for num in issue_nums:
                 title = ""
                 try:
@@ -214,7 +229,13 @@ class RoleHubScheduler:
             announced.append(tag)
             seen_list.insert(0, tag)
             seen_set.add(tag)
-            self._dispatcher.store.set_poll_watermark(proj.project_id, "release", {"seen_tags": seen_list[:50]})
+            self._dispatcher.store.set_poll_watermark(
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": sorted(pending_tags)},
+            )
+        if proj.release_flow:
+            self._dispatcher.store.set_poll_watermark(
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": sorted(pending_tags)},
+            )
 
         return announced
 
@@ -259,7 +280,7 @@ class RoleHubScheduler:
                         labels,
                         url,
                         author=author,
-                        handoff_roles=derive_next_handoff_roles(labels),
+                        handoff_roles=derive_next_handoff_roles(labels, release_flow=proj.release_flow),
                     )
                     self._dispatcher._enqueue_tg_alert(
                         proj,
@@ -338,7 +359,7 @@ class RoleHubScheduler:
             labels = {str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in iss.get("labels", [])}
             if "stage:changes-requested" in labels:
                 changes_req.append(num)
-            if "stage:in-staging" in labels:
+            if "stage:in-staging" in labels and not proj.release_flow:
                 if "ui-change" in labels and "signoff:design" not in labels:
                     design_pending.append(num)
                 if "needs:security" in labels and "signoff:security" not in labels:

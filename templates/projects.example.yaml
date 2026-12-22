@@ -76,6 +76,7 @@ projects:
   #   announce_thread_id: 1
   #   ops_thread_id: 99
   #   watch_releases: true
+  #   release_flow: true  # Plugin project: CI + release closure, no independent design/QA handoff.
   #   watch_new_issues: true
   #   pr_approvals:
   #     enabled: true

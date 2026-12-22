@@ -1,0 +1,83 @@
+"""Regression coverage for plugin release closure without a QA handoff."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from role_hub.adapters.store import RoleHubStore
+from role_hub.core.cards import derive_next_handoff_roles
+from role_hub.orchestrator import release_flow
+from role_hub.orchestrator.dispatcher import ProjectConfig
+from role_hub.orchestrator.issue_control import set_control_state
+
+
+class TestReleaseFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = RoleHubStore(Path(self.tmp.name) / "state.db")
+        self.addCleanup(self.store.close)
+        self.proj = ProjectConfig("plugin", -100, "owner/plugin", self.tmp.name, self.tmp.name, release_flow=True)
+        self.pr = {
+            "number": 7, "state": "MERGED", "baseRefName": "main", "headRefOid": "b" * 40,
+            "isCrossRepository": False, "body": "Refs #1", "mergeCommit": {"oid": "a" * 40},
+            "statusCheckRollup": [{"name": "CI", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        self.github = SimpleNamespace(
+            aresolve_release_commit=AsyncMock(return_value="c" * 40),
+            alist_merged_prs=AsyncMock(return_value=[self.pr]),
+            alist_open_prs_with_status=AsyncMock(return_value=[]),
+            aincludes_commit=AsyncMock(return_value=True),
+            aget_issue=AsyncMock(return_value={"number": 1, "state": "OPEN", "title": "fixture"}),
+        )
+        self.d = SimpleNamespace(store=self.store, github=self.github)
+        self.release = {"tagName": "v1.0.0", "isDraft": False, "isPrerelease": False, "publishedAt": "2026-12-20"}
+        self.store.enqueue_outbox("telegram", "send_message", {"text": "fixture"}, notice_refs=(("plugin", 1),))
+
+    def test_profile_handoff_has_no_designer_or_qa(self) -> None:
+        for role in ("designer", "qa", "security"):
+            self.assertFalse(self.proj.enables_role(role))
+        self.assertEqual(derive_next_handoff_roles(["stage:prep", "needs:qa", "ui-change"], release_flow=True),
+                         ["developer"])
+        self.assertEqual(derive_next_handoff_roles(["stage:in-staging", "needs:qa"], release_flow=True), [])
+
+    async def test_release_closure_requires_proof_and_is_idempotent(self) -> None:
+        for overrides in ({"body": "Overview #1"}, {"isCrossRepository": True}, {"baseRefName": "dev"},
+                          {"statusCheckRollup": []}, {"mergeCommit": {"oid": "missing"}}):
+            with self.subTest(overrides=overrides):
+                self.github.alist_merged_prs.return_value = [{**self.pr, **overrides}]
+                result, _ = await release_flow.close_released_issues(self.d, self.proj, self.release)
+                self.assertEqual(result, [])
+                self.assertFalse(self.store.has_issue_closure("plugin", 1))
+        self.github.alist_merged_prs.return_value = [self.pr]
+        self.github.aincludes_commit.return_value = False
+        self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
+        self.github.aincludes_commit.return_value = True
+        self.github.alist_open_prs_with_status.return_value = [{"baseRefName": "main", "body": "Refs #1"}]
+        self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
+        self.github.alist_open_prs_with_status.return_value = []
+        set_control_state(self.d, self.proj, 1, {"state": "paused"})
+        self.assertEqual(await release_flow.close_released_issues(self.d, self.proj, self.release), ([], True))
+        set_control_state(self.d, self.proj, 1, {"state": "active"})
+        self.assertEqual(
+            await release_flow.close_released_issues(self.d, self.proj, self.release), ([(1, "fixture")], False),
+        )
+        self.assertEqual(self.store.get_issue_close_reason("plugin", 1), "released")
+        self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
+        events = self.store.fetch_due_outbox()
+        actions = [e["action"] for e in events if e["target"] == "github"]
+        self.assertEqual(actions, ["comment", "close_issue"])
+
+    async def test_external_or_prerelease_does_not_authorize_closure(self) -> None:
+        self.github.alist_merged_prs.return_value = [{**self.pr, "body": "Refs #2"}]
+        self.assertEqual((await release_flow.close_released_issues(self.d, self.proj, self.release))[0], [])
+        self.github.alist_merged_prs.return_value = [self.pr]
+        self.assertEqual(
+            await release_flow.close_released_issues(self.d, self.proj, {**self.release, "isPrerelease": True}),
+            ([], False),
+        )
+        self.assertFalse(self.store.has_issue_closure("plugin", 1))
