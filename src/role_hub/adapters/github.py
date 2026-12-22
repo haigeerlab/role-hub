@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import tempfile
 import urllib.parse
@@ -14,6 +15,13 @@ from typing import Any, Callable
 from role_hub.core.parsers import redact_secrets
 
 RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+_ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)(?:\D|$)")
+
+
+def parse_issue_number_from_url(url: str) -> int | None:
+    """Extract numeric issue id from a GitHub issue URL."""
+    match = _ISSUE_URL_NUM_RE.search(url or "")
+    return int(match.group(1)) if match else None
 
 
 def _default_runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -65,7 +73,17 @@ class GitHubAdapter:
         }
 
     def get_issue(self, repo: str, issue_id: int) -> dict[str, Any]:
-        proc = self._run(["issue", "view", str(issue_id), "--repo", repo, "--json", "number,title,body,state,labels"])
+        proc = self._run(
+            [
+                "issue",
+                "view",
+                str(issue_id),
+                "--repo",
+                repo,
+                "--json",
+                "number,title,body,state,labels,url,parent,subIssues,subIssuesSummary,blockedBy,blocking",
+            ]
+        )
         return json.loads(proc.stdout)
 
     async def aget_issue(self, repo: str, issue_id: int) -> dict[str, Any]:
@@ -83,7 +101,7 @@ class GitHubAdapter:
                 "--limit",
                 str(limit),
                 "--json",
-                "number,title,state,labels,url,author,createdAt",
+                "number,title,state,labels,url,author,createdAt,parent,subIssuesSummary",
             ]
         )
         data = json.loads(proc.stdout)
@@ -210,19 +228,104 @@ class GitHubAdapter:
     async def acomment_issue(self, repo: str, issue_id: int, body: str) -> None:
         await asyncio.to_thread(self.comment_issue, repo, issue_id, body)
 
-    def create_issue(self, repo: str, title: str, body: str, labels: list[str] | tuple[str, ...] = ()) -> str:
+    def create_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        labels: list[str] | tuple[str, ...] = (),
+        *,
+        parent: str | None = None,
+        blocked_by: list[str] | tuple[str, ...] = (),
+        project: str | None = None,
+    ) -> str:
         body_path = self._write_temp_body(body)
         try:
             args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", str(body_path)]
             for lbl in labels:
                 args.extend(["--label", lbl])
+            if parent and parent.strip():
+                args.extend(["--parent", parent.strip()])
+            deps = [str(x).strip() for x in blocked_by if str(x).strip()]
+            if deps:
+                args.extend(["--blocked-by", ",".join(deps)])
+            if project and project.strip():
+                args.extend(["--project", project.strip()])
             proc = self._run(args)
             return proc.stdout.strip()
         finally:
             body_path.unlink(missing_ok=True)
 
-    async def acreate_issue(self, repo: str, title: str, body: str, labels: list[str] | tuple[str, ...] = ()) -> str:
-        return await asyncio.to_thread(self.create_issue, repo, title, body, labels)
+    async def acreate_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        labels: list[str] | tuple[str, ...] = (),
+        *,
+        parent: str | None = None,
+        blocked_by: list[str] | tuple[str, ...] = (),
+        project: str | None = None,
+    ) -> str:
+        return await asyncio.to_thread(
+            self.create_issue,
+            repo,
+            title,
+            body,
+            labels,
+            parent=parent,
+            blocked_by=blocked_by,
+            project=project,
+        )
+
+    def edit_issue_relations(
+        self,
+        repo: str,
+        issue_id: int,
+        *,
+        body: str | None = None,
+        parent: str | None = None,
+        add_blocked_by: list[str] | tuple[str, ...] = (),
+        add_project: str | None = None,
+    ) -> None:
+        args = ["issue", "edit", str(issue_id), "--repo", repo]
+        body_path: Path | None = None
+        if body is not None:
+            body_path = self._write_temp_body(body)
+            args.extend(["--body-file", str(body_path)])
+        try:
+            if parent and parent.strip():
+                args.extend(["--parent", parent.strip()])
+            deps = [str(x).strip() for x in add_blocked_by if str(x).strip()]
+            if deps:
+                args.extend(["--add-blocked-by", ",".join(deps)])
+            if add_project and add_project.strip():
+                args.extend(["--add-project", add_project.strip()])
+            if len(args) > 5:
+                self._run(args)
+        finally:
+            if body_path is not None:
+                body_path.unlink(missing_ok=True)
+
+    async def aedit_issue_relations(
+        self,
+        repo: str,
+        issue_id: int,
+        *,
+        body: str | None = None,
+        parent: str | None = None,
+        add_blocked_by: list[str] | tuple[str, ...] = (),
+        add_project: str | None = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self.edit_issue_relations,
+            repo,
+            issue_id,
+            body=body,
+            parent=parent,
+            add_blocked_by=add_blocked_by,
+            add_project=add_project,
+        )
 
     def add_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
         if not labels:

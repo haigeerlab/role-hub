@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -15,6 +17,8 @@ from role_hub.core.models import ROLE_DISPLAY_NAMES
 from role_hub.core.parsers import redact_secrets
 
 HttpPostFn = Callable[[str, dict[str, Any], float], dict[str, Any]]
+HttpGetFn = Callable[[str, float, int], bytes]
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def _build_ssl_context() -> ssl.SSLContext | None:
@@ -42,6 +46,22 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> dic
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _default_http_get(url: str, timeout: float, max_bytes: int) -> bytes:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("file exceeds max size")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
 class TelegramAdapter:
     """Thin Telegram Bot API wrapper with pluggable transport and strict secret redaction."""
 
@@ -51,11 +71,13 @@ class TelegramAdapter:
         *,
         role_tokens: dict[str, str] | None = None,
         http_post: HttpPostFn | None = None,
+        http_get: HttpGetFn | None = None,
         api_base: str = "https://api.telegram.org",
     ) -> None:
         self._bot_token = bot_token
         self._role_tokens = dict(role_tokens or {})
         self._http_post = http_post or _default_http_post
+        self._http_get = http_get or _default_http_get
         self._api_base = api_base.rstrip("/")
 
     def _secrets(self) -> tuple[str, ...]:
@@ -314,3 +336,74 @@ class TelegramAdapter:
         return await asyncio.to_thread(
             self.pin_chat_message, chat_id, message_id, disable_notification=disable_notification
         )
+
+    def create_forum_topic(self, chat_id: int, name: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, "name": redact_secrets(name, self._secrets())[:128]}
+        return self._call_api("createForumTopic", payload, timeout=15.0).get("result", {})
+
+    async def acreate_forum_topic(self, chat_id: int, name: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.create_forum_topic, chat_id, name)
+
+    def edit_forum_topic(self, chat_id: int, thread_id: int, name: str) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_thread_id": thread_id,
+            "name": redact_secrets(name, self._secrets())[:128],
+        }
+        return bool(self._call_api("editForumTopic", payload, timeout=15.0).get("result", True))
+
+    async def aedit_forum_topic(self, chat_id: int, thread_id: int, name: str) -> bool:
+        return await asyncio.to_thread(self.edit_forum_topic, chat_id, thread_id, name)
+
+    def close_forum_topic(self, chat_id: int, thread_id: int) -> bool:
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_thread_id": thread_id}
+        return bool(self._call_api("closeForumTopic", payload, timeout=15.0).get("result", True))
+
+    async def aclose_forum_topic(self, chat_id: int, thread_id: int) -> bool:
+        return await asyncio.to_thread(self.close_forum_topic, chat_id, thread_id)
+
+    def get_file(self, file_id: str) -> dict[str, Any]:
+        return self._call_api("getFile", {"file_id": file_id}, timeout=15.0).get("result", {})
+
+    async def aget_file(self, file_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self.get_file, file_id)
+
+    def download_file(
+        self, file_id: str, dest_dir: Path, *, max_bytes: int = 10 * 1024 * 1024
+    ) -> Path:
+        """Download a TG attachment into an isolated directory with path-escape & secret guards."""
+        info = self.get_file(file_id)
+        remote_path = str(info.get("file_path") or "")
+        if (
+            not remote_path
+            or remote_path.startswith(("/", "\\"))
+            or ".." in remote_path.replace("\\", "/").split("/")
+            or any(ord(ch) < 32 or ch in "?#" for ch in remote_path)
+        ):
+            raise RuntimeError("telegram file download rejected unsafe file_path")
+        raw_name = Path(remote_path.replace("\\", "/")).name
+        safe_name = _SAFE_FILENAME_RE.sub("_", raw_name).strip("._") or "file.bin"
+        safe_id = _SAFE_FILENAME_RE.sub("_", file_id)[:24] or "f"
+        dest_root = Path(dest_dir).resolve()
+        dest_root.mkdir(parents=True, exist_ok=True)
+        target = (dest_root / f"tg_{safe_id}_{safe_name}").resolve()
+        if not target.is_relative_to(dest_root):
+            raise RuntimeError("telegram file download path escapes destination")
+        encoded_path = urllib.parse.quote(remote_path.replace("\\", "/"), safe="/")
+        url = f"{self._api_base}/file/bot{self._bot_token}/{encoded_path}"
+        try:
+            data = self._http_get(url, 30.0, max_bytes)
+        except Exception as exc:
+            safe_msg = redact_secrets(str(exc), self._secrets())
+            raise RuntimeError(f"telegram file download failed: {safe_msg}") from None
+        if len(data) > max_bytes:
+            raise RuntimeError("telegram file download exceeded max_bytes")
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return target
+
+    async def adownload_file(
+        self, file_id: str, dest_dir: Path, *, max_bytes: int = 10 * 1024 * 1024
+    ) -> Path:
+        return await asyncio.to_thread(self.download_file, file_id, dest_dir, max_bytes=max_bytes)

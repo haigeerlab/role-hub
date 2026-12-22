@@ -126,14 +126,30 @@ async def tick_active_dashboard(
                 labels = [
                     str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in iss.get("labels", [])
                 ]
+                parent_ref = ""
+                raw_parent = iss.get("parent")
+                if isinstance(raw_parent, dict) and raw_parent.get("number"):
+                    p_repo = raw_parent.get("repository")
+                    p_name = (
+                        str(p_repo.get("name") or "")
+                        if isinstance(p_repo, dict)
+                        else str(raw_parent.get("repo") or proj.project_id)
+                    )
+                    parent_ref = f"{p_name or proj.project_id}#{int(raw_parent['number'])}"
+                sub_summary = ""
+                is_cross = False
+                raw_sub = iss.get("subIssuesSummary")
+                if isinstance(raw_sub, dict) and int(raw_sub.get("total") or 0) > 0:
+                    sub_summary = f"{int(raw_sub.get('completed') or 0)}/{int(raw_sub['total'])}"
+                    is_cross = True
                 active_issues.append(
                     {
                         "ref": f"{proj.project_id}#{num}",
                         "title": str(iss.get("title") or ""),
                         "handoff_roles": derive_next_handoff_roles(labels),
-                        "parent_ref": "",
-                        "sub_summary": "",
-                        "is_cross_repo": False,
+                        "parent_ref": parent_ref,
+                        "sub_summary": sub_summary,
+                        "is_cross_repo": is_cross,
                     }
                 )
         except Exception:

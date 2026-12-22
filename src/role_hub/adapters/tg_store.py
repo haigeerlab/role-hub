@@ -8,6 +8,32 @@ import time
 import uuid
 from typing import Any
 
+TG_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS tg_pinned_dashboards (
+  chat_id        INTEGER NOT NULL,
+  board_kind     TEXT NOT NULL,
+  thread_id      INTEGER,
+  message_id     INTEGER NOT NULL,
+  business_hash  TEXT NOT NULL,
+  last_edited_at INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, board_kind)
+);
+
+CREATE TABLE IF NOT EXISTS tg_callback_actions (
+  action_id    TEXT PRIMARY KEY,
+  chat_id      INTEGER NOT NULL,
+  project_id   TEXT NOT NULL,
+  action_type  TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'PENDING',
+  expires_at   INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  consumed_at  INTEGER,
+  consumed_by  INTEGER
+);
+"""
+
 
 def _now_ts() -> int:
     return int(time.time())

@@ -26,12 +26,14 @@ from role_hub.adapters.memos import append_conflict_memo
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.circuit import evaluate_circuit_event, evaluate_session_rotation
+from role_hub.core.intake import VOICE_UNSUPPORTED_REPLY, is_voice_only_message
 from role_hub.core.models import (
     ROLE_SIGNOFF_LABELS,
     CloseReason,
     ErrorCode,
     IdemState,
     IssueSnapshot,
+    PermissionLevel,
     RoleId,
     SignoffAction,
     SignoffRecord,
@@ -44,8 +46,6 @@ from role_hub.core.models import (
 )
 from role_hub.core.notifications import (
     NotificationTarget,
-    compute_card_hash,
-    format_issue_status_card,
     resolve_notification_thread,
     truncate_tg_message,
 )
@@ -61,6 +61,7 @@ from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, re
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
 from role_hub.orchestrator import tg_callbacks
+from role_hub.orchestrator.intake_flow import IntakeController
 
 DEFAULT_SECURITY_GLOBS = (
     "CONSTRAINTS.md",
@@ -102,6 +103,9 @@ class ProjectConfig:
     tg_ui_mode: str = "html"
     enable_pinned_dashboards: bool = True
     enable_reactions: bool = False
+    project_board_name: str = ""
+    enable_intake_flow: bool = False
+    enable_auto_topics: bool = False
 
 
 def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
@@ -166,6 +170,9 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
             tg_ui_mode="plain" if str(entry.get("tg_ui_mode", "html")).lower() == "plain" else "html",
             enable_pinned_dashboards=bool(entry.get("enable_pinned_dashboards", True)),
             enable_reactions=bool(entry.get("enable_reactions", False)),
+            project_board_name=str(entry.get("project_board_name", "")),
+            enable_intake_flow=bool(entry.get("enable_intake_flow", False)),
+            enable_auto_topics=bool(entry.get("enable_auto_topics", False)),
         )
     return out
 
@@ -278,6 +285,7 @@ class RoleHubDispatcher:
         self._workspace_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._audit_log: list[dict[str, Any]] = []
+        self.intake = IntakeController(self)
 
     @property
     def paused(self) -> bool:
@@ -468,40 +476,17 @@ class RoleHubDispatcher:
         url: str | None = None,
         thread_id: int | None = None,
     ) -> int:
-        """Queue an idempotent P2 in-place editable Telegram status card for an issue."""
-        issue_url = url if url is not None else f"https://github.com/{proj.repo}/issues/{issue_id}"
-        card_text = redact_secrets(
-            format_issue_status_card(
-                proj.project_id,
-                issue_id,
-                title,
-                stage,
-                signoffs,
-                open_items,
-                issue_url,
-            )
+        return tg_callbacks.enqueue_issue_status_card(
+            self,
+            proj,
+            issue_id,
+            title=title,
+            stage=stage,
+            signoffs=signoffs,
+            open_items=open_items,
+            url=url,
+            thread_id=thread_id,
         )
-        text_hash = compute_card_hash(card_text)
-        existing = self.store.get_tg_status_card(proj.project_id, issue_id)
-        if existing is not None and str(existing["last_text_hash"]) == text_hash:
-            return 0
-        effective_thread = resolve_notification_thread(
-            target=NotificationTarget.EXPLICIT if thread_id is not None else NotificationTarget.PROJECT,
-            explicit_thread_id=thread_id,
-            default_thread_id=proj.default_thread_id,
-            announce_thread_id=proj.announce_thread_id,
-            ops_thread_id=proj.ops_thread_id,
-        )
-        payload: dict[str, Any] = {
-            "project_id": proj.project_id,
-            "issue_id": issue_id,
-            "chat_id": proj.tg_chat_id,
-            "text": card_text,
-            "text_hash": text_hash,
-        }
-        if effective_thread is not None:
-            payload["thread_id"] = effective_thread
-        return self.store.enqueue_outbox("telegram", "upsert_status_card", payload)
 
     # --- Guarded TG update ingestion ---
     async def handle_tg_update(self, raw_update: Any) -> dict[str, Any]:
@@ -525,11 +510,22 @@ class RoleHubDispatcher:
 
         if parsed.get("kind") == "callback_query":
             return await self._handle_callback_query(parsed, chat_projs)
-
         idem_key = f"tg:{chat_id}:{parsed['message_id']}"
         req_hash = compute_request_hash(
             {"chat_id": chat_id, "message_id": parsed["message_id"], "text": parsed["text"]}
         )
+        if self.intake.can_coalesce_incoming(parsed):
+            claim = self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
+                request_hash=req_hash, task_spec=None,
+            )
+            if claim["action"] == "CONFLICT":
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "idempotency conflict").to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+                return claim.get("response") or ok_envelope({"action": claim["action"]}).to_dict()
+            res = await self.intake.coalesce_incoming(parsed)
+            self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
+            return res
 
         dyn_row = self.store.get_topic_binding(chat_id, thread_id) if thread_id is not None else None
         dyn_binding = (str(dyn_row["project_id"]), str(dyn_row["lane"])) if dyn_row is not None else None
@@ -598,6 +594,18 @@ class RoleHubDispatcher:
                 ).to_dict()
                 self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL, response=err)
                 return err
+            if (
+                pre_route.action == "mention"
+                and pre_route.target_role == "product"
+                and pre_route.permission == PermissionLevel.OWNER
+            ):
+                intake_projs = [p for p in chat_projs if parsed["from_id"] in p.owner_tg_ids and p.enable_intake_flow]
+                if intake_projs:
+                    res = await self.intake.start_product_intake(
+                        parsed, chat_projs=chat_projs, primary_proj=intake_projs[0], thread_id=thread_id
+                    )
+                    self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
+                    return res
 
             pids = [p.project_id for p in chat_projs]
             self._enqueue_raw_tg_message(
@@ -687,6 +695,32 @@ class RoleHubDispatcher:
                 IdemState.SUCCEEDED if res.get("ok") else IdemState.FAILED_TERMINAL,
                 response=res,
             )
+            return res
+
+        if route.action == "mention" and (
+            is_voice_only_message(parsed)
+            or (
+                route.target_role == "product"
+                and route.permission == PermissionLevel.OWNER
+                and proj.enable_intake_flow
+            )
+        ):
+            claim = self.store.enqueue_task_and_advance_tg_cursor(
+                bot_id=self.bot_id, update_id=parsed["update_id"], idem_key=idem_key,
+                request_hash=req_hash, task_spec=None,
+            )
+            if claim["action"] == "CONFLICT":
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "idempotency conflict").to_dict()
+            if claim["action"] in ("REPLAY", "IN_FLIGHT", "FAILED_TERMINAL"):
+                return claim.get("response") or ok_envelope({"action": claim["action"]}).to_dict()
+            if is_voice_only_message(parsed):
+                self._enqueue_raw_tg_message(chat_id, VOICE_UNSUPPORTED_REPLY, thread_id=thread_id)
+                res = ok_envelope({"action": "voice_unsupported"}).to_dict()
+            else:
+                res = await self.intake.start_product_intake(
+                    parsed, chat_projs=chat_projs, primary_proj=proj, thread_id=thread_id
+                )
+            self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
             return res
 
         # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
@@ -1672,50 +1706,10 @@ class RoleHubDispatcher:
                     else:
                         skipped += 1
                 elif target == "telegram" and action == "upsert_status_card":
-                    pid = str(payload["project_id"])
-                    issue_id = int(payload["issue_id"])
-                    chat_id = int(payload["chat_id"])
-                    tid = payload.get("thread_id")
-                    text = str(payload["text"])
-                    text_hash = str(payload["text_hash"])
-                    existing = self.store.get_tg_status_card(pid, issue_id)
-                    if existing is not None and str(existing["last_text_hash"]) == text_hash:
-                        self.store.mark_outbox_sent(eid)
-                        skipped += 1
-                        continue
-                    msg_id: int | None = None
-                    same_target = (
-                        existing is not None
-                        and int(existing["chat_id"]) == chat_id
-                        and existing.get("thread_id") == tid
-                    )
-                    if same_target and existing is not None:
-                        try:
-                            res = await self.telegram.aedit_message_text(chat_id, int(existing["message_id"]), text)
-                            msg_id = int(res.get("message_id", existing["message_id"]))
-                        except RuntimeError as exc:
-                            err_l = str(exc).lower()
-                            if "message to edit not found" in err_l or "message_id_invalid" in err_l:
-                                created = await self.telegram.asend_message(
-                                    chat_id,
-                                    text,
-                                    thread_id=tid,
-                                    disable_notification=True,
-                                )
-                                msg_id = int(created["message_id"])
-                            else:
-                                raise
+                    if await tg_callbacks.flush_upsert_status_card(self, eid, payload):
+                        sent += 1
                     else:
-                        created = await self.telegram.asend_message(
-                            chat_id,
-                            text,
-                            thread_id=tid,
-                            disable_notification=True,
-                        )
-                        msg_id = int(created["message_id"])
-                    self.store.upsert_tg_status_card(pid, issue_id, chat_id, tid, msg_id, text_hash)
-                    self.store.mark_outbox_sent(eid)
-                    sent += 1
+                        skipped += 1
                 elif target == "github":
                     pid = payload.get("project_id")
                     issue_id = int(payload["issue_id"])
@@ -1744,6 +1738,7 @@ class RoleHubDispatcher:
                                 skipped += 1
                                 continue
                         await self.github.aclose_issue(payload["repo"], issue_id)
+                        await self.intake.close_issue_topic_if_any(pid, issue_id)
                     elif action == "add_label":
                         if pid and "generation" in payload:
                             cursor = self.store.get_project_cursor(pid)

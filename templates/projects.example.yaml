@@ -38,6 +38,10 @@ projects:
     tg_ui_mode: "html" # "html" or "plain" fallback
     enable_pinned_dashboards: true
     enable_reactions: false
+    # Optional Phase 2 @product intake & Topic lifecycle settings:
+    project_board_name: ""
+    enable_intake_flow: false
+    enable_auto_topics: false
   # Example CLI / plugin repo without a staging server:
   # - project_id: "example-cli"
   #   tg_chat_id: -1000000000000
