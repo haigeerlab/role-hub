@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,8 @@ def build_agy_command(
     model: str | None = None,
     conversation_id: str | None = None,
     sandbox: bool = True,
+    add_dirs: tuple[str | Path, ...] | list[str | Path] = (),
+    project: str | None = None,
 ) -> list[str]:
     """Build standalone headless agy argv verified in G0-1 (no --server flag)."""
     argv = [
@@ -63,6 +66,14 @@ def build_agy_command(
     ]
     if model and model.strip():
         argv.extend(["--model", model.strip()])
+    seen_dirs: set[str] = set()
+    for raw_dir in add_dirs:
+        dstr = str(raw_dir).strip()
+        if dstr and dstr not in seen_dirs:
+            seen_dirs.add(dstr)
+            argv.extend(["--add-dir", dstr])
+    if project and project.strip():
+        argv.extend(["--project", project.strip()])
     if sandbox:
         argv.append("--sandbox")
     if conversation_id:
@@ -246,6 +257,9 @@ class AgyRunner:
         on_start: Any | None = None,
         extra_secrets: tuple[str, ...] = (),
         subprocess_grace_sec: float = 10.0,
+        add_dirs: tuple[str | Path, ...] | list[str | Path] = (),
+        project: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         argv = build_agy_command(
             prompt,
@@ -257,6 +271,8 @@ class AgyRunner:
             model=model,
             conversation_id=conversation_id,
             sandbox=True,
+            add_dirs=add_dirs,
+            project=project,
         )
         profile_path: Path | None = None
         if self._use_sandbox_exec:
@@ -283,6 +299,16 @@ class AgyRunner:
             argv = [*prefix, *argv]
 
         env = build_isolated_env(empty_gh_config_dir, readonly_gh_token=readonly_gh_token)
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "error_code": "CANCELLED",
+                "cancelled": True,
+                "message": "cancelled by owner",
+                "structured_output": None,
+                "conversation_id": None,
+                "usage": {},
+            }
         proc = subprocess.Popen(
             argv,
             cwd=str(cwd),
@@ -325,6 +351,16 @@ class AgyRunner:
 
         safe_err = redact_secrets((stderr or "").strip(), extra_secrets)
         if proc.returncode != 0:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "ok": False,
+                    "error_code": "CANCELLED",
+                    "cancelled": True,
+                    "message": "cancelled by owner",
+                    "structured_output": None,
+                    "conversation_id": None,
+                    "usage": {},
+                }
             lowered = (safe_err + " " + redact_secrets(stdout or "", extra_secrets)).lower()
             code = (
                 ErrorCode.ERR_QUOTA_EXCEEDED

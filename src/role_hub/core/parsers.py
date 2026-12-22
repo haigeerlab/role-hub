@@ -341,6 +341,10 @@ def validate_tg_update(payload: Any) -> tuple[dict[str, Any] | None, ErrorCode |
     text = message.get("text", "")
     if not isinstance(text, str):
         return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram message.text must be a string"
+    caption = message.get("caption", "")
+    if not isinstance(caption, str):
+        return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram message.caption must be a string"
+    effective_text = text if text.strip() else caption
     thread_id = message.get("message_thread_id")
     if thread_id is not None and not _is_strict_int(thread_id):
         return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram message_thread_id must be an int"
@@ -350,6 +354,25 @@ def validate_tg_update(payload: Any) -> tuple[dict[str, Any] | None, ErrorCode |
         rmid = reply_msg.get("message_id")
         if _is_strict_int(rmid) and rmid > 0:
             reply_to_message_id = rmid
+    photo_file_id: str | None = None
+    raw_photos = message.get("photo")
+    if isinstance(raw_photos, list) and raw_photos:
+        last_photo = raw_photos[-1]
+        if isinstance(last_photo, dict):
+            fid = last_photo.get("file_id")
+            if isinstance(fid, str) and fid.strip():
+                photo_file_id = fid.strip()
+    document: dict[str, str] | None = None
+    raw_doc = message.get("document")
+    if isinstance(raw_doc, dict):
+        dfid = raw_doc.get("file_id")
+        if isinstance(dfid, str) and dfid.strip():
+            document = {
+                "file_id": dfid.strip(),
+                "file_name": str(raw_doc.get("file_name") or ""),
+                "mime_type": str(raw_doc.get("mime_type") or ""),
+            }
+    has_voice = isinstance(message.get("voice"), dict)
     return (
         {
             "kind": "message",
@@ -360,7 +383,10 @@ def validate_tg_update(payload: Any) -> tuple[dict[str, Any] | None, ErrorCode |
             "reply_to_message_id": reply_to_message_id,
             "from_id": sender["id"],
             "from_is_bot": bool(sender.get("is_bot", False)),
-            "text": text,
+            "text": effective_text,
+            "photo_file_id": photo_file_id,
+            "document": document,
+            "has_voice": has_voice,
         },
         None,
         None,

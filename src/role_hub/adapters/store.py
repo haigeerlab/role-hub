@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from role_hub.adapters import tg_store
+from role_hub.adapters import intake_store, tg_store
 from role_hub.core.circuit import (
     DEFAULT_OUTBOX_MAX_ATTEMPTS,
     compute_outbox_backoff,
@@ -194,30 +194,6 @@ CREATE TABLE IF NOT EXISTS poll_watermarks (
   updated_at     INTEGER NOT NULL,
   PRIMARY KEY (project_id, feed_kind)
 );
-
-CREATE TABLE IF NOT EXISTS tg_pinned_dashboards (
-  chat_id        INTEGER NOT NULL,
-  board_kind     TEXT NOT NULL,
-  thread_id      INTEGER,
-  message_id     INTEGER NOT NULL,
-  business_hash  TEXT NOT NULL,
-  last_edited_at INTEGER NOT NULL,
-  updated_at     INTEGER NOT NULL,
-  PRIMARY KEY (chat_id, board_kind)
-);
-
-CREATE TABLE IF NOT EXISTS tg_callback_actions (
-  action_id    TEXT PRIMARY KEY,
-  chat_id      INTEGER NOT NULL,
-  project_id   TEXT NOT NULL,
-  action_type  TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  status       TEXT NOT NULL DEFAULT 'PENDING',
-  expires_at   INTEGER NOT NULL,
-  created_at   INTEGER NOT NULL,
-  consumed_at  INTEGER,
-  consumed_by  INTEGER
-);
 """
 
 
@@ -248,6 +224,8 @@ class RoleHubStore:
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.executescript(_SCHEMA_SQL)
+        conn.executescript(tg_store.TG_SCHEMA_SQL)
+        conn.executescript(intake_store.INTAKE_SCHEMA_SQL)
         self._conn = conn
 
     def _conn_or_raise(self) -> sqlite3.Connection:
@@ -1389,3 +1367,25 @@ class RoleHubStore:
 
     def count_running_tasks(self) -> int:
         return self._call(lambda: tg_store.count_running_tasks(self._conn_or_raise()))
+
+    def upsert_intake_draft(self, *args: Any, **kwargs: Any) -> None:
+        self._call(lambda: intake_store.upsert_intake_draft(self._conn_or_raise(), *args, **kwargs))
+
+    def get_intake_draft(self, req_key: str) -> dict[str, Any] | None:
+        return self._call(lambda: intake_store.get_intake_draft(self._conn_or_raise(), req_key))
+
+    def update_intake_draft_state(self, req_key: str, **kwargs: Any) -> None:
+        self._call(lambda: intake_store.update_intake_draft_state(self._conn_or_raise(), req_key, **kwargs))
+
+    def get_issue_topic(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
+        return self._call(lambda: intake_store.get_issue_topic(self._conn_or_raise(), project_id, issue_id))
+    def upsert_issue_topic(self, *args: Any, **kwargs: Any) -> None:
+        self._call(lambda: intake_store.upsert_issue_topic(self._conn_or_raise(), *args, **kwargs))
+    def claim_intake_draft_for_creation(self, req_key: str) -> bool:
+        return self._call(lambda: intake_store.claim_intake_draft_for_creation(self._conn_or_raise(), req_key))
+    def mark_issue_topic_renamed(self, project_id: str, issue_id: int, title: str) -> None:
+        self._call(lambda: intake_store.mark_issue_topic_renamed(self._conn_or_raise(), project_id, issue_id, title))
+    def mark_issue_topic_closed(self, project_id: str, issue_id: int, *, title: str | None = None) -> None:
+        self._call(
+            lambda: intake_store.mark_issue_topic_closed(self._conn_or_raise(), project_id, issue_id, title=title)
+        )

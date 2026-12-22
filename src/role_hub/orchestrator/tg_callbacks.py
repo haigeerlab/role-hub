@@ -9,8 +9,11 @@ from typing import Any
 from role_hub.core.models import ErrorCode, error_envelope, ok_envelope
 from role_hub.core.notifications import (
     NotificationTarget,
+    compute_card_hash,
     format_handoff_reminder_html_card,
     format_issue_completed_html_card,
+    format_issue_status_card,
+    resolve_notification_thread,
 )
 from role_hub.core.parsers import compute_request_hash, redact_secrets
 from role_hub.core.routing import parse_callback_action
@@ -230,6 +233,10 @@ async def handle_callback_query(
         return await _handle_trigger_role(
             dispatcher, proj, parsed, chat_id, msg_id, callback_id, action_id, act_payload
         )
+    if act_type in ("stop_task", "intake_confirm", "intake_cancel", "intake_edit", "intake_choose"):
+        return await dispatcher.intake.handle_intake_callback(
+            act_type, proj, parsed, chat_id, msg_id, callback_id, act_payload
+        )
 
     await dispatcher._answer_cb_safe(callback_id, "不支持的回调动作", show_alert=True)
     return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unsupported callback action {act_type}").to_dict()
@@ -410,3 +417,81 @@ async def flush_upsert_pinned_dashboard(dispatcher: Any, eid: int, payload: dict
     dispatcher.store.upsert_pinned_dashboard(chat_id, board_kind, tid, msg_id, bhash, last_edited_at=now_ts)
     dispatcher.store.mark_outbox_sent(eid)
     return True
+
+
+async def flush_upsert_status_card(dispatcher: Any, eid: int, payload: dict[str, Any]) -> bool:
+    """Process one upsert_status_card outbox event; returns True if sent, False if skipped."""
+    pid = str(payload["project_id"])
+    issue_id = int(payload["issue_id"])
+    chat_id = int(payload["chat_id"])
+    tid = payload.get("thread_id")
+    text = str(payload["text"])
+    text_hash = str(payload["text_hash"])
+    existing = dispatcher.store.get_tg_status_card(pid, issue_id)
+    if existing is not None and str(existing["last_text_hash"]) == text_hash:
+        dispatcher.store.mark_outbox_sent(eid)
+        return False
+    same_target = (
+        existing is not None and int(existing["chat_id"]) == chat_id and existing.get("thread_id") == tid
+    )
+    if same_target and existing is not None:
+        try:
+            res = await dispatcher.telegram.aedit_message_text(chat_id, int(existing["message_id"]), text)
+            msg_id = int(res.get("message_id", existing["message_id"]))
+        except RuntimeError as exc:
+            err_l = str(exc).lower()
+            if "message to edit not found" in err_l or "message_id_invalid" in err_l:
+                created = await dispatcher.telegram.asend_message(
+                    chat_id, text, thread_id=tid, disable_notification=True
+                )
+                msg_id = int(created["message_id"])
+            else:
+                raise
+    else:
+        created = await dispatcher.telegram.asend_message(
+            chat_id, text, thread_id=tid, disable_notification=True
+        )
+        msg_id = int(created["message_id"])
+    dispatcher.store.upsert_tg_status_card(pid, issue_id, chat_id, tid, msg_id, text_hash)
+    dispatcher.store.mark_outbox_sent(eid)
+    return True
+
+
+def enqueue_issue_status_card(
+    dispatcher: Any,
+    proj: Any,
+    issue_id: int,
+    *,
+    title: str,
+    stage: str,
+    signoffs: dict[str, str],
+    open_items: int = 0,
+    url: str | None = None,
+    thread_id: int | None = None,
+) -> int:
+    """Queue an idempotent P2 in-place editable Telegram status card for an issue."""
+    issue_url = url if url is not None else f"https://github.com/{proj.repo}/issues/{issue_id}"
+    card_text = redact_secrets(
+        format_issue_status_card(proj.project_id, issue_id, title, stage, signoffs, open_items, issue_url)
+    )
+    text_hash = compute_card_hash(card_text)
+    existing = dispatcher.store.get_tg_status_card(proj.project_id, issue_id)
+    if existing is not None and str(existing["last_text_hash"]) == text_hash:
+        return 0
+    effective_thread = resolve_notification_thread(
+        target=NotificationTarget.EXPLICIT if thread_id is not None else NotificationTarget.PROJECT,
+        explicit_thread_id=thread_id,
+        default_thread_id=proj.default_thread_id,
+        announce_thread_id=proj.announce_thread_id,
+        ops_thread_id=proj.ops_thread_id,
+    )
+    payload: dict[str, Any] = {
+        "project_id": proj.project_id,
+        "issue_id": issue_id,
+        "chat_id": proj.tg_chat_id,
+        "text": card_text,
+        "text_hash": text_hash,
+    }
+    if effective_thread is not None:
+        payload["thread_id"] = effective_thread
+    return dispatcher.store.enqueue_outbox("telegram", "upsert_status_card", payload)
