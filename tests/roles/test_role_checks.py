@@ -103,6 +103,99 @@ class TestRoleHarnessChecks(unittest.TestCase):
             self.assertEqual(bad_doc.returncode, 1)
             self.assertIn("unmapped raw color", bad_doc.stdout)
 
+    def test_designer_v02_gates_positive_and_negative(self) -> None:
+        base_sections = (
+            "## Component & Token Mapping Table\n"
+            "| El | Token |\n| --- | --- |\n| bg | var(--color-surface) |\n\n"
+            "## 7 Interaction States\n"
+            "| State | Rule |\n| --- | --- |\n"
+            "| Default | rest |\n| Hover | highlight |\n| Focus | ring |\n"
+            "| Disabled | reason |\n| Loading | skeleton |\n| Empty | cta |\n| Error | retry |\n\n"
+            "## Responsive Breakpoints\nDesktop >= 1280px, Mobile < 768px.\n\n"
+            "## Dark Mode Mapping\nIndependent dark AA checks.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            doc = ws / "03-design.md"
+
+            # 1) Shallow 7-state keyword list blocked
+            doc.write_text(
+                "- design_canvas: projects/123\n## Token Mapping\n"
+                "- Default / Hover / Focus / Disabled / Loading / Empty / Error\n"
+                "## Responsive\nMobile < 768px\n## Dark Mode\nDark tokens\n",
+                encoding="utf-8",
+            )
+            r_shallow = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_shallow.returncode, 1)
+            self.assertIn("without substantive specification", r_shallow.stdout)
+
+            # 2) Missing responsive and dark mode sections blocked
+            doc.write_text(
+                "- design_canvas: projects/123\n## Token Mapping\n"
+                "| State | Rule |\n| --- | --- |\n"
+                "| Default | a |\n| Hover | b |\n| Focus | c |\n"
+                "| Disabled | d |\n| Loading | e |\n| Empty | f |\n| Error | g |\n",
+                encoding="utf-8",
+            )
+            r_missing_sec = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_missing_sec.returncode, 1)
+            self.assertIn("missing responsive/breakpoint section", r_missing_sec.stdout)
+            self.assertIn("missing dark mode/theme mapping section", r_missing_sec.stdout)
+
+            # 3) Raw gradient blocked; var(...) or exception allowed
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "bg: linear-gradient(90deg, #7c3aed, #2563eb)\n",
+                encoding="utf-8",
+            )
+            r_grad = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_grad.returncode, 1)
+            self.assertIn("raw gradient with literal color", r_grad.stdout)
+
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "bg: linear-gradient(90deg, var(--c1), var(--c2))\n"
+                "scrim: linear-gradient(180deg, rgba(0,0,0,0.6), transparent) # 例外：媒体蒙层\n",
+                encoding="utf-8",
+            )
+            r_grad_ok = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_grad_ok.returncode, 0, r_grad_ok.stdout)
+
+            # 4) Global Token Change: YES (incl. markdown wrappers) requires needs:arch
+            for marker in (
+                "Global Token Change: YES",
+                "- **Global Token Change**: `YES`",
+                "- **Global Token Change**: YES",
+                "- Global Token Change: `YES`",
+                "- **底层共用 Token 变更**：`是`",
+            ):
+                doc.write_text(f"- design_canvas: projects/123\n{marker}\n{base_sections}", encoding="utf-8")
+                r_tok_bad = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+                self.assertEqual(r_tok_bad.returncode, 1, marker)
+                self.assertIn("needs:arch", r_tok_bad.stdout)
+
+            doc.write_text(
+                f"- design_canvas: projects/123\n- **Global Token Change**: `YES`\n{base_sections}",
+                encoding="utf-8",
+            )
+            r_tok_ok = _run_check(
+                "designer",
+                {"role": "designer", "summary": "Escalated with needs:arch", "artifacts": ["03-design.md"]},
+                ws,
+            )
+            self.assertEqual(r_tok_ok.returncode, 0, r_tok_ok.stdout)
+
+            # 5) Placeholder design_canvas blocked; real projects/123 or SPEC_ONLY allowed
+            for bad_ref in ("pending:stitch/demo", "TBD", "<project-id>", "占位待补"):
+                doc.write_text(f"- design_canvas: {bad_ref}\n{base_sections}", encoding="utf-8")
+                r_ph = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+                self.assertEqual(r_ph.returncode, 1, bad_ref)
+                self.assertIn("placeholder design_canvas reference", r_ph.stdout)
+
+            doc.write_text(f"- design_canvas: TBD (SPEC_ONLY)\n{base_sections}", encoding="utf-8")
+            r_spec_only = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_spec_only.returncode, 0, r_spec_only.stdout)
+
     def test_architect_positive_and_negative(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cf_ok = Path(tmp) / "ok.txt"

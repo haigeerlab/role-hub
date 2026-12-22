@@ -99,7 +99,6 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_designer_scope_isolation_and_playbook_injection(self) -> None:
-        (self.roles_copy / "designer" / "playbook.md").write_text("Step 1: Search Mobbin refs.\n", encoding="utf-8")
         # Override check_runner since we only inspect prompt & agy kwargs here
         self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
         task_id = self._make_task(1, "owner", "designer")
@@ -109,13 +108,17 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         call = self.agy.calls[-1]
         self.assertEqual(call["mode"], "accept-edits")
         self.assertEqual(call["effort"], "medium")
-        self.assertEqual(call["timeout_sec"], 300)
+        self.assertEqual(call["timeout_sec"], 600)
         self.assertIsNone(call["model"])
         self.assertIn("### Scope Boundary", call["prompt"])
-        self.assertIn("Step 1: Search Mobbin refs.", call["prompt"])
+        self.assertIn("### Role Playbook", call["prompt"])
+        self.assertIn("mobile-h5-patterns.md", call["prompt"])
+        self.assertIn("### On-Demand Role Catalog", call["prompt"])
+        self.assertIn("catalog/INDEX.md", call["prompt"])
         self.assertIn("do not invoke engineering knowledge-base tools", call["prompt"])
         self.assertNotIn("Query kb:ask", call["prompt"])
-        self.assertIn("Allowed MCP: mobbin_mobbin, stitch_StitchMCP, playwright", call["prompt"])
+        self.assertIn("Allowed MCP: stitch_StitchMCP, playwright", call["prompt"])
+        self.assertNotIn("mobbin_mobbin", call["prompt"])
 
     async def test_architect_and_product_strict_plan_floor_and_kb_ask(self) -> None:
         self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")

@@ -51,7 +51,7 @@
 
 ### 2.1 五步标准设计作业流
 
-1. **审美锚定（`Mobbin MCP`）**：接到含 `ui-change` 的 Issue（PRD + 低保真原型已就绪）后，检索 2–3 个真实线上标杆产品的同类页面/交互范式，沉淀构图、信息密度与层次参考（仅取设计方法，不照抄品牌素材）。
+1. **产品视角与模式锚定（按需 `catalog/` 速查卡）**：接到含 `ui-change` 的 Issue 后，先在 `03-design.md` 顶部写出 6 行 Design Contract，并按场景仅读取 `roles/designer/catalog/` 中对应的模式卡（PC 中台 `saas-patterns.md` / 手机 H5 `mobile-h5-patterns.md` / `anti-patterns.md` / `token-and-states.md`）。
 2. **现状盘点（只读）**：读取目标仓库 `DESIGN.md`、`tokens.json` 与现有共享组件清单；优先复用已有组件与语义 Token，严禁另发明散色或随意新增字号阶梯。
 3. **画布出稿与精修（`Stitch MCP`）**：
    - 首次建项目或需对齐规范时走 `design-md` 抽取/对齐 `DESIGN.md`；
@@ -70,15 +70,15 @@
 | 检查项 | 拦截条件（返回退出码 `1`） |
 | :--- | :--- |
 | 严禁关单 | `signoffAction == "REQUEST_CLOSE"`（设计师永无权关闭 Issue） |
-| 出稿必填项 | 出稿阶段产物缺 `design_canvas` 或 `03-design.md` 缺少《组件映射与 Token 增量表》/ 7 态清单任一节 |
-| 散色与 Token 约束 | 标注中直接硬编码裸色值且未映射到 `tokens.json` 语义变量或未注明例外理由 |
+| 出稿必填项 | 出稿阶段产物缺 `design_canvas`、**使用 `pending:`/`TBD`/虚拟占位符**（除非显式标 `SPEC_ONLY`），或 `03-design.md` 缺少《组件映射与 Token 增量表》/ **实质 7 态说明** / **响应式断点** / **暗黑模式映射** 任一节 |
+| 散色、渐变与全局 Token 约束 | 标注中直接硬编码裸色值或裸 `linear-gradient(...#...)` 且未映射到 `tokens.json` 语义变量或未注明例外理由；声明 `Global Token Change: YES` 却未显式提示 `needs:arch` |
 | 走查实证校验 | 走查阶段请求 `GRANT` 时缺少实拍截图路径、未包含 `Console errors: 0` 实证，或存在未勾选 `[UI-N]` |
 | 清单格式校验 | `checklistItems` ID 未匹配 `^UI-[1-9][0-9]*$` |
 
 ### 2.3 工具与模型配置要点
 
-- `allowed_mcp`: `["mobbin_mobbin", "stitch_StitchMCP", "playwright"]`
-- `agy_mode`: `accept-edits`（`sandbox: true`），`model_tier`: `flagship_multimodal`，`effort`: `medium`（复杂首屏定调可升 `high`），`timeout_sec`: `300`，`max_turns_before_restart`: `12`
+- `allowed_mcp`: `["stitch_StitchMCP", "playwright"]`（已移除付费 `mobbin_mobbin`，改由本地按需 `catalog/` 速查卡提供 PC + H5 双栖模式锚定）
+- `agy_mode`: `accept-edits`（`sandbox: true`），`model_tier`: `flagship_multimodal`，`effort`: `medium`（复杂首屏定调可升 `high`），`timeout_sec`: `600`（为 Stitch 出图与落盘留足余量），`max_turns_before_restart`: `12`
 - `forbidden_actions`: `["close_issue", "edit_business_code", "merge_pr"]`
 
 ---
