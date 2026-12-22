@@ -31,6 +31,7 @@ from role_hub.core.notifications import (
     truncate_html_lines,
     truncate_tg_message,
 )
+from role_hub.core.parsers import format_t4_approval_command
 
 
 class TestCoreNotifications(unittest.TestCase):
@@ -281,12 +282,14 @@ class TestCoreNotifications(unittest.TestCase):
         self.assertIn("• …及其他 1 项", batch_card)
 
         t4_card = format_t4_pending_card(
-            "autopilot-hub", 172, "Adjust workflow", "https://example.invalid/pr/172", head_sha="abcdef1234567890"
+            "autopilot-hub", 172, "Adjust workflow", "https://example.invalid/pr/172",
+            head_sha="abcdef1234567890" * 2 + "abcdef12", base_ref="main",
         )
         self.assertIn("🔔【autopilot-hub · 待拍板】PR #172", t4_card)
-        self.assertIn("abcdef123456", t4_card)
+        self.assertIn("/t4-approve main:abcdef123456", t4_card)
         t4_no_sha = format_t4_pending_card("autopilot-hub", 173, "", "")
-        self.assertIn("/t4-approve", t4_no_sha)
+        self.assertIn("请在 GitHub 核验", t4_no_sha)
+        self.assertNotIn("/t4-approve", t4_no_sha)
 
         status_card = format_issue_status_card(
             "role-hub",
@@ -447,10 +450,15 @@ class TestCoreNotifications(unittest.TestCase):
 
         t4_html, t4_mk = format_t4_pending_html_card(
             "autopilot-hub", 175, "Rule", "https://example.invalid/pr/175",
-            head_sha="a" * 40, approve_action_id="cb_t4",
+            head_sha="a" * 40, base_ref="release/stable", approve_action_id="cb_t4",
         )
         self.assertIn("【autopilot-hub · 待拍板】PR #175", t4_html)
+        self.assertIn("/t4-approve release/stable:aaaaaaaaaaaa", t4_html)
         assert t4_mk is not None
         self.assertEqual(t4_mk["inline_keyboard"][0][0]["callback_data"], "act:cb_t4")
         t4_no_sha, _ = format_t4_pending_html_card("autopilot-hub", 176, "", "")
-        self.assertIn("请核验后审批", t4_no_sha)
+        self.assertIn("请在 GitHub 核验", t4_no_sha)
+        for ref, sha in (("", "a" * 40), ("main\n/t4-approve evil", "a" * 40), ("bad:ref", "a" * 40),
+                         ("main", "a" * 12), (None, "a" * 40), ("main", None)):
+            with self.subTest(ref=ref, sha=sha):
+                self.assertIsNone(format_t4_approval_command(ref, sha))

@@ -233,7 +233,7 @@ class GitHubAdapter:
                 "--limit",
                 str(limit),
                 "--json",
-                "number,title,url,headRefOid,statusCheckRollup",
+                "number,title,url,baseRefName,headRefOid,statusCheckRollup",
             ]
         )
         data = json.loads(proc.stdout)

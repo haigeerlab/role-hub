@@ -46,6 +46,7 @@ pip install -e ".[dev]"
   - **P1（静默 `disable_notification`）**：发版播报（自动聚合关联 Issue）、新建单（网关已入队的创建卡片持久化去重，其他新单单批 >3 条自动合并）、部署就绪、恢复通知、有待办时的每日巡检；
   - **P2（原地改卡 `editMessageText`）**：`enqueue_issue_status_card` 按哈希幂等更新单张状态卡（原消息删除时自动重建）；
   - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
+- **T4 待拍板**：Owner 确认卡片中目标分支与提交后点击审批，网关提交完整 `/t4-approve <base_ref>:<head_sha12>` 评论；“已受理”表示评论入队，最终以 GitHub 门禁状态为准。目标缺失或变化时旧按钮失效，请核验新卡片。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
 
 ## 标准化接入与桌面端工单
