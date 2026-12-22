@@ -12,18 +12,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from role_hub.adapters import github_pr
 from role_hub.core.models import STANDARD_GITHUB_LABELS
-from role_hub.core.parsers import is_valid_sha40, redact_secrets
+from role_hub.core.parsers import redact_secrets
 from role_hub.core.tickets import compute_missing_labels
 
 RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 _ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)(?:\D|$)")
-_PR_STATUS_JSON_FIELDS = (
-    "number,title,url,state,isDraft,baseRefName,headRefOid,"
-    "autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,"
-    "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup"
-)
-_ALLOWED_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 
 
 def parse_issue_number_from_url(url: str) -> int | None:
@@ -228,49 +223,13 @@ class GitHubAdapter:
         return await asyncio.to_thread(self.get_release, repo, tag)
 
     def list_open_prs_with_status(self, repo: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        proc = self._run(
-            [
-                "pr",
-                "list",
-                "--repo",
-                repo,
-                "--state",
-                "open",
-                "--limit",
-                str(limit),
-                "--json",
-                _PR_STATUS_JSON_FIELDS,
-            ]
-        )
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh pr list returned invalid JSON: {exc}") from exc
-        return data if isinstance(data, list) else []
+        return github_pr.list_open_prs_with_status(self._run, repo, limit=limit)
 
     async def alist_open_prs_with_status(self, repo: str, *, limit: int = 50) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_open_prs_with_status, repo, limit=limit)
 
     def get_pr_with_status(self, repo: str, pr_number: int) -> dict[str, Any]:
-        num = int(pr_number)
-        if num <= 0:
-            raise ValueError("pr_number must be a positive integer")
-        proc = self._run(
-            [
-                "pr",
-                "view",
-                str(num),
-                "--repo",
-                repo,
-                "--json",
-                _PR_STATUS_JSON_FIELDS,
-            ]
-        )
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh pr view returned invalid JSON: {exc}") from exc
-        return data if isinstance(data, dict) else {}
+        return github_pr.get_pr_with_status(self._run, repo, pr_number)
 
     async def aget_pr_with_status(self, repo: str, pr_number: int) -> dict[str, Any]:
         return await asyncio.to_thread(self.get_pr_with_status, repo, pr_number)
@@ -284,27 +243,7 @@ class GitHubAdapter:
         head_sha: str,
         delete_branch: bool = True,
     ) -> None:
-        num = int(pr_number)
-        if num <= 0:
-            raise ValueError("pr_number must be a positive integer")
-        norm_method = str(method or "").strip().lower()
-        if norm_method not in _ALLOWED_MERGE_METHODS:
-            raise ValueError(f"unsupported merge method: {method!r}")
-        if not is_valid_sha40(head_sha):
-            raise ValueError("head_sha must be a 40-char lowercase hex SHA")
-        args = [
-            "pr",
-            "merge",
-            str(num),
-            "--repo",
-            repo,
-            f"--{norm_method}",
-            "--match-head-commit",
-            head_sha,
-        ]
-        if delete_branch:
-            args.append("--delete-branch")
-        self._run(args, timeout=30.0)
+        github_pr.merge_pr(self._run, repo, pr_number, method=method, head_sha=head_sha, delete_branch=delete_branch)
 
     async def amerge_pr(
         self,
