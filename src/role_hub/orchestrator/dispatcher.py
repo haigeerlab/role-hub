@@ -1550,7 +1550,12 @@ class RoleHubDispatcher:
                         skipped += 1
                         continue
                     msg_id: int | None = None
-                    if existing is not None:
+                    same_target = (
+                        existing is not None
+                        and int(existing["chat_id"]) == chat_id
+                        and existing.get("thread_id") == tid
+                    )
+                    if same_target and existing is not None:
                         try:
                             res = await self.telegram.aedit_message_text(chat_id, int(existing["message_id"]), text)
                             msg_id = int(res.get("message_id", existing["message_id"]))

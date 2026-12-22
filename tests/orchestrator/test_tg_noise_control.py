@@ -56,6 +56,8 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.releases), stderr="")
             if argv[1:3] == ["release", "view"]:
                 tag = argv[3]
+                if tag not in self.release_details:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="transient failure")
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.release_details[tag]), stderr="")
             if argv[1:3] == ["issue", "list"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.issues), stderr="")
@@ -248,6 +250,40 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【arch-harness · 发版】v0.4.1", str(payload["text"]))
         self.assertIn("#18 Init deadlock", str(payload["text"]))
         self.assertIn("#99", str(payload["text"]))
+
+    async def test_release_poll_partial_failure_does_not_respam(self) -> None:
+        self.releases = [{"tagName": "v0.1.0", "name": "Base", "isDraft": False, "url": "https://ex/v0.1.0"}]
+        self.assertEqual(await self.sched.tick_release_poll(self.proj_b), [])
+
+        self.releases = [
+            {"tagName": "v0.2.0", "name": "Good", "isDraft": False, "url": "https://ex/v0.2.0"},
+            {"tagName": "v0.2.1", "name": "Flaky", "isDraft": False, "url": "https://ex/v0.2.1"},
+            {"tagName": "v0.1.0", "name": "Base", "isDraft": False, "url": "https://ex/v0.1.0"},
+        ]
+        self.release_details["v0.2.0"] = {
+            "tagName": "v0.2.0",
+            "name": "Good",
+            "body": "First release",
+            "url": "https://ex/v0.2.0",
+        }
+        with self.assertRaises(RuntimeError):
+            await self.sched.tick_release_poll(self.proj_b)
+        await self.dispatcher.flush_outbox_once()
+        self.assertEqual(len(self.tg_calls), 1)
+        self.assertIn("v0.2.0", str(self.tg_calls[0][1]["text"]))
+
+        # Now v0.2.1 recovers: only v0.2.1 should be sent, v0.2.0 MUST NOT re-spam
+        self.release_details["v0.2.1"] = {
+            "tagName": "v0.2.1",
+            "name": "Flaky",
+            "body": "Second release",
+            "url": "https://ex/v0.2.1",
+        }
+        announced = await self.sched.tick_release_poll(self.proj_b)
+        self.assertEqual(announced, ["v0.2.1"])
+        await self.dispatcher.flush_outbox_once()
+        self.assertEqual(len(self.tg_calls), 2)
+        self.assertIn("v0.2.1", str(self.tg_calls[1][1]["text"]))
 
     async def test_new_issue_poll_seed_single_and_batch_coalesce(self) -> None:
         self.issues = [{"number": 5, "title": "Old", "labels": []}]

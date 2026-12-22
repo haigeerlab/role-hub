@@ -191,9 +191,8 @@ class RoleHubScheduler:
             announced.append(tag)
             seen_list.insert(0, tag)
             seen_set.add(tag)
-
-        if announced:
             self._dispatcher.store.set_poll_watermark(proj.project_id, "release", {"seen_tags": seen_list[:50]})
+
         return announced
 
     async def tick_new_issue_poll(self, proj: ProjectConfig) -> list[int]:

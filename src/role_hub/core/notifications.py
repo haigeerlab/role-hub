@@ -140,6 +140,8 @@ def is_t4_pending_check(check: dict[str, object]) -> bool:
     conclusion = str(check.get("conclusion", "")).lower()
     status = str(check.get("status", "")).lower()
     description = str(check.get("description", "")).lower()
+    if state == "success" or conclusion == "success":
+        return False
     return (
         state in _T4_PENDING_STATES
         or conclusion in _T4_PENDING_STATES

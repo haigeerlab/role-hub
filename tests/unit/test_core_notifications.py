@@ -226,6 +226,9 @@ class TestCoreNotifications(unittest.TestCase):
             is_t4_pending_check({"context": "autopilot/t4-guard", "state": "ERROR", "description": "run /t4-approve"})
         )
         self.assertFalse(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "SUCCESS"}))
+        self.assertFalse(
+            is_t4_pending_check({"context": "autopilot/t4-guard", "state": "SUCCESS", "description": "/t4-approve"})
+        )
 
     def test_card_formatters(self) -> None:
         issues = [(i, f"Issue {i}") for i in range(1, 8)]
