@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -144,16 +145,28 @@ def ensure_managed_pr(
             return None
         active = [pr for pr in found if pr.get("state") == "OPEN"]
         matches = active or [pr for pr in found if pr.get("state") == "MERGED" and pr.get("headRefOid") == head]
+        if not matches and all(pr.get("state") == "MERGED" for pr in found):
+            return None
         if len(matches) != 1:
             raise RuntimeError("managed branch has ambiguous or closed pull requests")
         pr = matches[0]
-        if (pr.get("baseRefName") != base or pr.get("headRefOid") != head
-                or str(pr.get("body") or "").strip() != body.strip()
+        if (pr.get("baseRefName") != base or str(pr.get("body") or "").strip() != body.strip()
                 or type(pr.get("number")) is not int or pr["number"] <= 0):
             raise RuntimeError("managed PR has changed or lacks verified issue association")
         return pr
 
-    existing = lookup()
+    def confirmed_lookup(*, after_create: bool = False) -> dict[str, Any] | None:
+        for attempt in range(3):
+            pr = lookup()
+            if pr is None and not after_create:
+                return None
+            if pr is not None and pr.get("headRefOid") == head:
+                return pr
+            if attempt < 2:
+                time.sleep(2)
+        raise RuntimeError("managed PR head could not be verified")
+
+    existing = confirmed_lookup()
     if existing:
         return existing
     path = write_body(body)
@@ -162,7 +175,7 @@ def ensure_managed_pr(
                    "--title", f"fix: 交付工单 #{issue_id}", "--body-file", str(path)], timeout=60.0)
     finally:
         path.unlink(missing_ok=True)
-    confirmed = lookup()
+    confirmed = confirmed_lookup(after_create=True)
     if confirmed is None:
         raise RuntimeError("managed PR creation could not be verified")
     return confirmed

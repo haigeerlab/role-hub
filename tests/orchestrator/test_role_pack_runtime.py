@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from role_hub.adapters.agy_runner import AgyRunner, build_agy_command
 from role_hub.adapters.github import GitHubAdapter
@@ -174,3 +176,26 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         t_qa2 = self._make_task(6, "owner", "qa")
         await self.dispatcher.execute_task(self.proj, t_qa2, "qa", 6, "verify staging", mode="accept-edits")
         self.assertEqual(self.agy.calls[-1]["model"], "custom-qa-model")
+
+
+    async def test_tg_managed_development_delivers_pr_without_caller_pr_body(self) -> None:
+        proj = replace(self.proj, release_flow=True)
+        self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, 7),))
+        task = self._make_task(7, "owner", "dev-hotfix")
+        head = "a" * 40
+        result = {"ok": True, "structured_output": {
+            "schemaVersion": 1, "role": "dev-hotfix", "status": "PASS", "summary": "complete",
+            "artifacts": [], "checklistItems": [], "signoffAction": "NONE", "headSha": head,
+            "needsOwner": False, "ownerReason": None,
+        }}
+        with (patch.object(self.agy, "arun_role", AsyncMock(return_value=result)),
+              patch("role_hub.orchestrator.issue_control.ensure_development_worktree", return_value=self.root),
+              patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()),
+              patch("role_hub.orchestrator.development_delivery.deliver_pr",
+                    AsyncMock(return_value={"number": 11})) as deliver):
+            outcome = await self.dispatcher.execute_task(proj, task, "dev-hotfix", 7,
+                                                         "TG start", mode="accept-edits")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(self.store.get_task(task)["status"], "PASS")
+        deliver.assert_awaited_once_with(self.dispatcher, proj, 7, self.root, head)
+        self.assertEqual(self.store.get_poll_watermark(proj.project_id, "development_pr:7")["pr"], 11)

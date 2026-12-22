@@ -10,7 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from role_hub.adapters import github_pr
+from role_hub.adapters import git_worktree, github_pr
+from role_hub.core.models import TaskStatus
 from role_hub.orchestrator import development_delivery
 from role_hub.orchestrator.project_config import ProjectConfig
 
@@ -24,11 +25,16 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
         self.store.get_issue_creation_notice.return_value = {"event_id": 1}
         self.store.has_issue_closure.return_value = False
         self.store.get_poll_watermark.return_value = None
+        self.store.list_active_worktrees.return_value = [{"worktree_path": str(self.path),
+                                                        "branch_name": "rolehub/issue-7"}]
         self.github = SimpleNamespace(
             aget_issue=AsyncMock(return_value={"number": 7, "state": "OPEN"}),
             aensure_managed_pr=AsyncMock(return_value={"number": 10, "body": "Refs #7", "headRefOid": self.head}),
         )
         self.d = SimpleNamespace(store=self.store, github=self.github)
+        context = patch.object(development_delivery, "delivery_context", return_value="c" * 64)
+        context.start()
+        self.addCleanup(context.stop)
 
     async def test_managed_issue_submits_exact_committed_head(self) -> None:
         with patch.object(development_delivery, "push_managed_development_head", return_value=self.head) as push:
@@ -90,3 +96,77 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
             records[0]["body"] = "Refs #99"
             with self.assertRaises(RuntimeError):
                 github_pr.ensure_managed_pr(*args)
+
+
+    async def test_changed_git_delivery_settings_are_rejected(self) -> None:
+        self.store.get_poll_watermark.side_effect = lambda _, key: (
+            {"fingerprint": "different"} if key.startswith("development_git_context:") else None
+        )
+        with patch.object(development_delivery, "push_managed_development_head") as push:
+            with self.assertRaisesRegex(RuntimeError, "settings have changed"):
+                await development_delivery.deliver_pr(self.d, self.proj, 7, self.path, self.head)
+        push.assert_not_called()
+
+    async def test_cancel_during_delivery_is_cancelled_not_retryable(self) -> None:
+        self.d._enqueue_tg_alert = Mock()
+
+        async def cancel(*args):
+            self.store.get_poll_watermark.return_value = {"state": "paused"}
+            raise RuntimeError("delivery interrupted")
+
+        with patch.object(development_delivery, "deliver_pr", side_effect=cancel):
+            self.assertFalse(await development_delivery.finish_delivery(
+                self.d, self.proj, "task", 7, self.path, self.head, None, None, None,
+            ))
+        self.store.complete_task.assert_called_once_with("task", TaskStatus.CANCELLED)
+        self.d._enqueue_tg_alert.assert_not_called()
+
+    def test_verified_push_against_advanced_base_and_safe_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            bare = root / "remote.git"
+            worktrees = root / "worktrees"
+            repo.mkdir()
+
+            def git(path: Path, *args: str) -> str:
+                return subprocess.run(["git", "-C", str(path), *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.name", "Tester")
+            git(repo, "config", "user.email", "tester@example.invalid")
+            git(repo, "commit", "--allow-empty", "-m", "initial")
+            git(root, "init", "--bare", str(bare))
+            git(repo, "push", str(bare), "main")
+            git(repo, "remote", "add", "origin", "https://github.com/owner/plugin.git")
+            branch = "rolehub/issue-7"
+            wt = git_worktree.create_worktree(repo, worktrees, branch, base_ref="main")
+            (wt / "readme.txt").write_text("change", encoding="utf-8")
+            git(wt, "add", "readme.txt")
+            git(wt, "commit", "-m", "docs: change")
+            head = git(wt, "rev-parse", "HEAD")
+            git(repo, "commit", "--allow-empty", "-m", "advanced base")
+            git(repo, "push", str(bare), "main")
+            real_git = git_worktree._run_git
+
+            def redirect(path, args, **kwargs):
+                if args[0] in {"ls-remote", "fetch", "push"}:
+                    args = [str(bare) if arg == "origin" else arg for arg in args]
+                return real_git(path, args, **kwargs)
+
+            with patch.object(git_worktree, "_run_git", side_effect=redirect):
+                args = (repo, wt, worktrees, "owner/plugin", "main", branch, head,
+                        lambda path: path == str(wt.resolve()))
+                self.assertEqual(git_worktree.push_managed_development_head(*args), head)
+                self.assertEqual(git_worktree.push_managed_development_head(*args), head)
+                self.assertEqual(git(bare, "rev-parse", f"refs/heads/{branch}"), head)
+                (wt / "readme.txt").write_text("dirty", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    git_worktree.push_managed_development_head(*args)
+                git(wt, "add", "readme.txt")
+                git(wt, "commit", "-m", "Fixes:#7")
+                new_head = git(wt, "rev-parse", "HEAD")
+                with self.assertRaisesRegex(RuntimeError, "automatic issue-closing"):
+                    git_worktree.push_managed_development_head(*args[:6], new_head, args[-1])
+                self.assertEqual(git(bare, "rev-parse", f"refs/heads/{branch}"), head)

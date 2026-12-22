@@ -465,13 +465,22 @@ def push_managed_development_head(
     if managed_worktree_head(repo, path, root, branch, registered_check) != head or get_dirty_files(path):
         raise RuntimeError("development worktree has changed or is not clean")
     base_ref = f"refs/heads/{base_branch}"
-    base = _run_git(repo, ["rev-parse", "--verify", base_ref], clean_git_env=True)
-    if base.returncode or not is_valid_sha40(base.stdout.strip()) or base.stdout.strip() == head:
+    live = _run_git(repo, ["ls-remote", "--heads", "origin", base_ref], clean_git_env=True)
+    fields = live.stdout.strip().split()
+    if live.returncode or len(fields) != 2 or fields[1] != base_ref or not is_valid_sha40(fields[0]):
+        raise RuntimeError("development target branch could not be verified")
+    base = fields[0]
+    if _run_git(repo, ["cat-file", "-e", f"{base}^{{commit}}"], clean_git_env=True).returncode:
+        fetched = _run_git(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", base],
+                           timeout_sec=90.0, clean_git_env=True)
+        if fetched.returncode:
+            raise RuntimeError("development target commit unavailable")
+    common = _run_git(repo, ["merge-base", base, head], clean_git_env=True)
+    if common.returncode or not is_valid_sha40(common.stdout.strip()) or common.stdout.strip() == head:
         raise RuntimeError("development branch has no verified implementation commit")
-    if _run_git(repo, ["merge-base", "--is-ancestor", base.stdout.strip(), head], clean_git_env=True).returncode:
-        raise RuntimeError("development branch does not descend from configured base")
-    commits = _run_git(repo, ["log", "--format=%B", f"{base.stdout.strip()}..{head}"], clean_git_env=True)
-    forbidden = r"(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolv(?:e|es|ed))\s*:?\s+(?:[\w.-]+/[\w.-]+)?#[0-9]+\b"
+    commits = _run_git(repo, ["log", "--format=%B", f"{base}..{head}"], clean_git_env=True)
+    forbidden = (r"(?i)\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)"
+                 r"(?:\s*:\s*|\s+)(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+\b")
     if commits.returncode or re.search(forbidden, commits.stdout):
         raise RuntimeError("development commit contains automatic issue-closing language")
     if remote_issue_branch_head(repo, branch, head) is None:

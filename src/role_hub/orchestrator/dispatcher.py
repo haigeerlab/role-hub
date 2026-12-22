@@ -1264,6 +1264,7 @@ class RoleHubDispatcher:
                         self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 try:
+                    await development_delivery.prepare_context(self, proj, issue_id)
                     workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
@@ -1403,23 +1404,10 @@ class RoleHubDispatcher:
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                 return {"ok": False, "cancelled": True}
-            if managed_delivery:
-                try:
-                    pr = await development_delivery.deliver_pr(self, proj, issue_id, workdir, parsed_res.head_sha)
-                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
-                    self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
-                    if idem_key:
-                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
-                    self._enqueue_tg_alert(proj, f"#{issue_id} PR 交付未完成，已保留提交，可重试。",
-                                           thread_id=reply_thread_id)
-                    return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
-                self.store.set_poll_watermark(proj.project_id, f"development_pr:{issue_id}", {
-                    "pr": pr["number"], "head": parsed_res.head_sha, "base": proj.staging_branch,
-                })
-                self._enqueue_tg_alert(
-                    proj, f"#{issue_id} 已提交 PR #{pr['number']}，等待 CI 和合并门禁。",
-                    detail_url=f"https://github.com/{proj.repo}/pull/{pr['number']}", thread_id=reply_thread_id,
-                )
+            if managed_delivery and not await development_delivery.finish_delivery(
+                self, proj, task_id, issue_id, workdir, parsed_res.head_sha, idem_key, reply_thread_id, stop_event,
+            ):
+                return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
 
             new_conv = run_res.get("conversation_id") or conv_id
             self.store.upsert_session(proj.project_id, issue_id, role_id, new_conv, turn_count + 1, "ACTIVE")
