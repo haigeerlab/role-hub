@@ -188,9 +188,13 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
             "artifacts": [], "checklistItems": [], "signoffAction": "NONE", "headSha": head,
             "needsOwner": False, "ownerReason": None,
         }}
+        def workspace(*args):
+            self.assertEqual(prepare.await_count, 1)
+            return self.root
+
         with (patch.object(self.agy, "arun_role", AsyncMock(return_value=result)),
-              patch("role_hub.orchestrator.issue_control.ensure_development_worktree", return_value=self.root),
-              patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()),
+              patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()) as prepare,
+              patch("role_hub.orchestrator.issue_control.ensure_development_worktree", side_effect=workspace),
               patch("role_hub.orchestrator.development_delivery.deliver_pr",
                     AsyncMock(return_value={"number": 11})) as deliver):
             outcome = await self.dispatcher.execute_task(proj, task, "dev-hotfix", 7,

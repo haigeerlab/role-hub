@@ -197,3 +197,6 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(chmod_digest, original)
             (hook_dir / "reference-transaction").write_text("# fixture\n", encoding="utf-8")
             self.assertNotEqual(delivery_context(repo), chmod_digest)
+            git("config", "core.hooksPath", "")
+            with self.assertRaisesRegex(RuntimeError, "empty Git hooks path"):
+                delivery_context(repo)

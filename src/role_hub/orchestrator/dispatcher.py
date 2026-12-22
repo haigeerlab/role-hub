@@ -1264,8 +1264,8 @@ class RoleHubDispatcher:
                         self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 try:
-                    workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
                     await development_delivery.prepare_context(self, proj, issue_id)
+                    workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
                     if idem_key:

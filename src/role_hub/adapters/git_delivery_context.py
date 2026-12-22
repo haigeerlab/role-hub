@@ -23,7 +23,10 @@ def delivery_context(repo_path: str | Path) -> str:
         if not setting.partition("\n")[0].lower().startswith("branch."):
             digest.update(f"{origin}\0{setting}\0".encode())
     if configured_hooks.returncode == 0:
-        hooks = repo / configured_hooks.stdout.strip()
+        configured_path = configured_hooks.stdout.strip()
+        if not configured_path:
+            raise RuntimeError("empty Git hooks path")
+        hooks = repo / configured_path
     else:
         default = _run_git(repo, ["rev-parse", "--git-path", "hooks"], clean_git_env=True)
         if default.returncode or not default.stdout.strip():
