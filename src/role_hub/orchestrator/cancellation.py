@@ -35,7 +35,8 @@ def _cancel_one_issue(dispatcher: RoleHubDispatcher, proj: ProjectConfig, issue_
 
 
 async def cancel_intake_or_issue(
-    dispatcher: RoleHubDispatcher, proj: ProjectConfig, issue_id: int, from_id: int | None, thread_id: int | None
+    dispatcher: RoleHubDispatcher, proj: ProjectConfig, issue_id: int, from_id: int | None, thread_id: int | None,
+    *, controls_verified: bool = False,
 ) -> dict[str, Any]:
     close_reason = dispatcher.store.get_issue_close_reason(proj.project_id, issue_id)
     if close_reason is not None and close_reason != CloseReason.CANCELLED.value:
@@ -44,6 +45,15 @@ async def cancel_intake_or_issue(
             thread_id=thread_id, disable_notification=True,
         )
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue already closed for another reason").to_dict()
+    if proj.release_flow and not controls_verified:
+        if close_reason == CloseReason.CANCELLED.value:
+            return ok_envelope({"action": "already_cancelled", "issue": issue_id}).to_dict()
+        from role_hub.orchestrator.issue_control import control_buttons
+        dispatcher._enqueue_tg_alert(
+            proj, f"请使用工单 #{issue_id} 的取消按钮确认清理。", thread_id=thread_id,
+            reply_markup={"inline_keyboard": [control_buttons(dispatcher, proj, issue_id, thread_id)]},
+        )
+        return ok_envelope({"action": "confirmation_required", "issue": issue_id}).to_dict()
     draft = dispatcher.store.find_intake_mother(proj.project_id, issue_id)
     cancelled_children: list[str] = []
     retained_children: list[str] = []
@@ -91,7 +101,7 @@ async def cancel_intake_or_issue(
         summary += "\n保留子单：" + "、".join(retained_children)
     dispatcher._enqueue_tg_alert(proj, summary, thread_id=thread_id, disable_notification=True)
     notice = dispatcher.store.get_issue_creation_notice(proj.project_id, issue_id)
-    if draft is not None and notice and notice.get("message_id"):
+    if not proj.release_flow and draft is not None and notice and notice.get("message_id"):
         dispatcher.store.enqueue_outbox("telegram", "edit_reply_markup", {
             "chat_id": proj.tg_chat_id,
             "message_id": int(notice["message_id"]),

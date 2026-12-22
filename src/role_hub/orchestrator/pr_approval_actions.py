@@ -16,6 +16,7 @@ from role_hub.core.pr_approvals import (
     PrSnapshot,
     evaluate_pr_approvals,
 )
+from role_hub.orchestrator.architecture_review import approval_review_passed
 
 CONFIRM_TTL_SEC = 60
 _METHOD_LABELS: dict[str, str] = {
@@ -76,6 +77,7 @@ async def handle_pr_merge_request(
         "rule_id": str(act_payload.get("rule_id") or ""),
         "action": action_kind.value,
         "base_ref": str(act_payload.get("base_ref") or ""),
+        "base_sha": str(act_payload.get("base_sha") or ""),
         "head_sha": str(act_payload.get("head_sha") or ""),
         "url": url,
         "requested_by": from_id,
@@ -283,6 +285,15 @@ async def execute_pr_approval_action(
         )
         _mark_terminal(dispatcher, chat_id, msg_id, detail, url)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, err_msg).to_dict()
+
+    if proj.release_flow and (act_payload.get("base_sha") != snap.base_sha
+                              or not approval_review_passed(dispatcher, proj, raw_pr)):
+        dispatcher._audit(
+            "pr_action_rejected", project=proj.project_id, pr=pr_number, rule=rule_id,
+            action=action_kind.value, user=from_id, reason="missing current architecture review",
+        )
+        _mark_terminal(dispatcher, chat_id, msg_id, "⚠️ 架构师审查失效 · 等待 AGY 复审", url)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "missing current architecture review").to_dict()
 
     if action_kind == ApprovalActionKind.APPROVE_T4:
         dispatcher.store.enqueue_outbox(

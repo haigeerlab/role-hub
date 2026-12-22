@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import subprocess
 import time
 from typing import Any
 
@@ -18,7 +19,7 @@ from role_hub.core.notifications import (
     resolve_notification_thread,
     should_emit_health_alert,
 )
-from role_hub.orchestrator import dashboards, pr_approval_poll
+from role_hub.orchestrator import dashboards, pr_approval_poll, release_flow
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 
@@ -133,7 +134,7 @@ class RoleHubScheduler:
 
     async def tick_deploy_poll(self, proj: ProjectConfig) -> dict[str, Any] | None:
         """Poll GitHub Actions deploy workflow for a new immutable headSha."""
-        if not proj.deploy_workflow.strip():
+        if proj.release_flow or not proj.deploy_workflow.strip():
             return None
         runs = await self._dispatcher.github.alist_deploy_runs(proj.repo, proj.deploy_workflow, limit=5)
         for run in runs:
@@ -148,8 +149,14 @@ class RoleHubScheduler:
         """Poll published GitHub releases and emit quiet P1 cards to the announce thread."""
         if not proj.watch_releases:
             return []
+        if proj.release_flow:
+            try:
+                await release_flow.close_completed_mothers(self._dispatcher, proj)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                pass  # A failed mother reconciliation must not block new release discovery.
         releases = await self._dispatcher.github.alist_releases(proj.repo, limit=5)
-        published = [r for r in releases if not r.get("isDraft") and r.get("tagName")]
+        published = [r for r in releases if not r.get("isDraft") and r.get("tagName")
+                     and (not proj.release_flow or not r.get("isPrerelease"))]
         wm = self._dispatcher.store.get_poll_watermark(proj.project_id, "release")
         if wm is None:
             seeded = [str(r["tagName"]) for r in published][:50]
@@ -158,15 +165,34 @@ class RoleHubScheduler:
 
         seen_list = [str(t) for t in wm.get("seen_tags", [])]
         seen_set = set(seen_list)
+        now = int(time.time())
+        raw_pending = wm.get("pending_tags") or {}
+        pending_tags = {
+            tag: value if isinstance(value, dict) else {"first": now, "retry_at": int(value), "failures": 0}
+            for tag, value in (raw_pending.items() if isinstance(raw_pending, dict) else ((t, 0) for t in raw_pending))
+        }
         announced: list[str] = []
+        existing_pending = set(pending_tags)
         for rel in published:
             tag = str(rel["tagName"])
             if tag in seen_set:
                 continue
-            detail = await self._dispatcher.github.aget_release(proj.repo, tag)
+            try:
+                detail = await self._dispatcher.github.aget_release(proj.repo, tag)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                if not proj.release_flow:
+                    raise
+                continue
             body = str(detail.get("body") or "")
-            issue_nums = extract_issue_numbers_from_text(body)[:5]
+            issue_nums = [] if proj.release_flow else extract_issue_numbers_from_text(body)[:5]
             closed_issues: list[tuple[int, str]] = []
+            if proj.release_flow:
+                try:
+                    closed_issues, retry = await release_flow.close_released_issues(self._dispatcher, proj, rel)
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    retry = True
+                if retry:
+                    pending_tags[tag] = {"first": now, "retry_at": now + 300, "failures": 0}
             for num in issue_nums:
                 title = ""
                 try:
@@ -214,7 +240,35 @@ class RoleHubScheduler:
             announced.append(tag)
             seen_list.insert(0, tag)
             seen_set.add(tag)
-            self._dispatcher.store.set_poll_watermark(proj.project_id, "release", {"seen_tags": seen_list[:50]})
+            self._dispatcher.store.set_poll_watermark(
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
+            )
+        if proj.release_flow:
+            # Process eligible historical retries independently, then retain the newest bounded queue.
+            for tag in existing_pending & pending_tags.keys():
+                entry = pending_tags[tag]
+                if entry["first"] + 7 * 86400 < now or entry["failures"] >= 3:
+                    pending_tags.pop(tag, None)
+                    continue
+                if entry["retry_at"] > now:
+                    continue
+                try:
+                    pending_rel = next((r for r in published if r["tagName"] == tag), None)
+                    if pending_rel is None:
+                        pending_rel = await self._dispatcher.github.aget_release(proj.repo, tag)
+                    _, retry = await release_flow.close_released_issues(self._dispatcher, proj, pending_rel)
+                    entry["failures"] = 0
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+                    retry = True
+                    entry["failures"] += 1
+                if retry and entry["failures"] < 3:
+                    entry["retry_at"] = now + 300
+                else:
+                    pending_tags.pop(tag, None)
+            pending_tags = dict(sorted(pending_tags.items(), key=lambda pair: pair[1]["first"], reverse=True)[:5])
+            self._dispatcher.store.set_poll_watermark(
+                proj.project_id, "release", {"seen_tags": seen_list[:50], "pending_tags": pending_tags},
+            )
 
         return announced
 
@@ -259,7 +313,7 @@ class RoleHubScheduler:
                         labels,
                         url,
                         author=author,
-                        handoff_roles=derive_next_handoff_roles(labels),
+                        handoff_roles=derive_next_handoff_roles(labels, release_flow=proj.release_flow),
                     )
                     self._dispatcher._enqueue_tg_alert(
                         proj,
@@ -338,7 +392,7 @@ class RoleHubScheduler:
             labels = {str(lbl["name"]) if isinstance(lbl, dict) else str(lbl) for lbl in iss.get("labels", [])}
             if "stage:changes-requested" in labels:
                 changes_req.append(num)
-            if "stage:in-staging" in labels:
+            if "stage:in-staging" in labels and not proj.release_flow:
                 if "ui-change" in labels and "signoff:design" not in labels:
                     design_pending.append(num)
                 if "needs:security" in labels and "signoff:security" not in labels:

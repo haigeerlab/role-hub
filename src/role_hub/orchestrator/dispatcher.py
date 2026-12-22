@@ -6,8 +6,8 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,6 +46,7 @@ from role_hub.core.models import (
 )
 from role_hub.core.notifications import (
     NotificationTarget,
+    extract_issue_numbers_from_text,
     resolve_notification_thread,
     truncate_tg_message,
 )
@@ -57,130 +58,16 @@ from role_hub.core.parsers import (
     validate_role_result,
     validate_tg_update,
 )
-from role_hub.core.pr_approvals import PrApprovalPolicy, parse_pr_approval_policy
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
-from role_hub.orchestrator import cancellation, tg_callbacks, visual_delivery
+from role_hub.orchestrator import cancellation, issue_control, tg_callbacks, visual_delivery
 from role_hub.orchestrator.intake_flow import IntakeController
+from role_hub.orchestrator.project_config import DEFAULT_SECURITY_GLOBS as DEFAULT_SECURITY_GLOBS
+from role_hub.orchestrator.project_config import ProjectConfig
+from role_hub.orchestrator.project_config import load_projects_config as load_projects_config
 from role_hub.orchestrator.role_prompt import assemble_role_prompt
 from role_hub.orchestrator.tickets import dispatch_bridge_ticket_action
-
-DEFAULT_SECURITY_GLOBS = (
-    "CONSTRAINTS.md",
-    "**/*auth*",
-    "**/*auth*/**",
-    "**/*security*",
-    "**/*security*/**",
-    "**/*secret*",
-    "**/*secret*/**",
-    ".github/workflows/**",
-)
-
-
-@dataclass(frozen=True)
-class ProjectConfig:
-    project_id: str
-    tg_chat_id: int
-    repo: str
-    local_path: str
-    worktree_root: str
-    staging_branch: str = "main"
-    staging_url: str = ""
-    deploy_workflow: str = "deploy-staging.yml"
-    ui_globs: tuple[str, ...] = ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md")
-    arch_globs: tuple[str, ...] = ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md")
-    security_globs: tuple[str, ...] = DEFAULT_SECURITY_GLOBS
-    owner_tg_ids: frozenset[int] = field(default_factory=frozenset)
-    collaborator_tg_ids: frozenset[int] = field(default_factory=frozenset)
-    feature_topic_ids: frozenset[int] = field(default_factory=frozenset)
-    default_thread_id: int | None = None
-    topic_ids: frozenset[int] = field(default_factory=frozenset)
-    announce_thread_id: int | None = None
-    ops_thread_id: int | None = None
-    watch_releases: bool = True
-    watch_new_issues: bool = True
-    pr_approvals: PrApprovalPolicy = field(default_factory=PrApprovalPolicy)
-    description: str = ""
-    project_board_url: str = ""
-    tg_ui_mode: str = "html"
-    enable_pinned_dashboards: bool = True
-    enable_reactions: bool = False
-    project_board_name: str = ""
-    enable_intake_flow: bool = False
-    enable_auto_topics: bool = False
-
-
-def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
-    raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("schemaVersion") != 1:
-        raise ValueError("projects.yaml must have schemaVersion: 1")
-    items = raw.get("projects")
-    if not isinstance(items, list):
-        raise ValueError("projects.yaml missing 'projects' list")
-    out: dict[str, ProjectConfig] = {}
-    seen_chat_topics: dict[tuple[int, int], str] = {}
-    for entry in items:
-        if not isinstance(entry, dict):
-            continue
-        pid = str(entry["project_id"])
-        chat_id = int(entry["tg_chat_id"])
-        raw_default_tid = entry.get("default_thread_id")
-        default_tid = int(raw_default_tid) if raw_default_tid is not None else None
-        topic_ids = frozenset(int(x) for x in entry.get("topic_ids", ()))
-        for tid in topic_ids | ({default_tid} if default_tid is not None else set()):
-            prev = seen_chat_topics.get((chat_id, tid))
-            if prev is not None and prev != pid:
-                raise ValueError(
-                    f"duplicate static topic_id {tid} in chat {chat_id} claimed by '{prev}' and '{pid}'"
-                )
-            seen_chat_topics[(chat_id, tid)] = pid
-        raw_announce_tid = entry.get("announce_thread_id")
-        announce_tid = int(raw_announce_tid) if raw_announce_tid is not None else None
-        raw_ops_tid = entry.get("ops_thread_id")
-        ops_tid = int(raw_ops_tid) if raw_ops_tid is not None else None
-        if "deploy_workflow" in entry:
-            raw_dw = entry["deploy_workflow"]
-            deploy_workflow = "" if raw_dw is None else str(raw_dw)
-        else:
-            deploy_workflow = "deploy-staging.yml"
-        staging_branch = str(entry.get("staging_branch", "main"))
-        pr_approvals = parse_pr_approval_policy(entry, staging_branch=staging_branch)
-        out[pid] = ProjectConfig(
-            project_id=pid,
-            tg_chat_id=chat_id,
-            repo=str(entry["repo"]),
-            local_path=str(entry["local_path"]),
-            worktree_root=str(entry["worktree_root"]),
-            staging_branch=staging_branch,
-            staging_url=str(entry.get("staging_url", "")),
-            deploy_workflow=deploy_workflow,
-            ui_globs=tuple(entry.get("ui_globs", ("**/*.tsx", "**/*.css", "**/tokens.json", "DESIGN.md"))),
-            arch_globs=tuple(
-                entry.get("arch_globs", ("package.json", "pyproject.toml", "**/openapi.yaml", "CONSTRAINTS.md"))
-            ),
-            security_globs=tuple(entry.get("security_globs", DEFAULT_SECURITY_GLOBS)),
-            owner_tg_ids=frozenset(int(x) for x in entry.get("owner_tg_ids", ())),
-            collaborator_tg_ids=frozenset(int(x) for x in entry.get("collaborator_tg_ids", ())),
-            feature_topic_ids=frozenset(int(x) for x in entry.get("feature_topic_ids", ())),
-            default_thread_id=default_tid,
-            topic_ids=topic_ids,
-            announce_thread_id=announce_tid,
-            ops_thread_id=ops_tid,
-            watch_releases=bool(entry.get("watch_releases", True)),
-            watch_new_issues=bool(entry.get("watch_new_issues", True)),
-            pr_approvals=pr_approvals,
-            description=str(entry.get("description", "")),
-            project_board_url=str(entry.get("project_board_url", "")),
-            tg_ui_mode="plain" if str(entry.get("tg_ui_mode", "html")).lower() == "plain" else "html",
-            enable_pinned_dashboards=bool(entry.get("enable_pinned_dashboards", True)),
-            enable_reactions=bool(entry.get("enable_reactions", False)),
-            project_board_name=str(entry.get("project_board_name", "")),
-            enable_intake_flow=bool(entry.get("enable_intake_flow", False)),
-            enable_auto_topics=bool(entry.get("enable_auto_topics", False)),
-        )
-    return out
-
 
 _VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 _VALID_AGY_MODES = frozenset({"plan", "accept-edits", "auto"})
@@ -224,6 +111,9 @@ class RoleHubDispatcher:
         self._paused_projects: set[str] = set()
         self.last_agy_health: dict[str, Any] = {"ok": True, "error_code": None, "checked_at": 0}
         self._task_events: dict[str, asyncio.Event] = {}
+        self._issue_stop_events: dict[str, threading.Event] = {}
+        self._architecture_review_lock = asyncio.Lock()
+        self._architecture_review_inflight: set[tuple[str, int]] = set()
         self._workspace_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.issue_creation_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -585,6 +475,12 @@ class RoleHubDispatcher:
             self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED)
             return ok_envelope({"action": "ignore", "reason": route.reason}).to_dict()
 
+        if route.action == "mention" and not proj.enables_role(route.target_role or ""):
+            return issue_control.reject_release_update(
+                self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+                "role disabled for project", "当前项目采用发布关单流程，请使用产品、开发或架构师。",
+            )
+
         # Commands execute immediately (0 Token) with strict idempotency replay guard
         if route.action == "command":
             claim = self.store.enqueue_task_and_advance_tg_cursor(
@@ -649,6 +545,25 @@ class RoleHubDispatcher:
             self.store.complete_idempotency_key(idem_key, IdemState.SUCCEEDED, response=res)
             return res
 
+        issue_id = 0
+        target_role = route.target_role or "qa"
+        if proj.release_flow:
+            refs = extract_issue_numbers_from_text(parsed["text"])
+            issue_id = refs[0] if len(refs) == 1 else 0
+            if target_role in {"developer", "dev-feature", "dev-hotfix"}:
+                target_role = "dev-hotfix"
+                if issue_id <= 0:
+                    return issue_control.reject_release_update(
+                        self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_CONTRACT_INVALID,
+                        "development requires open issue", "请指定有效工单 #ID 或使用开始开发按钮。",
+                    )
+
+        if issue_control.blocked(self, proj, issue_id):
+            return issue_control.reject_release_update(
+                self, proj, parsed, idem_key, req_hash, thread_id, ErrorCode.ERR_LOCK_BUSY,
+                "issue is paused or closed", f"工单 #{issue_id} 已暂停或关闭。",
+            )
+
         # Guard 3: Atomic idempotency claim + task enqueue BEFORE advancing Bot cursor
         if self.is_project_paused(proj.project_id):
             self._enqueue_tg_alert(
@@ -661,9 +576,9 @@ class RoleHubDispatcher:
                 request_hash=req_hash,
                 task_spec={
                     "project_id": proj.project_id,
-                    "issue_id": 0,
+                    "issue_id": issue_id,
                     "from_role": route.permission.value,
-                    "to_role": route.target_role or "qa",
+                    "to_role": target_role,
                     "mode": "tg_mention",
                     "payload": {"text": parsed["text"], "paused": True},
                 },
@@ -677,14 +592,15 @@ class RoleHubDispatcher:
             request_hash=req_hash,
             task_spec={
                 "project_id": proj.project_id,
-                "issue_id": 0,
+                "issue_id": issue_id,
                 "from_role": route.permission.value,
-                "to_role": route.target_role or "qa",
+                "to_role": target_role,
                 "mode": "tg_mention",
                 "payload": {
                     "text": parsed["text"],
                     "lane": route.lane,
                     "requires_owner_approval": route.requires_owner_approval,
+                    "execution_mode": "plan" if route.lane == "readonly-repro" else "accept-edits",
                 },
             },
         )
@@ -707,8 +623,8 @@ class RoleHubDispatcher:
             self.execute_task(
                 proj,
                 task_id,
-                route.target_role or "qa",
-                0,
+                target_role,
+                issue_id,
                 parsed["text"],
                 mode="plan" if route.lane == "readonly-repro" else "accept-edits",
                 reply_thread_id=thread_id,
@@ -721,7 +637,7 @@ class RoleHubDispatcher:
                 "action": "queued",
                 "project": proj.project_id,
                 "taskId": task_id,
-                "targetRole": route.target_role,
+                "targetRole": target_role,
                 "lane": route.lane,
             }
         ).to_dict()
@@ -834,6 +750,8 @@ class RoleHubDispatcher:
                     self.store.save_circuit(proj.project_id, issue_id, pair, 0, False, "owner approved")
             return ok_envelope({"approved": True, "args": list(args)}).to_dict()
         if cmd == "/deployed":
+            if proj.release_flow:
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "plugin project uses release closure").to_dict()
             issue_ids: list[int] = []
             sha = ""
             for tok in args:
@@ -1027,7 +945,8 @@ class RoleHubDispatcher:
             return ok_envelope(
                 {"paused": paused_val, "agyHealth": self.last_agy_health,
                  "activeTasks": self.store.count_active_tasks(), "lastGreenSha": last_green,
-                 "ticketCreateContractVersion": TICKET_CREATE_CONTRACT_VERSION}
+                 "ticketCreateContractVersion": TICKET_CREATE_CONTRACT_VERSION,
+                 "releaseFlow": bool(pid and pid in self.projects and self.projects[pid].release_flow)}
             ).to_dict()
 
         if action == "inbox":
@@ -1084,6 +1003,14 @@ class RoleHubDispatcher:
         proj = self.projects.get(req["project"])
         if proj is None:
             return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown project: {req['project']}").to_dict()
+        if issue_control.blocked(self, proj, int(req["issue"])):
+            return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue is paused or closed").to_dict()
+        if not proj.enables_role(req["to"]):
+            return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "role disabled for project").to_dict()
+        if proj.release_flow and req["to"] in {"developer", "dev-feature", "dev-hotfix"}:
+            if int(req["issue"]) <= 0:
+                return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "development requires issue").to_dict()
+            req = {**req, "to": "dev-hotfix"}
         idem_key = req["idempotencyKey"]
         req_hash = compute_request_hash(
             {
@@ -1119,7 +1046,7 @@ class RoleHubDispatcher:
             from_role="dev-feature",
             to_role=req["to"],
             mode=req["mode"],
-            payload={"message": req["message"], "artifacts": req.get("artifacts", [])},
+            payload={"message": req["message"], "artifacts": req.get("artifacts", []), "execution_mode": "plan"},
         )
         self.store.complete_idempotency_key(idem_key, IdemState.IN_PROGRESS, task_id=task_id)
         bg = asyncio.create_task(
@@ -1232,6 +1159,28 @@ class RoleHubDispatcher:
 
     # --- Execute role task with Guards 4 & 5 ---
     async def execute_task(
+        self, proj: ProjectConfig, task_id: str, role_id: str, issue_id: int, message: str, **kwargs: Any,
+    ) -> dict[str, Any]:
+        stop_event = issue_control.active_stop_event(self, proj, issue_id, task_id)
+        try:
+            if not proj.enables_role(role_id):
+                self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                if kwargs.get("idem_key"):
+                    self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
+                return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+            if proj.release_flow and role_id in {"developer", "dev-feature", "dev-hotfix"}:
+                if issue_id <= 0:
+                    self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
+                    if kwargs.get("idem_key"):
+                        self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
+                    return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
+                role_id = "dev-hotfix"
+            return await self._execute_task(proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs)
+        finally:
+            self._issue_stop_events.pop(task_id, None)
+            self._get_task_event(task_id).set()
+
+    async def _execute_task(
         self,
         proj: ProjectConfig,
         task_id: str,
@@ -1253,6 +1202,7 @@ class RoleHubDispatcher:
         cwd_override: str | Path | None = None,
         mirror_to_tg: bool = False,
         reply_thread_id: int | None = None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         evt = self._get_task_event(task_id)
         pair_key = f"{role_id}:developer"
@@ -1270,8 +1220,15 @@ class RoleHubDispatcher:
             return {"ok": False, "error_code": ErrorCode.ERR_CIRCUIT_OPEN.value}
 
         async with self._semaphore:
+            if issue_control.blocked(self, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
+                self.store.complete_task(task_id, TaskStatus.CANCELLED)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                return {"ok": False, "cancelled": True}
             if not self.store.try_mark_task_running(task_id):
                 self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_LOCK_BUSY)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
                 evt.set()
                 return {"ok": False, "error_code": ErrorCode.ERR_LOCK_BUSY.value}
 
@@ -1293,6 +1250,15 @@ class RoleHubDispatcher:
                 turn_count = 0
 
             workdir = Path(cwd_override) if cwd_override is not None else Path(proj.local_path)
+            if proj.release_flow and role_id == "dev-hotfix" and effective_mode != "plan":
+                try:
+                    workdir = issue_control.ensure_development_worktree(self, proj, issue_id)
+                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                    self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
+                    if idem_key:
+                        self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
+                    self._enqueue_tg_alert(proj, f"#{issue_id} 无法创建或恢复独立工作树", thread_id=reply_thread_id)
+                    return {"ok": False, "error_code": ErrorCode.ERR_WORKTREE_CONFLICT.value}
             constraints_file = workdir / "CONSTRAINTS.md"
             constraints_text = constraints_file.read_text(encoding="utf-8") if constraints_file.is_file() else ""
             issue_context = ""
@@ -1339,9 +1305,16 @@ class RoleHubDispatcher:
                     model=pack["model"],
                     conversation_id=conv_id,
                     on_start=lambda fp: self.store.update_task_fingerprint(task_id, fp),
+                    cancel_event=stop_event,
                 )
             finally:
                 cleanup_sandbox_dir(sandbox_dir, self.sandbox_root, task_id)
+
+            if issue_control.blocked(self, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
+                self.store.complete_task(task_id, TaskStatus.CANCELLED)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                return {"ok": False, "cancelled": True}
 
             if not run_res.get("ok"):
                 err_str = str(run_res.get("error_code") or ErrorCode.ERR_AGY_OFFLINE.value)
@@ -1445,6 +1418,11 @@ class RoleHubDispatcher:
                     evt.set()
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
 
+            if issue_control.blocked(self, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
+                self.store.complete_task(task_id, TaskStatus.CANCELLED)
+                if idem_key:
+                    self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
+                return {"ok": False, "cancelled": True}
             new_conv = run_res.get("conversation_id") or conv_id
             self.store.upsert_session(proj.project_id, issue_id, role_id, new_conv, turn_count + 1, "ACTIVE")
 
@@ -1684,6 +1662,12 @@ class RoleHubDispatcher:
                                 skipped += 1
                                 continue
                         await self.github.aclose_issue(payload["repo"], issue_id)
+                        closed_proj = self.projects.get(str(pid))
+                        if closed_proj and closed_proj.release_flow:
+                            notice = self.store.get_issue_creation_notice(closed_proj.project_id, issue_id)
+                            if notice and notice.get("message_id"):
+                                label = "✅ 已发布 · 已关闭" if payload.get("reason") == "released" else "已取消"
+                                issue_control.edit_controls(self, closed_proj, int(notice["message_id"]), [], label)
                         await self.intake.close_issue_topic_if_any(pid, issue_id)
                     elif action == "add_label":
                         if pid and "generation" in payload:

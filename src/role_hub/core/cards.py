@@ -82,9 +82,15 @@ def truncate_html_lines(
     return rendered[: max(1, max_chars - 1)].rstrip() + "…"
 
 
-def derive_next_handoff_roles(labels: set[str] | list[str] | tuple[str, ...]) -> list[str]:
+def derive_next_handoff_roles(
+    labels: set[str] | list[str] | tuple[str, ...], *, release_flow: bool = False
+) -> list[str]:
     """Deterministically derive pending handoff roles from existing Issue labels."""
     lbls = set(labels)
+    if release_flow:
+        if "needs:arch" in lbls and "signoff:arch" not in lbls:
+            return ["architect"]
+        return ["developer"] if "stage:in-staging" not in lbls else []
     if "stage:changes-requested" in lbls:
         return ["developer"]
     roles: list[str] = []
@@ -205,6 +211,7 @@ def format_active_dashboard_card(
                 "ref": str(item.get("ref", "")),
                 "title": str(item.get("title", "")).strip(),
                 "handoff_roles": list(item.get("handoff_roles") or ()),
+                "status_text": str(item.get("status_text") or ""),
                 "sub_summary": str(item.get("sub_summary") or ""),
                 "is_cross_repo": bool(item.get("is_cross_repo", False)),
             }
@@ -273,9 +280,10 @@ def format_active_dashboard_card(
         for it in dedup_issues:
             icon = "🧩" if it["is_cross_repo"] else "🔨"
             sub = f" [{escape_html(it['sub_summary'])}]" if it["sub_summary"] else ""
-            role_txt = _format_role_mentions(it["handoff_roles"]) if it["handoff_roles"] else "待确认"
+            role_txt = _format_role_mentions(it["handoff_roles"]) if it["handoff_roles"] else "确认"
+            status = escape_html(it["status_text"]) if it["status_text"] else f"待 {role_txt}"
             body.append(
-                f"• {icon} <code>{escape_html(it['ref'])}</code> <b>{escape_html(it['title'])}</b>{sub} — 待 {role_txt}"
+                f"• {icon} <code>{escape_html(it['ref'])}</code> <b>{escape_html(it['title'])}</b>{sub} — {status}"
             )
     else:
         body.append("")

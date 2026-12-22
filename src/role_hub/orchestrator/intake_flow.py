@@ -339,6 +339,11 @@ class IntakeController:
             return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, str(plan_err)).to_dict()
 
         dirty_repos = await self._check_dirty_repos(plan, owner_projs)
+        main_proj = self._d.projects[plan["main_project"]]
+        if main_proj.release_flow:
+            plan["first_handoff_roles"] = [r for r in plan["first_handoff_roles"] if main_proj.enables_role(r)]
+            if not plan["first_handoff_roles"]:
+                plan["first_handoff_roles"] = ["developer"]
         c_aid = self._d.store.create_callback_action(
             chat_id, plan["main_project"], "intake_confirm", {"req_key": req_key}
         )

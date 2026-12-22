@@ -14,6 +14,7 @@ from role_hub.core.notifications import (
     resolve_notification_thread,
 )
 from role_hub.core.pr_approvals import PrSnapshot, evaluate_pr_approvals
+from role_hub.orchestrator import architecture_review, issue_control
 
 
 def announce_thread_for_chat(group: list[Any]) -> int | None:
@@ -123,7 +124,9 @@ async def tick_active_dashboard(
                                 "project_id": proj.project_id,
                                 "pr_number": snap.number,
                                 "title": snap.title,
-                                "reason": match.reason_title,
+                                "reason": (match.reason_title if architecture_review.approval_review_passed(
+                                    dispatcher, proj, raw_pr
+                                ) else "等待架构师 / AGY 审查"),
                             }
                         )
             except Exception:
@@ -151,11 +154,19 @@ async def tick_active_dashboard(
                 if isinstance(raw_sub, dict) and int(raw_sub.get("total") or 0) > 0:
                     sub_summary = f"{int(raw_sub.get('completed') or 0)}/{int(raw_sub['total'])}"
                     is_cross = True
+                status_text = ""
+                if proj.release_flow:
+                    control = issue_control.control_state(dispatcher, proj, num)["state"]
+                    status_text = {"paused": "已暂停", "pausing": "暂停中", "cancelling": "清理中",
+                                   "cleanup_failed": "清理待重试", "cancelled": "取消处理中"}.get(control, "")
+                    if not status_text and "stage:in-staging" in labels:
+                        status_text = "待发布"
                 active_issues.append(
                     {
                         "ref": f"{proj.project_id}#{num}",
                         "title": str(iss.get("title") or ""),
-                        "handoff_roles": derive_next_handoff_roles(labels),
+                        "status_text": status_text,
+                        "handoff_roles": derive_next_handoff_roles(labels, release_flow=proj.release_flow),
                         "parent_ref": parent_ref,
                         "sub_summary": sub_summary,
                         "is_cross_repo": is_cross,

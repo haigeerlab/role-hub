@@ -1,0 +1,206 @@
+"""Issue-scoped pause/resume/cancel controls and safe registered worktree recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from role_hub.adapters.git_worktree import create_worktree, managed_worktree_head, remove_managed_worktree
+from role_hub.adapters.store import RoleHubStore
+from role_hub.core.models import TaskStatus
+from role_hub.orchestrator import issue_control
+from role_hub.orchestrator.dispatcher import ProjectConfig
+
+
+class TestIssueControl(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_and_resume_only_the_target_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            target = store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="architect",
+                                       mode="tg", payload={"text": "review"})
+            other = store.create_task(project_id="plugin", issue_id=2, from_role="owner", to_role="architect",
+                                      mode="tg", payload={"text": "other"})
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _background_tasks=set(),
+                                _answer_cb_safe=AsyncMock(), execute_task=AsyncMock())
+            result = await issue_control.handle_issue_control(d, proj, 1, "cb", 1, "issue_pause", {"issue_id": 1})
+            self.assertTrue(result["ok"])
+            self.assertTrue(issue_control.blocked(d, proj, 1))
+            self.assertEqual(store.get_task(target)["status"], TaskStatus.CANCELLED.value)
+            self.assertEqual(store.get_task(other)["status"], TaskStatus.QUEUED.value)
+            result = await issue_control.handle_issue_control(d, proj, 1, "cb", 1, "issue_resume", {"issue_id": 1})
+            self.assertTrue(result["ok"])
+            self.assertFalse(issue_control.blocked(d, proj, 1))
+            await asyncio.gather(*d._background_tasks)
+            d.execute_task.assert_awaited_once()
+
+    async def test_cancel_requires_confirmation_and_keeps_failed_cleanup_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            store.register_worktree("plugin", 1, "dev-hotfix", str(Path(temp) / "missing"), "rolehub/issue-1")
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _answer_cb_safe=AsyncMock())
+            res = await issue_control.handle_issue_control(d, proj, 1, "cb", 1, "issue_cancel_request", {"issue_id": 1})
+            self.assertTrue(res["ok"])
+            self.assertFalse(store.has_issue_closure("plugin", 1))
+            denied = await issue_control.handle_issue_control(
+                d, proj, 1, "cb", 2, "issue_cancel_confirm", {"issue_id": 1, "requested_by": 1},
+            )
+            self.assertFalse(denied["ok"])
+            result = await issue_control.handle_issue_control(
+                d, proj, 1, "cb", 1, "issue_cancel_confirm", {"issue_id": 1, "requested_by": 1},
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(issue_control.control_state(d, proj, 1)["state"], "cleanup_failed")
+            self.assertFalse(store.has_issue_closure("plugin", 1))
+
+    def test_verified_cleanup_removes_only_the_registered_issue_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            root = Path(temp) / "worktrees"
+            repo.mkdir()
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                                      check=True).stdout.strip()
+            git("init", "-b", "main")
+            git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "init")
+            branch = "rolehub/issue-1"
+            wt = create_worktree(repo, root, branch, base_ref="main")
+            (wt / "draft.txt").write_text("unfinished", encoding="utf-8")
+            registered = Mock(side_effect=lambda path: path == str(wt.resolve()))
+            head = managed_worktree_head(repo, wt, root, branch, registered)
+            self.assertTrue(head)
+            self.assertFalse(remove_managed_worktree(repo, wt, root, branch_name=branch, discard=False,
+                                                     registered_check=registered, expected_head=head)[0])
+            self.assertTrue(wt.exists())
+            self.assertTrue(remove_managed_worktree(repo, wt, root, branch_name=branch, discard=True,
+                                                    registered_check=registered, expected_head=head)[0])
+            self.assertFalse(wt.exists())
+            self.assertEqual(git("branch", "--list", branch), "")
+            self.assertEqual(git("branch", "--show-current"), "main")
+
+    async def test_cancel_timeout_keeps_retry_available(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _answer_cb_safe=AsyncMock())
+            with patch.object(issue_control, "cleanup_issue_worktrees", AsyncMock(
+                side_effect=subprocess.TimeoutExpired("git", 10),
+            )):
+                result = await issue_control.handle_issue_control(
+                    d, proj, 1, "cb", 1, "issue_cancel_confirm", {"issue_id": 1, "requested_by": 1},
+                )
+            self.assertFalse(result["ok"])
+            self.assertEqual(issue_control.control_state(d, proj, 1)["state"], "cleanup_failed")
+            self.assertFalse(store.has_issue_closure("plugin", 1))
+
+    async def test_resume_while_running_issues_fresh_button(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _answer_cb_safe=AsyncMock())
+            set_state = issue_control.set_control_state
+            set_state(d, proj, 1, {"state": "paused"})
+            store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="architect",
+                              mode="tg", payload={"text": "fixture"})
+            result = await issue_control.handle_issue_control(d, proj, 1, "cb", 1, "issue_resume", {"issue_id": 1})
+            self.assertFalse(result["ok"])
+            events = store.fetch_due_outbox()
+            self.assertTrue(any(e["action"] == "edit_reply_markup" for e in events))
+
+    async def test_plan_mode_remains_readonly(self) -> None:
+        from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _get_task_event=Mock(return_value=asyncio.Event()),
+                                _execute_task=AsyncMock(return_value={"ok": True}))
+            await RoleHubDispatcher.execute_task(d, proj, "task", "dev-hotfix", 1, "read-only review", mode="plan")
+            self.assertEqual(d._execute_task.call_args.kwargs["mode"], "plan")
+
+    async def test_reconfirmed_cleanup_refreshes_live_head_and_never_reuses_stale_proof(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            path = Path(temp) / "worktree"
+            path.mkdir()
+            store.register_worktree("plugin", 1, "dev-hotfix", str(path), "rolehub/issue-1")
+            store.set_poll_watermark("plugin", "worktree_cleanup:1", {str(path): "a" * 40})
+            d = SimpleNamespace(store=store, github=SimpleNamespace(aclose_registered_branch_prs=AsyncMock()))
+            with (patch.object(issue_control, "managed_worktree_head", return_value="b" * 40),
+                  patch.object(issue_control, "inspect_git_repo_identity",
+                               return_value=({"origin_slug": "owner/plugin"}, None)),
+                  patch.object(issue_control, "remote_issue_branch_head", return_value=""),
+                  patch.object(issue_control, "remove_managed_worktree", return_value=(True, "")) as cleanup):
+                self.assertTrue(await issue_control.cleanup_issue_worktrees(d, proj, 1, discard=True))
+                self.assertEqual(cleanup.call_args.kwargs["expected_head"], "b" * 40)
+            self.assertFalse(store.list_active_worktrees("plugin", 1))
+
+    async def test_retryable_role_failure_keeps_idempotency_retryable(self) -> None:
+        from role_hub.core.models import IdemState
+        from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            tid = store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="architect",
+                                    mode="tg", payload={"text": "fixture"})
+            store.claim_idempotency_key("retry-test", "payload-hash")
+            async def execute(*args, **kwargs):
+                store.complete_task(tid, TaskStatus.BLOCKED)
+                store.complete_idempotency_key("retry-test", IdemState.FAILED_RETRYABLE)
+                return {"ok": False}
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _get_task_event=Mock(return_value=asyncio.Event()),
+                                _execute_task=execute)
+            await RoleHubDispatcher.execute_task(d, proj, tid, "architect", 1, "fixture", idem_key="retry-test")
+            self.assertEqual(store.claim_idempotency_key("retry-test", "payload-hash")["action"], "PROCEED")
+
+    def test_remote_branch_cleanup_requires_original_lease(self) -> None:
+        from role_hub.adapters.git_worktree import discard_remote_issue_branch, remote_issue_branch_head
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            remote = Path(temp) / "origin.git"
+            repo.mkdir()
+            remote.mkdir()
+            def git(path: Path, *args: str) -> str:
+                return subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True,
+                                      check=True).stdout.strip()
+            git(repo, "init", "-b", "main")
+            git(remote, "init", "--bare")
+            git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "init")
+            git(repo, "remote", "add", "origin", str(remote))
+            branch = "rolehub/issue-4"
+            git(repo, "branch", branch)
+            git(repo, "push", "origin", branch)
+            old = git(repo, "rev-parse", "HEAD")
+            self.assertEqual(remote_issue_branch_head(repo, branch, old), old)
+            git(repo, "switch", branch)
+            git(repo, "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-m", "new")
+            new = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", "origin", branch)
+            self.assertFalse(discard_remote_issue_branch(repo, branch, new, old))
+            self.assertEqual(remote_issue_branch_head(repo, branch, new), new)
+            self.assertTrue(discard_remote_issue_branch(repo, branch, new, new))
+            self.assertEqual(remote_issue_branch_head(repo, branch, new), "")
+            self.assertEqual(git(repo, "rev-parse", "main"), old)

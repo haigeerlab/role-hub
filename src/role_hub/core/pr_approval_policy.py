@@ -126,6 +126,7 @@ class PrSnapshot:
     updated_at_ts: int | None
     is_cross_repository: bool
     checks: tuple[dict[str, Any], ...]
+    base_sha: str = ""
 
     @classmethod
     def from_github_dict(cls, raw: dict[str, Any], *, repo: str = "") -> PrSnapshot:
@@ -161,6 +162,7 @@ class PrSnapshot:
             updated_at_ts=parse_iso_utc_ts(raw.get("updatedAt")),
             is_cross_repository=bool(raw.get("isCrossRepository", False)),
             checks=norm_checks,
+            base_sha=str(raw.get("baseRefOid") or ""),
         )
 
 

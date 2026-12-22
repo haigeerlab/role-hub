@@ -17,6 +17,7 @@ from role_hub.core.notifications import (
 )
 from role_hub.core.parsers import compute_request_hash, redact_secrets
 from role_hub.core.routing import parse_callback_action
+from role_hub.orchestrator import issue_control
 from role_hub.orchestrator.pr_approval_actions import (
     handle_pr_approval_execute,
     handle_pr_merge_cancel,
@@ -244,6 +245,10 @@ async def handle_callback_query(
         return await handle_pr_approval_execute(
             dispatcher, proj, chat_id, msg_id, callback_id, act_type, act_payload, from_id=from_id
         )
+    if act_type in {"issue_pause", "issue_resume", "issue_cancel_request", "issue_cancel_confirm"}:
+        return await issue_control.handle_issue_control(
+            dispatcher, proj, msg_id, callback_id, from_id, act_type, act_payload,
+        )
     if act_type == "trigger_role":
         return await _handle_trigger_role(
             dispatcher, proj, parsed, chat_id, msg_id, callback_id, action_id, act_payload
@@ -268,10 +273,16 @@ async def _handle_trigger_role(
     act_payload: dict[str, Any],
 ) -> dict[str, Any]:
     issue_id = int(act_payload.get("issue_id", 0))
-    if dispatcher.store.has_issue_closure(proj.project_id, issue_id):
+    if (dispatcher.store.has_issue_closure(proj.project_id, issue_id)
+            or issue_control.blocked(dispatcher, proj, issue_id)):
         await dispatcher._answer_cb_safe(callback_id, "工单已关闭，无需启动角色。", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue already closed").to_dict()
     role_id = str(act_payload["role_id"])
+    if not proj.enables_role(role_id):
+        await dispatcher._answer_cb_safe(callback_id, "当前项目已停用该角色", show_alert=True)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "role disabled for project").to_dict()
+    if proj.release_flow and role_id in {"developer", "dev-feature", "dev-hotfix"}:
+        role_id = "dev-hotfix"
     note = str(act_payload.get("note") or f"接手 #{issue_id}")
     reply_tid = act_payload.get("thread_id")
     idem_key = f"cb:{action_id}"
@@ -286,7 +297,10 @@ async def _handle_trigger_role(
             "from_role": "owner",
             "to_role": role_id,
             "mode": "tg_handoff_button",
-            "payload": {"text": note},
+            "payload": {
+                "text": note,
+                "execution_mode": "plan" if role_id in ("product", "architect", "security", "qa") else "accept-edits",
+            },
         },
     )
     if claim.get("task_id"):
@@ -303,7 +317,8 @@ async def _handle_trigger_role(
         )
         dispatcher._background_tasks.add(bg)
         bg.add_done_callback(dispatcher._background_tasks.discard)
-    done_markup = {"inline_keyboard": [[{"text": f"✅ 已启动 {role_id}", "callback_data": "done"}]]}
+    control_row = issue_control.control_buttons(dispatcher, proj, issue_id, reply_tid) if proj.release_flow else []
+    done_markup = {"inline_keyboard": [[{"text": f"✅ 已启动 {role_id}", "callback_data": "done"}, *control_row]]}
     dispatcher.store.enqueue_outbox(
         "telegram",
         "edit_reply_markup",

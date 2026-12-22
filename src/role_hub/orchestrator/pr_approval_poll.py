@@ -19,6 +19,7 @@ from role_hub.core.pr_approvals import (
     filter_notified_watermark,
     update_ready_since_map,
 )
+from role_hub.orchestrator import architecture_review
 
 
 def _build_pr_approval_buttons(
@@ -55,6 +56,7 @@ def _build_pr_approval_buttons(
                 "rule_id": rule_id,
                 "action": action.value,
                 "base_ref": snap.base_ref,
+                "base_sha": snap.base_sha,
                 "head_sha": snap.head_sha,
                 "url": snap.url,
             },
@@ -115,10 +117,17 @@ async def tick_pr_approval_poll(
             seed_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ignore_grace_period=True)
             for match in seed_res.matches:
                 if match.rule_id in cold_start_rules:
-                    notified[match.dedupe_key] = ts
+                    if not proj.release_flow:
+                        notified[match.dedupe_key] = ts
 
         for match in eval_res.matches:
-            if match.rule_id in cold_start_rules or match.dedupe_key in notified:
+            dedupe_key = match.dedupe_key
+            if proj.release_flow:
+                dedupe_key += ":" + str(raw_pr.get("baseRefOid") or "")
+            if match.rule_id in cold_start_rules or dedupe_key in notified:
+                continue
+            if proj.release_flow and not architecture_review.approval_review_passed(dispatcher, proj, raw_pr):
+                architecture_review.request_review(dispatcher, proj, raw_pr)
                 continue
             if proj.tg_ui_mode == "html":
                 action_buttons = _build_pr_approval_buttons(dispatcher, proj, snap, match.rule_id, match.actions)
@@ -128,7 +137,9 @@ async def tick_pr_approval_poll(
                     snap.title,
                     snap.url,
                     reason_title=match.reason_title,
-                    reason_detail=match.reason_detail,
+                    reason_detail=(
+                        "架构师 / AGY 已审查。" + match.reason_detail if proj.release_flow else match.reason_detail
+                    ),
                     head_sha=snap.head_sha,
                     base_ref=snap.base_ref,
                     rule_id=match.rule_id,
@@ -162,12 +173,12 @@ async def tick_pr_approval_poll(
                     target=NotificationTarget.ANNOUNCE,
                     detail_url=snap.url or None,
                 )
-            notified[match.dedupe_key] = ts
+            notified[dedupe_key] = ts
             alerted.append(
                 {
                     "pr_number": snap.number,
                     "rule_id": match.rule_id,
-                    "dedupe_key": match.dedupe_key,
+                    "dedupe_key": dedupe_key,
                 }
             )
 

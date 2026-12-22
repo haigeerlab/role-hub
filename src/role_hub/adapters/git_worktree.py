@@ -337,3 +337,106 @@ def remove_worktree(
         return False, f"git worktree remove failed: {redact_secrets(proc.stderr.strip())}"
     _run_git(Path(repo_path), ["worktree", "prune"])
     return True, ""
+
+
+def managed_worktree_head(
+    repo_path: str | Path, worktree_path: str | Path, root: str | Path, branch: str,
+    registered_check: Callable[[str], bool],
+) -> str:
+    ok, resolved, _ = verify_safe_delete_target(
+        worktree_path, root, require_git_worktree=True, registered_check=registered_check,
+    )
+    if not ok or resolved is None or not branch.startswith("rolehub/issue-"):
+        return ""
+    actual = _run_git(resolved, ["symbolic-ref", "--short", "HEAD"])
+    local_git = _run_git(Path(repo_path), ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    linked_git = _run_git(resolved, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if (actual.returncode or actual.stdout.strip() != branch or local_git.returncode or linked_git.returncode
+            or local_git.stdout.strip() != linked_git.stdout.strip()):
+        return ""
+    sha = _run_git(resolved, ["rev-parse", "HEAD"])
+    return sha.stdout.strip() if sha.returncode == 0 else ""
+
+
+def remove_managed_worktree(
+    repo_path: str | Path,
+    worktree_path: str | Path,
+    worktree_root: str | Path,
+    *,
+    branch_name: str,
+    discard: bool,
+    registered_check: Callable[[str], bool],
+    released_head: str = "",
+    expected_head: str = "",
+) -> tuple[bool, str]:
+    """Remove a registered issue worktree and its exact local branch, retaining unexpected data."""
+    from role_hub.core.parsers import is_valid_sha40
+
+    path = Path(worktree_path)
+    repo = Path(repo_path)
+    branch_ref = f"refs/heads/{branch_name}"
+    if not branch_name.startswith("rolehub/issue-") or path.is_symlink():
+        return False, "invalid managed issue branch or path"
+    if path.exists():
+        head = managed_worktree_head(repo, path, worktree_root, branch_name, registered_check)
+        if not is_valid_sha40(head) or (expected_head and head != expected_head):
+            return False, "registered worktree HEAD changed"
+        if not discard:
+            if get_dirty_files(path):
+                return False, "released worktree has uncommitted changes"
+            merged = _run_git(repo, ["merge-base", "--is-ancestor", head, "HEAD"])
+            if merged.returncode != 0 and head != released_head:
+                return False, "local branch contains commits not present in the primary checkout"
+        args = ["worktree", "remove"] + (["--force"] if discard else []) + [str(path.resolve())]
+        if _run_git(repo, args).returncode != 0:
+            return False, "worktree remove failed"
+    else:
+        resolved = path.resolve()
+        root = Path(worktree_root).resolve()
+        if (not is_valid_sha40(expected_head) or not resolved.is_relative_to(root) or resolved == root
+                or not registered_check(str(resolved))):
+            return False, "missing worktree without verified cleanup evidence"
+        head = expected_head
+    branch = _run_git(repo, ["rev-parse", "--verify", branch_ref])
+    if branch.returncode != 0:
+        return True, ""
+    if branch.stdout.strip() != head:
+        return False, "local branch changed during cleanup"
+    approved_delete = discard or head == released_head
+    deleted = _run_git(repo, ["branch", "-D" if approved_delete else "-d", "--", branch_name])
+    if deleted.returncode != 0:
+        return False, "local branch cleanup failed"
+    return True, ""
+
+
+def remote_issue_branch_head(repo_path: str | Path, branch: str, expected_head: str) -> str | None:
+    """Return the remote tip only when it is accounted for locally, or an empty string if absent."""
+    from role_hub.core.parsers import is_valid_sha40
+
+    if not branch.startswith("rolehub/issue-") or not is_valid_sha40(expected_head):
+        return None
+    repo = Path(repo_path)
+    ref = f"refs/heads/{branch}"
+    remote = _run_git(repo, ["ls-remote", "--heads", "origin", ref])
+    if remote.returncode != 0:
+        return None
+    if not remote.stdout.strip():
+        return ""
+    fields = remote.stdout.strip().split()
+    if len(fields) != 2 or fields[1] != ref or not is_valid_sha40(fields[0]):
+        return None
+    remote_sha = fields[0]
+    if _run_git(repo, ["merge-base", "--is-ancestor", remote_sha, expected_head]).returncode:
+        return None
+    return remote_sha
+
+
+def discard_remote_issue_branch(repo_path: str | Path, branch: str, expected_head: str, remote_head: str) -> bool:
+    """Delete only the already verified remote tip using an explicit lease."""
+    live = remote_issue_branch_head(repo_path, branch, expected_head)
+    if live == "":
+        return True
+    if live is None or live != remote_head:
+        return False
+    ref = f"refs/heads/{branch}"
+    return _run_git(Path(repo_path), ["push", f"--force-with-lease={ref}:{live}", "origin", f":{ref}"]).returncode == 0

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from role_hub.adapters import intake_store, outbox_store, tg_store
+from role_hub.adapters import intake_store, managed_worktrees, outbox_store, tg_store
 from role_hub.core.circuit import (
     DEFAULT_OUTBOX_MAX_ATTEMPTS,
     evaluate_idempotency_claim,
@@ -552,6 +552,12 @@ class RoleHubStore:
 
         return self._call(_op)
 
+    def list_active_issue_tasks(self, project_id: str, issue_id: int) -> list[dict[str, Any]]:
+        return self._call(lambda: [dict(row) for row in self._conn_or_raise().execute(
+            "SELECT * FROM tasks WHERE project_id = ? AND issue_id = ? AND status IN ('QUEUED', 'RUNNING')",
+            (project_id, issue_id),
+        ).fetchall()])
+
     def has_active_issue_tasks(self, project_id: str, issue_id: int) -> bool:
         return self._call(lambda: self._conn_or_raise().execute(
             "SELECT 1 FROM tasks WHERE project_id = ? AND issue_id = ? AND status IN ('QUEUED', 'RUNNING') LIMIT 1",
@@ -1031,6 +1037,11 @@ class RoleHubStore:
             self._conn_or_raise(), project_id, repo, issue_id, _now_ts(),
         ))
 
+    def enqueue_release_closure(self, project_id: str, repo: str, issue_id: int, comment: str) -> bool:
+        return self._call(lambda: outbox_store.enqueue_issue_closure(
+            self._conn_or_raise(), project_id, repo, issue_id, CloseReason.RELEASED, _now_ts(), comment=comment,
+        ))
+
     def get_issue_close_reason(self, project_id: str, issue_id: int) -> str | None:
         def _op() -> str | None:
             row = self._conn_or_raise().execute(
@@ -1097,63 +1108,20 @@ class RoleHubStore:
 
     # --- 12. Managed worktrees ---
     def register_worktree(
-        self,
-        project_id: str,
-        issue_id: int,
-        lane: str,
-        worktree_path: str,
-        branch_name: str,
+        self, project_id: str, issue_id: int, lane: str, worktree_path: str, branch_name: str,
     ) -> None:
-        def _op() -> None:
-            now = _now_ts()
-            self._conn_or_raise().execute(
-                "INSERT INTO managed_worktrees "
-                "(project_id, issue_id, lane, worktree_path, branch_name, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?) "
-                "ON CONFLICT(project_id, worktree_path) DO UPDATE SET "
-                "status = 'ACTIVE', branch_name = excluded.branch_name, updated_at = excluded.updated_at",
-                (project_id, issue_id, lane, worktree_path, branch_name, now, now),
-            )
-
-        self._call(_op)
+        self._call(lambda: managed_worktrees.register(
+            self._conn_or_raise(), project_id, issue_id, lane, worktree_path, branch_name, _now_ts(),
+        ))
 
     def is_worktree_registered(self, project_id: str, worktree_path: str) -> bool:
-        def _op() -> bool:
-            row = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT 1 FROM managed_worktrees WHERE project_id = ? AND worktree_path = ? AND status = 'ACTIVE'",
-                    (project_id, worktree_path),
-                )
-                .fetchone()
-            )
-            return row is not None
-
-        return self._call(_op)
+        return self._call(lambda: managed_worktrees.is_registered(self._conn_or_raise(), project_id, worktree_path))
 
     def list_active_worktrees(self, project_id: str, issue_id: int) -> list[dict[str, Any]]:
-        def _op() -> list[dict[str, Any]]:
-            rows = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT * FROM managed_worktrees WHERE project_id = ? AND issue_id = ? AND status = 'ACTIVE'",
-                    (project_id, issue_id),
-                )
-                .fetchall()
-            )
-            return [dict(row) for row in rows]
-
-        return self._call(_op)
+        return self._call(lambda: managed_worktrees.list_active(self._conn_or_raise(), project_id, issue_id))
 
     def mark_worktree_cleaned(self, project_id: str, worktree_path: str) -> None:
-        def _op() -> None:
-            self._conn_or_raise().execute(
-                "UPDATE managed_worktrees SET status = 'CLEANED', updated_at = ? "
-                "WHERE project_id = ? AND worktree_path = ?",
-                (_now_ts(), project_id, worktree_path),
-            )
-
-        self._call(_op)
+        self._call(lambda: managed_worktrees.mark_cleaned(self._conn_or_raise(), project_id, worktree_path, _now_ts()))
 
     # --- 13. Dynamic multi-project topic bindings ---
     def upsert_topic_binding(
