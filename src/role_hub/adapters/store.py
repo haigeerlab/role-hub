@@ -1031,19 +1031,18 @@ class RoleHubStore:
             self._conn_or_raise(), project_id, repo, issue_id, _now_ts(),
         ))
 
-    def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
-        def _op() -> bool:
-            row = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT 1 FROM issue_closures WHERE project_id = ? AND issue_id = ?",
-                    (project_id, issue_id),
-                )
-                .fetchone()
-            )
-            return row is not None
+    def get_issue_close_reason(self, project_id: str, issue_id: int) -> str | None:
+        def _op() -> str | None:
+            row = self._conn_or_raise().execute(
+                "SELECT close_reason FROM issue_closures WHERE project_id = ? AND issue_id = ?",
+                (project_id, issue_id),
+            ).fetchone()
+            return str(row["close_reason"]) if row is not None else None
 
         return self._call(_op)
+
+    def has_issue_closure(self, project_id: str, issue_id: int) -> bool:
+        return self.get_issue_close_reason(project_id, issue_id) is not None
 
     # --- 11. Checklist items (authoritative ledger) ---
     def upsert_checklist_items(

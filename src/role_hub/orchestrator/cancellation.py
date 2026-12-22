@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from role_hub.adapters.git_worktree import remove_worktree
-from role_hub.core.models import StageLabel, ok_envelope
+from role_hub.core.models import CloseReason, ErrorCode, StageLabel, error_envelope, ok_envelope
 
 if TYPE_CHECKING:
     from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
@@ -33,9 +33,17 @@ def _cancel_one_issue(dispatcher: RoleHubDispatcher, proj: ProjectConfig, issue_
             cleanup_errors.append(reason)
     return cleaned, cleanup_errors
 
+
 async def cancel_intake_or_issue(
     dispatcher: RoleHubDispatcher, proj: ProjectConfig, issue_id: int, from_id: int | None, thread_id: int | None
 ) -> dict[str, Any]:
+    close_reason = dispatcher.store.get_issue_close_reason(proj.project_id, issue_id)
+    if close_reason is not None and close_reason != CloseReason.CANCELLED.value:
+        dispatcher._enqueue_tg_alert(
+            proj, f"工单 #{issue_id} 已关闭（{close_reason}），不能取消已关闭的工单。",
+            thread_id=thread_id, disable_notification=True,
+        )
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue already closed for another reason").to_dict()
     draft = dispatcher.store.find_intake_mother(proj.project_id, issue_id)
     cancelled_children: list[str] = []
     retained_children: list[str] = []

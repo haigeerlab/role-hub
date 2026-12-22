@@ -16,6 +16,7 @@ from role_hub.adapters.agy_runner import AgyRunner
 from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
+from role_hub.core.models import CloseReason
 from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
@@ -412,6 +413,33 @@ class TestPhase2Orchestrator(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.flush_outbox_once()
         calls = [c for c in self.gh_calls if c[1:3] == ["issue", "close"]]
         self.assertEqual(len(calls), 2)
+
+    async def test_cancel_mother_preserves_non_cancellation_closure(self) -> None:
+        for offset, reason in enumerate((CloseReason.QA_PASS, CloseReason.OVERRIDE_CLOSE)):
+            with self.subTest(reason=reason):
+                mother, child = 300 + offset * 2, 301 + offset * 2
+                draft_key = f"closed-{mother}"
+                self.store.upsert_intake_draft(
+                    draft_key, -1009, 26, 1, "arch-harness", 1, "closed",
+                    status="CREATED", plan={"main_project": "arch-harness", "sub_tasks": [
+                        {"key": "child", "project_id": "arch-harness"},
+                    ]}, created_state={"mother_number": mother, "sub_numbers": {"child": child}},
+                )
+                self.dispatcher._enqueue_tg_alert(
+                    self.proj_arch, f"created #{mother}", creation_mother=("arch-harness", mother),
+                    notice_refs=(("arch-harness", mother), ("arch-harness", child)),
+                )
+                self.store.record_issue_closure("arch-harness", mother, reason)
+                result = await self.dispatcher._handle_command(self.proj_arch, "/cancel", (f"#{mother}",), from_id=1)
+                self.assertFalse(result["ok"])
+                self.assertEqual(self.store.get_issue_close_reason("arch-harness", mother), reason.value)
+                self.assertFalse(self.store.has_issue_closure("arch-harness", child))
+                self.assertEqual(self.store.get_intake_draft(draft_key)["status"], "CREATED")
+                await self.dispatcher.flush_outbox_once()
+                self.assertFalse(any(c[1:3] == ["issue", "close"] for c in self.gh_calls))
+                card = next(p for m, p in self.tg_calls if m == "sendMessage" and f"created #{mother}" in p["text"])
+                self.assertEqual(card["reply_markup"]["inline_keyboard"][0][0]["text"], "已关闭")
+                self.assertFalse(any(m == "editMessageReplyMarkup" for m, _ in self.tg_calls))
 
     async def test_single_small_does_not_open_topic_and_progress_stop(self) -> None:
         self.agy.response_payload = {

@@ -1601,10 +1601,11 @@ class RoleHubDispatcher:
             try:
                 if target == "telegram" and action == "send_message":
                     creation_mother = payload.get("creation_mother")
-                    if creation_mother and self.store.has_issue_closure(
-                        str(creation_mother[0]), int(creation_mother[1])
-                    ):
-                        payload["reply_markup"] = {"inline_keyboard": [[{"text": "已取消", "callback_data": "done"}]]}
+                    if creation_mother:
+                        reason = self.store.get_issue_close_reason(str(creation_mother[0]), int(creation_mother[1]))
+                        if reason is not None:
+                            label = "已取消" if reason == CloseReason.CANCELLED.value else "已关闭"
+                            payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": "done"}]]}
                     posted = await self.telegram.asend_message(
                         int(payload["chat_id"]),
                         str(payload["text"]),
