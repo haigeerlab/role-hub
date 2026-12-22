@@ -32,6 +32,12 @@ projects:
     watch_releases: true
     watch_new_issues: true
     watch_t4_prs: true
+    # Optional Phase 1 Telegram display & pinned dashboards settings:
+    description: ""
+    project_board_url: ""
+    tg_ui_mode: "html" # "html" or "plain" fallback
+    enable_pinned_dashboards: true
+    enable_reactions: false
   # Example CLI / plugin repo without a staging server:
   # - project_id: "example-cli"
   #   tg_chat_id: -1000000000000

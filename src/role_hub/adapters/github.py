@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -168,6 +169,35 @@ class GitHubAdapter:
 
     async def alist_deploy_runs(self, repo: str, workflow: str, *, limit: int = 10) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_deploy_runs, repo, workflow, limit=limit)
+
+    def list_recent_commits(self, repo: str, *, branch: str = "", limit: int = 10) -> list[dict[str, str]]:
+        """Read-only fetch of recent default-branch commits via gh api (zero shell)."""
+        endpoint = f"repos/{repo}/commits?per_page={max(1, min(30, int(limit)))}"
+        if branch.strip():
+            encoded_branch = urllib.parse.quote(branch.strip(), safe="")
+            endpoint = f"{endpoint}&sha={encoded_branch}"
+        proc = self._run(["api", endpoint])
+        raw = json.loads(proc.stdout)
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, str]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            sha = str(entry.get("sha") or "")[:7]
+            commit = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
+            msg = str(commit.get("message") or "").splitlines()
+            title = msg[0].strip() if msg else ""
+            author = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
+            date = str(author.get("date") or "")
+            if sha:
+                out.append({"sha": sha, "title": title, "date": date})
+        return out
+
+    async def alist_recent_commits(
+        self, repo: str, *, branch: str = "", limit: int = 10
+    ) -> list[dict[str, str]]:
+        return await asyncio.to_thread(self.list_recent_commits, repo, branch=branch, limit=limit)
 
     # --- Gateway-authorized write operations (--body-file prevents command injection) ---
     def comment_issue(self, repo: str, issue_id: int, body: str) -> None:

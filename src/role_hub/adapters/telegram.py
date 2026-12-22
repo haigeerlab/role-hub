@@ -93,13 +93,29 @@ class TelegramAdapter:
     async def aget_me(self) -> dict[str, Any]:
         return await asyncio.to_thread(self.get_me)
 
-    def get_updates(self, *, offset: int = 0, timeout: int = 25, limit: int = 50) -> list[dict[str, Any]]:
-        payload = {"offset": offset, "timeout": timeout, "limit": limit, "allowed_updates": ["message"]}
+    def get_updates(
+        self,
+        *,
+        offset: int = 0,
+        timeout: int = 25,
+        limit: int = 50,
+        allowed_updates: tuple[str, ...] | list[str] = ("message", "callback_query"),
+    ) -> list[dict[str, Any]]:
+        payload = {"offset": offset, "timeout": timeout, "limit": limit, "allowed_updates": list(allowed_updates)}
         result = self._call_api("getUpdates", payload, timeout=timeout + 5.0).get("result", [])
         return result if isinstance(result, list) else []
 
-    async def aget_updates(self, *, offset: int = 0, timeout: int = 25, limit: int = 50) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.get_updates, offset=offset, timeout=timeout, limit=limit)
+    async def aget_updates(
+        self,
+        *,
+        offset: int = 0,
+        timeout: int = 25,
+        limit: int = 50,
+        allowed_updates: tuple[str, ...] | list[str] = ("message", "callback_query"),
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self.get_updates, offset=offset, timeout=timeout, limit=limit, allowed_updates=allowed_updates
+        )
 
     def send_message(
         self,
@@ -109,6 +125,9 @@ class TelegramAdapter:
         role_id: str | None = None,
         thread_id: int | None = None,
         disable_notification: bool = False,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         use_token = self._role_tokens.get(role_id, self._bot_token) if role_id else self._bot_token
         body_text = (
@@ -121,6 +140,12 @@ class TelegramAdapter:
             payload["message_thread_id"] = thread_id
         if disable_notification:
             payload["disable_notification"] = True
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if disable_web_page_preview:
+            payload["link_preview_options"] = {"is_disabled": True}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         return self._call_api("sendMessage", payload, token=use_token, timeout=15.0).get("result", {})
 
     async def asend_message(
@@ -131,6 +156,9 @@ class TelegramAdapter:
         role_id: str | None = None,
         thread_id: int | None = None,
         disable_notification: bool = False,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.send_message,
@@ -139,6 +167,9 @@ class TelegramAdapter:
             role_id=role_id,
             thread_id=thread_id,
             disable_notification=disable_notification,
+            parse_mode=parse_mode,
+            disable_web_page_preview=disable_web_page_preview,
+            reply_markup=reply_markup,
         )
 
     def edit_message_text(
@@ -148,6 +179,9 @@ class TelegramAdapter:
         text: str,
         *,
         role_id: str | None = None,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         use_token = self._role_tokens.get(role_id, self._bot_token) if role_id else self._bot_token
         body_text = (
@@ -156,6 +190,12 @@ class TelegramAdapter:
             else redact_secrets(text, self._secrets())
         )
         payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": body_text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if disable_web_page_preview:
+            payload["link_preview_options"] = {"is_disabled": True}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             return self._call_api("editMessageText", payload, token=use_token, timeout=15.0).get("result", {})
         except RuntimeError as exc:
@@ -170,6 +210,9 @@ class TelegramAdapter:
         text: str,
         *,
         role_id: str | None = None,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await asyncio.to_thread(
             self.edit_message_text,
@@ -177,4 +220,97 @@ class TelegramAdapter:
             message_id,
             text,
             role_id=role_id,
+            parse_mode=parse_mode,
+            disable_web_page_preview=disable_web_page_preview,
+            reply_markup=reply_markup,
+        )
+
+    def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            return self._call_api("editMessageReplyMarkup", payload, timeout=15.0).get("result", {})
+        except RuntimeError as exc:
+            if "message is not modified" in str(exc).lower():
+                return {"message_id": message_id, "unchanged": True}
+            raise
+
+    async def aedit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.edit_message_reply_markup, chat_id, message_id, reply_markup)
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: str = "",
+        show_alert: bool = False,
+    ) -> bool:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = redact_secrets(text, self._secrets())[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        return bool(self._call_api("answerCallbackQuery", payload, timeout=10.0).get("result", True))
+
+    async def aanswer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: str = "",
+        show_alert: bool = False,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.answer_callback_query, callback_query_id, text=text, show_alert=show_alert
+        )
+
+    def set_message_reaction(
+        self,
+        chat_id: int,
+        message_id: int,
+        emoji: str,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": [{"type": "emoji", "emoji": emoji}],
+        }
+        return bool(self._call_api("setMessageReaction", payload, timeout=10.0).get("result", True))
+
+    async def aset_message_reaction(self, chat_id: int, message_id: int, emoji: str) -> bool:
+        return await asyncio.to_thread(self.set_message_reaction, chat_id, message_id, emoji)
+
+    def pin_chat_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        disable_notification: bool = True,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "disable_notification": disable_notification,
+        }
+        return bool(self._call_api("pinChatMessage", payload, timeout=10.0).get("result", True))
+
+    async def apin_chat_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        disable_notification: bool = True,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self.pin_chat_message, chat_id, message_id, disable_notification=disable_notification
         )

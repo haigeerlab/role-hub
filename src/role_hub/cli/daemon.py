@@ -120,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
                                 await coro
                             except RuntimeError as exc:
                                 _log_stderr(f"{probe_name}({proj.project_id}) failed: {exc}", secrets)
+                    for cid in sorted({p.tg_chat_id for p in projects.values()}):
+                        for dash_name, coro in (
+                            ("assets_dashboard", scheduler.tick_assets_dashboard(cid)),
+                            ("active_dashboard", scheduler.tick_active_dashboard(cid)),
+                        ):
+                            try:
+                                await coro
+                            except RuntimeError as exc:
+                                _log_stderr(f"{dash_name}({cid}) failed: {exc}", secrets)
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=2.0)

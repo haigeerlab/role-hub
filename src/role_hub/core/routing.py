@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from role_hub.core.models import (
     ErrorCode,
@@ -209,6 +210,52 @@ def parse_tg_intent(
         target_role=target_role,
         lane=explicit_lane,
     )
+
+
+_DASHBOARD_ACTIONS = frozenset({"dash:refresh_assets", "dash:refresh_active", "dash:toggle_pause"})
+_ACTION_TOKEN_RE = re.compile(r"^act:([A-Za-z0-9_]{1,32})\Z")
+
+
+def parse_callback_action(
+    *,
+    from_id: int,
+    from_is_bot: bool,
+    data: str,
+    owner_tg_ids: frozenset[int] | set[int] | tuple[int, ...],
+) -> dict[str, Any]:
+    """Fail-Closed authorization and action parser for Telegram InlineKeyboard callbacks."""
+    if from_is_bot or from_id not in owner_tg_ids:
+        return {
+            "allowed": False,
+            "action": None,
+            "action_id": None,
+            "error_code": ErrorCode.ERR_AUTH_DENIED,
+            "toast": "无操作权限（仅管理员可点）",
+        }
+    if data in _DASHBOARD_ACTIONS:
+        return {
+            "allowed": True,
+            "action": data,
+            "action_id": None,
+            "error_code": None,
+            "toast": "",
+        }
+    match = _ACTION_TOKEN_RE.match(data)
+    if match:
+        return {
+            "allowed": True,
+            "action": "one_shot",
+            "action_id": match.group(1),
+            "error_code": None,
+            "toast": "",
+        }
+    return {
+        "allowed": False,
+        "action": None,
+        "action_id": None,
+        "error_code": ErrorCode.ERR_CONTRACT_INVALID,
+        "toast": "无效或已失效的操作",
+    }
 
 
 def evaluate_conflict_routing(

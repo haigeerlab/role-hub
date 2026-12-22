@@ -282,6 +282,50 @@ def validate_tg_update(payload: Any) -> tuple[dict[str, Any] | None, ErrorCode |
     update_id = payload.get("update_id")
     if not _is_strict_int(update_id) or update_id < 0:
         return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram update_id must be a non-negative int"
+
+    if "callback_query" in payload:
+        cb = payload.get("callback_query")
+        if not isinstance(cb, dict):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query must be a dict"
+        callback_id = cb.get("id")
+        if not isinstance(callback_id, str) or not callback_id.strip():
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.id must be a non-empty string"
+        sender = cb.get("from")
+        if not isinstance(sender, dict) or not _is_strict_int(sender.get("id")):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.from.id must be an int"
+        data = cb.get("data")
+        if not isinstance(data, str) or not data.strip():
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.data must be a non-empty string"
+        if len(data.encode("utf-8")) > 64:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.data exceeds 64 bytes"
+        message = cb.get("message")
+        if not isinstance(message, dict):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query missing message object"
+        msg_id = message.get("message_id")
+        chat = message.get("chat")
+        if not _is_strict_int(msg_id) or msg_id <= 0:
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.message.message_id must be positive"
+        if not isinstance(chat, dict) or not _is_strict_int(chat.get("id")):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram callback_query.message.chat.id must be an int"
+        thread_id = message.get("message_thread_id")
+        if thread_id is not None and not _is_strict_int(thread_id):
+            return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram message_thread_id must be an int"
+        return (
+            {
+                "kind": "callback_query",
+                "update_id": update_id,
+                "callback_id": callback_id,
+                "message_id": msg_id,
+                "chat_id": chat["id"],
+                "thread_id": thread_id,
+                "from_id": sender["id"],
+                "from_is_bot": bool(sender.get("is_bot", False)),
+                "data": data,
+            },
+            None,
+            None,
+        )
+
     message = payload.get("message")
     if not isinstance(message, dict):
         return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram update missing message object"
@@ -300,12 +344,20 @@ def validate_tg_update(payload: Any) -> tuple[dict[str, Any] | None, ErrorCode |
     thread_id = message.get("message_thread_id")
     if thread_id is not None and not _is_strict_int(thread_id):
         return None, ErrorCode.ERR_CONTRACT_INVALID, "telegram message_thread_id must be an int"
+    reply_msg = message.get("reply_to_message")
+    reply_to_message_id: int | None = None
+    if isinstance(reply_msg, dict):
+        rmid = reply_msg.get("message_id")
+        if _is_strict_int(rmid) and rmid > 0:
+            reply_to_message_id = rmid
     return (
         {
+            "kind": "message",
             "update_id": update_id,
             "message_id": msg_id,
             "chat_id": chat["id"],
             "thread_id": thread_id,
+            "reply_to_message_id": reply_to_message_id,
             "from_id": sender["id"],
             "from_is_bot": bool(sender.get("is_bot", False)),
             "text": text,

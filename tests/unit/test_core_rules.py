@@ -885,3 +885,27 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual(compute_outbox_backoff(0), 5)
         self.assertEqual(compute_outbox_backoff(2), 20)
         self.assertEqual(compute_outbox_backoff(20), 300)
+
+    def test_parse_callback_action(self) -> None:
+        from role_hub.core.routing import parse_callback_action
+
+        denied_bot = parse_callback_action(from_id=1, from_is_bot=True, data="dash:refresh_assets", owner_tg_ids={1})
+        self.assertFalse(denied_bot["allowed"])
+        self.assertEqual(denied_bot["error_code"], ErrorCode.ERR_AUTH_DENIED)
+
+        denied_user = parse_callback_action(from_id=2, from_is_bot=False, data="act:cb_1", owner_tg_ids={1})
+        self.assertFalse(denied_user["allowed"])
+        self.assertEqual(denied_user["error_code"], ErrorCode.ERR_AUTH_DENIED)
+
+        dash_ok = parse_callback_action(from_id=1, from_is_bot=False, data="dash:toggle_pause", owner_tg_ids={1})
+        self.assertTrue(dash_ok["allowed"])
+        self.assertEqual(dash_ok["action"], "dash:toggle_pause")
+
+        one_shot = parse_callback_action(from_id=1, from_is_bot=False, data="act:cb_abc123", owner_tg_ids={1})
+        self.assertTrue(one_shot["allowed"])
+        self.assertEqual(one_shot["action"], "one_shot")
+        self.assertEqual(one_shot["action_id"], "cb_abc123")
+
+        invalid = parse_callback_action(from_id=1, from_is_bot=False, data="evil:drop", owner_tg_ids={1})
+        self.assertFalse(invalid["allowed"])
+        self.assertEqual(invalid["error_code"], ErrorCode.ERR_CONTRACT_INVALID)
