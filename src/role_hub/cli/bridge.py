@@ -53,7 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     p_status.add_argument("--project", default=None)
 
     p_tcreate = sub.add_parser("ticket-create")
-    p_tcreate.add_argument("--project", required=True)
+    p_tcreate.add_argument("--repo-path", required=True)
+    p_tcreate.add_argument("--project", default=None)
     p_tcreate.add_argument("--title", required=True)
     p_tcreate.add_argument("--type", choices=["feature", "bug", "chore"], default="feature")
     p_tcreate.add_argument("--summary", default="")
@@ -62,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tcreate.add_argument("--acceptance", action="append", default=[])
     p_tcreate.add_argument("--related-ref", action="append", default=[])
     p_tcreate.add_argument("--label", action="append", default=[])
+    p_tcreate.add_argument("--dry-run", action="store_true")
     p_tcreate.add_argument("--idempotency-key", required=True)
 
     p_tickets = sub.add_parser("tickets")
@@ -101,7 +103,9 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "schemaVersion": SCHEMA_VERSION,
             "action": "ticket_create",
+            "repoPath": args.repo_path,
             "project": args.project,
+            "dryRun": args.dry_run,
             "title": args.title,
             "type": args.type,
             "summary": args.summary,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from role_hub.adapters.git_worktree import ainspect_git_repo_identity, resolve_configured_local_path
 from role_hub.adapters.github import parse_issue_number_from_url
 from role_hub.core.models import (
     ErrorCode,
@@ -13,30 +14,91 @@ from role_hub.core.models import (
     ok_envelope,
 )
 from role_hub.core.notifications import NotificationTarget, resolve_notification_thread
-from role_hub.core.parsers import compute_request_hash, redact_secrets
+from role_hub.core.parsers import compute_request_hash, is_valid_project_id, redact_secrets
 from role_hub.core.tickets import (
     filter_ticket_summaries,
     format_desktop_ticket_body,
     format_desktop_ticket_created_html,
+    resolve_ticket_project,
     validate_desktop_ticket_input,
 )
 
 
 async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> dict[str, Any]:
-    """Idempotently create a standardized GitHub Issue from the desktop bridge and notify TG."""
+    """Idempotently create a standardized GitHub Issue after enforcing repo_path ownership."""
     ticket, err = validate_desktop_ticket_input(req)
     if err is not None or ticket is None:
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, err or "invalid ticket payload").to_dict()
 
-    proj = dispatcher.projects.get(ticket["project"])
+    requested_project: str | None = ticket["project"]
+    if requested_project is not None and not is_valid_project_id(requested_project):
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "invalid project identifier").to_dict()
+
+    identity, inspect_err = await ainspect_git_repo_identity(ticket["repo_path"], allow_tilde=False)
+    if inspect_err is not None or identity is None:
+        return error_envelope(
+            ErrorCode.ERR_CONTRACT_INVALID, redact_secrets(inspect_err or "invalid repo_path")
+        ).to_dict()
+
+    configured_projects = [
+        {
+            "project_id": pid,
+            "repo": str(p.repo),
+            "local_path": resolve_configured_local_path(p.local_path),
+        }
+        for pid, p in dispatcher.projects.items()
+    ]
+    resolved_pid, resolve_err = resolve_ticket_project(
+        main_repo_root=str(identity["main_repo_root"] or ""),
+        origin_slug=identity["origin_slug"],
+        configured_projects=configured_projects,
+        requested_project=requested_project,
+    )
+    if resolve_err is not None or resolved_pid is None:
+        return error_envelope(
+            ErrorCode.ERR_CONTRACT_INVALID, redact_secrets(resolve_err or "repo_path ownership mismatch")
+        ).to_dict()
+
+    proj = dispatcher.projects.get(resolved_pid)
     if proj is None:
-        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown project: {ticket['project']}").to_dict()
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, f"unknown project: {resolved_pid}").to_dict()
+
+    labels: list[str] = [f"type:{ticket['type']}", StageLabel.PREP.value, "needs:qa"]
+    for extra in ticket["extra_labels"]:
+        if extra not in labels:
+            labels.append(extra)
+
+    board_name = str(getattr(proj, "project_board_name", "") or "").strip()
+    target = (
+        NotificationTarget.PROJECT if proj.default_thread_id is not None else NotificationTarget.ANNOUNCE
+    )
+    tg_thread_id = resolve_notification_thread(
+        target=target,
+        explicit_thread_id=None,
+        default_thread_id=proj.default_thread_id,
+        announce_thread_id=proj.announce_thread_id,
+        ops_thread_id=proj.ops_thread_id,
+    )
+
+    if ticket["dry_run"]:
+        return ok_envelope(
+            {
+                "dryRun": True,
+                "project": proj.project_id,
+                "repo": proj.repo,
+                "title": ticket["title"],
+                "labels": labels,
+                "projectBoardName": board_name,
+                "tgThreadId": tg_thread_id,
+            }
+        ).to_dict()
 
     idem_key = ticket["idempotency_key"]
     req_hash = compute_request_hash(
         {
             "action": "ticket_create",
-            "project": ticket["project"],
+            "project": proj.project_id,
+            "repo": proj.repo,
             "title": ticket["title"],
             "type": ticket["type"],
             "summary": ticket["summary"],
@@ -61,11 +123,6 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
     if claim["action"] == "IN_FLIGHT":
         return error_envelope(ErrorCode.ERR_LOCK_BUSY, "duplicate ticket request still in flight").to_dict()
 
-    labels: list[str] = [f"type:{ticket['type']}", StageLabel.PREP.value, "needs:qa"]
-    for extra in ticket["extra_labels"]:
-        if extra not in labels:
-            labels.append(extra)
-
     ensure_fn = getattr(dispatcher.github, "aensure_labels", None)
     if callable(ensure_fn):
         try:
@@ -86,7 +143,6 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
 
     issue_num = parse_issue_number_from_url(issue_url) or 0
     project_sync = "SKIPPED"
-    board_name = str(getattr(proj, "project_board_name", "") or "").strip()
     if board_name and issue_num > 0:
         edit_fn = getattr(dispatcher.github, "aedit_issue_relations", None)
         if callable(edit_fn):
@@ -109,22 +165,12 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
             project_board_name=board_name,
             project_sync=project_sync,
         )
-        target = (
-            NotificationTarget.PROJECT if proj.default_thread_id is not None else NotificationTarget.ANNOUNCE
-        )
-        tid = resolve_notification_thread(
-            target=target,
-            explicit_thread_id=None,
-            default_thread_id=proj.default_thread_id,
-            announce_thread_id=proj.announce_thread_id,
-            ops_thread_id=proj.ops_thread_id,
-        )
         dispatcher.store.enqueue_outbox(
             "telegram",
             "send_message",
             {
                 "chat_id": proj.tg_chat_id,
-                "thread_id": tid,
+                "thread_id": tg_thread_id,
                 "text": card_html,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,

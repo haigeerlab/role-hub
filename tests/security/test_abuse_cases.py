@@ -284,3 +284,51 @@ class TestSecurityAbuseCases(unittest.IsolatedAsyncioTestCase):
         stop.set()
         await hb
         self.assertGreaterEqual(ticks, 1)
+
+    async def test_ab10_ticket_create_borrow_shell_and_symlink_blocked(self) -> None:
+        from role_hub.orchestrator.tickets import handle_bridge_ticket_create
+
+        rh_dir = self.root / "role-hub"
+        rh_dir.mkdir()
+        subprocess.run(["git", "-C", str(rh_dir), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(rh_dir), "remote", "add", "origin", "https://github.com/haigeerlab/role-hub.git"],
+            check=True,
+            capture_output=True,
+        )
+        other_dir = self.root / "unrelated"
+        other_dir.mkdir()
+        subprocess.run(["git", "-C", str(other_dir), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(other_dir), "remote", "add", "origin", "https://github.com/other/biz.git"],
+            check=True,
+            capture_output=True,
+        )
+        sym_dir = self.root / "sym-rh"
+        sym_dir.symlink_to(rh_dir)
+
+        rh_proj = ProjectConfig(
+            project_id="role-hub",
+            tg_chat_id=-1001,
+            repo="haigeerlab/role-hub",
+            local_path=str(rh_dir),
+            worktree_root=str(self.root / "wt-rh"),
+            owner_tg_ids=frozenset({1}),
+        )
+        self.dispatcher.projects["role-hub"] = rh_proj
+
+        for idx, bad_target in enumerate((other_dir, sym_dir), start=1):
+            resp = await handle_bridge_ticket_create(
+                self.dispatcher,
+                {
+                    "action": "ticket_create",
+                    "repoPath": str(bad_target),
+                    "project": "role-hub",
+                    "title": "Abuse attempt",
+                    "idempotencyKey": f"ab10:{idx}",
+                },
+            )
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+            self.assertNotIn(str(self.root), resp["error"]["message"])
+        self.assertEqual(self.store.fetch_due_outbox(), [])

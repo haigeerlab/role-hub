@@ -90,6 +90,10 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 "role_hub_tickets",
             ],
         )
+        tc_tool = next(t for t in listed["result"]["tools"] if t["name"] == "role_hub_ticket_create")
+        self.assertIn("repo_path", tc_tool["inputSchema"]["required"])
+        self.assertNotIn("project", tc_tool["inputSchema"]["required"])
+        self.assertIn("dry_run", tc_tool["inputSchema"]["properties"])
 
         cases = [
             ("role_hub_status", {"project": "pilot"}, "status"),
@@ -111,6 +115,7 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
             (
                 "role_hub_ticket_create",
                 {
+                    "repo_path": "/repos/pilot",
                     "project": "pilot",
                     "title": "Decision record",
                     "type": "chore",
@@ -121,6 +126,16 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                     "related_refs": ["o/r#1"],
                     "extra_labels": ["needs:arch"],
                     "idempotency_key": "desktop:pilot:t1",
+                },
+                "ticket_create",
+            ),
+            (
+                "role_hub_ticket_create",
+                {
+                    "repo_path": "/repos/pilot",
+                    "dry_run": True,
+                    "title": "Preview decision",
+                    "idempotency_key": "desktop:pilot:t2",
                 },
                 "ticket_create",
             ),
@@ -210,15 +225,30 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
             },
             {
                 "name": "role_hub_ticket_create",
-                "arguments": {"project": "p", "title": "t", "type": "epic", "idempotency_key": "k"},
+                "arguments": {"project": "p", "title": "t", "idempotency_key": "k"},
             },
             {
                 "name": "role_hub_ticket_create",
-                "arguments": {"project": "p", "title": "t", "in_scope": [1], "idempotency_key": "k"},
+                "arguments": {"repo_path": "rel/p", "title": "t", "idempotency_key": "k"},
             },
             {
                 "name": "role_hub_ticket_create",
-                "arguments": {"project": "p", "title": "t", "extra_labels": ["signoff:qa"], "idempotency_key": "k"},
+                "arguments": {"repo_path": "/repos/p", "dry_run": "yes", "title": "t", "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"repo_path": "/repos/p", "project": "p", "title": "t", "type": "epic",
+                              "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"repo_path": "/repos/p", "project": "p", "title": "t", "in_scope": [1],
+                              "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"repo_path": "/repos/p", "project": "p", "title": "t",
+                              "extra_labels": ["signoff:qa"], "idempotency_key": "k"},
             },
             {
                 "name": "role_hub_tickets",

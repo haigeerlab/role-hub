@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import stat
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -80,17 +81,62 @@ class _FakeDispatcher:
         self.projects = projects
 
 
+def _init_git_repo(path: Path, origin_url: str | None = None, *, with_commit: bool = False) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+    if with_commit:
+        subprocess.run(
+            ["git", "-C", str(path), "config", "user.email", "t@example.com"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(path), "config", "user.name", "Tester"], check=True, capture_output=True)
+        (path / "README.md").write_text("# test\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
+    if origin_url is not None:
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", origin_url], check=True, capture_output=True)
+
+
 class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="rh_tickets_", dir="/tmp")
         self.root = Path(self._tmp.name)
         self.store = RoleHubStore(self.root / "state.sqlite")
+        self.demo_repo = self.root / "demo"
+        self.role_hub_repo = self.root / "role-hub"
+        _init_git_repo(self.demo_repo, "https://github.com/org/demo.git", with_commit=True)
+        _init_git_repo(self.role_hub_repo, "https://github.com/haigeerlab/role-hub.git", with_commit=False)
+        self.demo_wt = self.root / "wt" / "demo-feat"
+        subprocess.run(
+            ["git", "-C", str(self.demo_repo), "worktree", "add", "-b", "feat/t", str(self.demo_wt), "HEAD"],
+            check=True,
+            capture_output=True,
+        )
         self.proj = ProjectConfig(
             project_id="demo",
             tg_chat_id=-100123,
             repo="org/demo",
-            local_path=self.root / "demo",
-            worktree_root=self.root / "wt",
+            local_path=str(self.demo_repo),
+            worktree_root=str(self.root / "wt"),
+            staging_branch="main",
+            staging_url="",
+            deploy_workflow="",
+            ui_globs=(),
+            arch_globs=(),
+            owner_tg_ids=frozenset({101}),
+            collaborator_tg_ids=frozenset(),
+            default_thread_id=None,
+            announce_thread_id=26,
+            ops_thread_id=30,
+            project_board_name="AI 协作",
+        )
+        self.role_hub_proj = ProjectConfig(
+            project_id="role-hub",
+            tg_chat_id=-100123,
+            repo="haigeerlab/role-hub",
+            local_path=str(self.role_hub_repo),
+            worktree_root=str(self.root / "wt-rh"),
             staging_branch="main",
             staging_url="",
             deploy_workflow="",
@@ -110,9 +156,10 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_ticket_create_idempotent_conflict_and_project_degrade(self) -> None:
         gh = _FakeGitHub(fail_project=False, missing_labels=True)
-        disp = _FakeDispatcher(self.store, gh, {"demo": self.proj})
+        disp = _FakeDispatcher(self.store, gh, {"demo": self.proj, "role-hub": self.role_hub_proj})
         payload = {
             "action": "ticket_create",
+            "repoPath": str(self.demo_repo),
             "project": "demo",
             "title": "Onboard decision",
             "type": "chore",
@@ -131,8 +178,11 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("skip bench", gh.created_issues[0]["body"])
         self.assertEqual(gh.ensured_repos, [("org/demo", False)])
 
-        # Replay returns cached response without creating another issue.
-        replay = await handle_bridge_ticket_create(disp, payload)
+        # Replay via linked worktree and omitted project returns cached response without another issue.
+        replay = await handle_bridge_ticket_create(
+            disp,
+            {k: v for k, v in payload.items() if k != "project"} | {"repoPath": str(self.demo_wt)},
+        )
         self.assertEqual(replay, first)
         self.assertEqual(len(gh.created_issues), 1)
 
@@ -149,6 +199,81 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(degraded["ok"])
         self.assertEqual(degraded["data"]["projectSync"], "SKIPPED")
         self.assertEqual(degraded["data"]["issueNumber"], 10)
+
+    async def test_ticket_create_ownership_guards_and_dry_run(self) -> None:
+        gh = _FakeGitHub()
+        disp = _FakeDispatcher(self.store, gh, {"demo": self.proj, "role-hub": self.role_hub_proj})
+
+        # Auto-derive project from linked worktree + dry_run leaves zero side effects or idem claim.
+        dry_req = {
+            "action": "ticket_create",
+            "repoPath": str(self.demo_wt),
+            "dryRun": True,
+            "title": "Preview ticket",
+            "type": "chore",
+            "idempotencyKey": "desktop:demo:dry1",
+        }
+        dry = await handle_bridge_ticket_create(disp, dry_req)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(
+            dry["data"],
+            {
+                "dryRun": True,
+                "project": "demo",
+                "repo": "org/demo",
+                "title": "Preview ticket",
+                "labels": ["type:chore", "stage:prep", "needs:qa"],
+                "projectBoardName": "AI 协作",
+                "tgThreadId": 26,
+            },
+        )
+        self.assertEqual(gh.created_issues, [])
+        self.assertEqual(self.store.fetch_due_outbox(), [])
+
+        # Re-using the exact same idempotencyKey after dry_run must succeed.
+        real = await handle_bridge_ticket_create(disp, {**dry_req, "dryRun": False})
+        self.assertTrue(real["ok"])
+        self.assertEqual(real["data"]["project"], "demo")
+        self.assertEqual(len(gh.created_issues), 1)
+
+        # Borrowed-shell: demo repo claiming project="role-hub"
+        conflict = await handle_bridge_ticket_create(
+            disp,
+            {
+                "action": "ticket_create",
+                "repoPath": str(self.demo_repo),
+                "project": "role-hub",
+                "title": "Wrong repo",
+                "idempotencyKey": "desktop:bad:1",
+            },
+        )
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+        self.assertIn("conflicting with requested project 'role-hub'", conflict["error"]["message"])
+
+        # Unboarded repo / no-remote directory claiming project="role-hub"
+        untracked = self.root / "untracked"
+        _init_git_repo(untracked, "https://github.com/other/misc.git")
+        no_remote = self.root / "no-remote"
+        _init_git_repo(no_remote, None)
+        sym_rh = self.root / "sym-role-hub"
+        sym_rh.symlink_to(self.role_hub_repo)
+        for idx, bad_path in enumerate((untracked, no_remote, sym_rh), start=2):
+            blocked = await handle_bridge_ticket_create(
+                disp,
+                {
+                    "action": "ticket_create",
+                    "repoPath": str(bad_path),
+                    "project": "role-hub",
+                    "title": "Borrow role-hub",
+                    "idempotencyKey": f"desktop:bad:{idx}",
+                },
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["error"]["code"], ErrorCode.ERR_CONTRACT_INVALID.value)
+            self.assertNotIn(str(self.root), blocked["error"]["message"])
+        # Only the 1 legitimate issue created above exists.
+        self.assertEqual(len(gh.created_issues), 1)
 
     async def test_tickets_list_and_filter(self) -> None:
         gh = _FakeGitHub()
@@ -309,7 +434,68 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(good_res["data"]["ok"])
         self.assertEqual(good_res["data"]["checks"]["repo_labels"]["status"], "PASS")
+        self.assertEqual(good_res["data"]["checks"]["project_repos"]["status"], "PASS")
         self.assertTrue(good_res["data"]["checks"]["gh_auth"]["has_project_scope"])
+
+    def test_doctor_project_repo_consistency_offline_and_online(self) -> None:
+        state_dir = self.root / "state_repos"
+        state_dir.mkdir()
+        repo_dir = Path(__file__).resolve().parents[2]
+        wrong_origin = self.root / "wrong-origin"
+        no_origin = self.root / "no-origin-doc"
+        _init_git_repo(wrong_origin, "https://github.com/org/other.git")
+        _init_git_repo(no_origin, None)
+
+        cfg = state_dir / "projects.yaml"
+        cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "projects": [
+                        {
+                            "project_id": "ok-proj",
+                            "tg_chat_id": -100123,
+                            "repo": "org/demo",
+                            "local_path": str(self.demo_repo),
+                            "worktree_root": str(self.root / "wt1"),
+                            "owner_tg_ids": [101],
+                        },
+                        {
+                            "project_id": "missing-dir",
+                            "tg_chat_id": -100123,
+                            "repo": "org/missing",
+                            "local_path": str(self.root / "does-not-exist"),
+                            "worktree_root": str(self.root / "wt2"),
+                            "owner_tg_ids": [101],
+                        },
+                        {
+                            "project_id": "no-origin",
+                            "tg_chat_id": -100123,
+                            "repo": "org/no-origin",
+                            "local_path": str(no_origin),
+                            "worktree_root": str(self.root / "wt3"),
+                            "owner_tg_ids": [101],
+                        },
+                        {
+                            "project_id": "mismatch",
+                            "tg_chat_id": -100123,
+                            "repo": "org/expected",
+                            "local_path": str(wrong_origin),
+                            "worktree_root": str(self.root / "wt4"),
+                            "owner_tg_ids": [101],
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = run_doctor(repo_root=repo_dir, offline=True, state_dir=state_dir)
+        self.assertFalse(res["data"]["ok"])
+        pr_check = res["data"]["checks"]["project_repos"]
+        self.assertEqual(pr_check["status"], "FAIL")
+        self.assertEqual(pr_check["checkedCount"], 4)
+        self.assertNotIn("ok-proj", pr_check["mismatches"])
+        self.assertEqual(set(pr_check["mismatches"].keys()), {"missing-dir", "no-origin", "mismatch"})
 
     def test_bridge_cli_ticket_commands(self) -> None:
         tok_file = self.root / "bridge.token"
@@ -324,8 +510,8 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
                         "--token-file",
                         str(tok_file),
                         "ticket-create",
-                        "--project",
-                        "demo",
+                        "--repo-path",
+                        str(self.demo_repo),
                         "--title",
                         "hello",
                         "--type",
@@ -334,6 +520,7 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
                         "a",
                         "--out-of-scope",
                         "b",
+                        "--dry-run",
                         "--idempotency-key",
                         "k1",
                     ]
@@ -354,6 +541,10 @@ class TestDesktopTicketsAndOnboard(unittest.IsolatedAsyncioTestCase):
                     ]
                 )
         self.assertEqual((rc1, rc2), (0, 0))
-        self.assertEqual(m.call_args_list[0].args[2]["action"], "ticket_create")
+        req0 = m.call_args_list[0].args[2]
+        self.assertEqual(req0["action"], "ticket_create")
+        self.assertEqual(req0["repoPath"], str(self.demo_repo))
+        self.assertIsNone(req0["project"])
+        self.assertTrue(req0["dryRun"])
         self.assertEqual(m.call_args_list[1].args[2]["action"], "tickets")
         self.assertEqual(json.loads(buf.getvalue().splitlines()[0])["ok"], True)

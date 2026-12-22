@@ -101,6 +101,12 @@ class TestStageBWiring(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     def test_doctor_online_injected(self) -> None:
+        subprocess.run(["git", "-C", str(self.repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo_dir), "remote", "add", "origin", "https://github.com/a/b.git"],
+            check=True,
+            capture_output=True,
+        )
         repo = self.root / "role-hub-repo"
         repo.mkdir()
         (repo / "CONSTRAINTS.md").write_text("# rules\n", encoding="utf-8")

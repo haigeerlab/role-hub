@@ -13,8 +13,11 @@ from pathlib import Path
 from typing import Callable
 
 from role_hub.core.parsers import redact_secrets
+from role_hub.core.tickets import normalize_git_remote_slug
 
 OWNER_MARKER_FILE = ".role-hub-owner.json"
+_ALLOWED_SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+_STRIPPED_GIT_ENV_KEYS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"})
 
 
 def allocate_free_port() -> int:
@@ -24,7 +27,18 @@ def allocate_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _run_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    cwd: Path,
+    args: list[str],
+    *,
+    timeout_sec: float = 10.0,
+    clean_git_env: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = (
+        {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV_KEYS}
+        if clean_git_env
+        else None
+    )
     return subprocess.run(
         ["git", "-C", str(cwd), *args],
         capture_output=True,
@@ -33,6 +47,135 @@ def _run_git(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
         errors="replace",
         shell=False,
         check=False,
+        timeout=timeout_sec,
+        env=env,
+    )
+
+
+def resolve_configured_local_path(local_path: str | Path) -> str:
+    """Normalize a configured projects.yaml local_path (expands '~' and resolves OS prefixes)."""
+    raw = str(local_path or "").strip()
+    if not raw:
+        return ""
+    return str(Path(raw).expanduser().resolve(strict=False))
+
+
+def inspect_git_repo_identity(
+    repo_path: str | Path,
+    *,
+    allow_tilde: bool = False,
+    timeout_sec: float = 10.0,
+) -> tuple[dict[str, str | None] | None, str | None]:
+    """Read-only git repository identity lookup with symlink-escape rejection and linked-worktree support."""
+    raw = str(repo_path or "")
+    if not raw.strip():
+        return None, "repo_path must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None, "repo_path must not contain control characters"
+    stripped = raw.strip()
+    raw_path = Path(stripped).expanduser() if allow_tilde else Path(stripped)
+    if not raw_path.is_absolute():
+        return None, "repo_path must be an absolute path"
+    if ".." in raw_path.parts:
+        return None, "repo_path must not contain '..' segments"
+
+    if raw_path.is_symlink():
+        return None, "rejected symlink repo_path"
+    for anc in raw_path.parents:
+        if str(anc) == "/":
+            break
+        if anc.is_symlink() and str(anc) not in _ALLOWED_SYSTEM_SYMLINKS:
+            return None, "rejected symlink component in repo_path"
+
+    if not raw_path.exists():
+        return None, "repo_path does not exist"
+    if not raw_path.is_dir():
+        return None, "repo_path is not a directory"
+
+    try:
+        resolved_dir = raw_path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        return None, f"failed to resolve repo_path: {redact_secrets(str(exc))[:160]}"
+
+    if (resolved_dir / ".git").is_symlink():
+        return None, "rejected symlink .git entry"
+
+    try:
+        inside = _run_git(
+            resolved_dir, ["rev-parse", "--is-inside-work-tree"], timeout_sec=timeout_sec, clean_git_env=True
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"git probe failed: {redact_secrets(str(exc))[:160]}"
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return None, "repo_path is not inside a git work tree"
+
+    try:
+        meta = _run_git(
+            resolved_dir,
+            ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
+            timeout_sec=timeout_sec,
+            clean_git_env=True,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"git common-dir lookup failed: {redact_secrets(str(exc))[:160]}"
+    lines = [line.strip() for line in meta.stdout.splitlines() if line.strip()]
+    if meta.returncode != 0 or len(lines) != 3:
+        return None, "failed to resolve git common directory"
+
+    try:
+        git_dir = Path(lines[0]).resolve(strict=True)
+        common_path = Path(lines[1]).resolve(strict=True)
+        toplevel_path = Path(lines[2]).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        return None, f"failed to resolve git paths: {redact_secrets(str(exc))[:160]}"
+    if common_path.name != ".git":
+        return None, "unsupported non-standard git common directory"
+    dot_git = toplevel_path / ".git"
+    if dot_git.is_symlink():
+        return None, "rejected symlink .git entry"
+    if git_dir == common_path:
+        if not dot_git.is_dir():
+            return None, "rejected fake .git pointer file for main repository"
+    else:
+        if git_dir.parent != common_path / "worktrees" or not dot_git.is_file():
+            return None, "unregistered linked worktree git directory"
+        backref = git_dir / "gitdir"
+        if not backref.exists() or backref.is_symlink() or not backref.is_file():
+            return None, "linked worktree missing gitdir back-reference"
+        try:
+            recorded_dot_git = Path(backref.read_text(encoding="utf-8").strip()).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None, "linked worktree gitdir back-reference unreadable"
+        if recorded_dot_git != dot_git:
+            return None, "linked worktree gitdir back-reference mismatch"
+    main_repo_root = str(common_path.parent)
+
+    origin_slug: str | None = None
+    try:
+        remote = _run_git(resolved_dir, ["remote", "get-url", "origin"], timeout_sec=timeout_sec, clean_git_env=True)
+        if remote.returncode == 0 and remote.stdout.strip():
+            origin_slug = normalize_git_remote_slug(remote.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"git remote lookup failed: {redact_secrets(str(exc))[:160]}"
+
+    return (
+        {
+            "main_repo_root": main_repo_root,
+            "toplevel": str(toplevel_path),
+            "origin_slug": origin_slug,
+        },
+        None,
+    )
+
+
+async def ainspect_git_repo_identity(
+    repo_path: str | Path,
+    *,
+    allow_tilde: bool = False,
+    timeout_sec: float = 10.0,
+) -> tuple[dict[str, str | None] | None, str | None]:
+    return await asyncio.to_thread(
+        inspect_git_repo_identity, repo_path, allow_tilde=allow_tilde, timeout_sec=timeout_sec
     )
 
 

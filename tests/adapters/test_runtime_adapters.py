@@ -23,6 +23,7 @@ from role_hub.adapters.git_worktree import (
     cleanup_sandbox_dir,
     create_sandbox_dir,
     get_dirty_files,
+    inspect_git_repo_identity,
     verify_safe_delete_target,
 )
 from role_hub.adapters.github import GitHubAdapter
@@ -261,3 +262,100 @@ class TestAdapters(unittest.TestCase):
                     await srv.stop()
 
             asyncio.run(run_test())
+
+    def test_inspect_git_repo_identity_worktree_and_symlink_guards(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="rh-id-") as tmp:
+            root = Path(tmp)
+            main_repo = root / "main-repo"
+            main_repo.mkdir()
+            sub_dir = main_repo / "src"
+            sub_dir.mkdir()
+            wt_dir = root / "wt-branch"
+
+            def git_cmd(cwd: Path, *args: str) -> None:
+                subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+
+            git_cmd(main_repo, "init", "-b", "main")
+            git_cmd(main_repo, "config", "user.email", "t@example.com")
+            git_cmd(main_repo, "config", "user.name", "Tester")
+            (sub_dir / "app.py").write_text("print(1)\n", encoding="utf-8")
+            git_cmd(main_repo, "add", ".")
+            git_cmd(main_repo, "commit", "-m", "init")
+            git_cmd(main_repo, "remote", "add", "origin", "https://github.com/org/demo.git")
+            git_cmd(main_repo, "worktree", "add", "-b", "feat/x", str(wt_dir), "HEAD")
+
+            expected_main = str(main_repo.resolve())
+            ident_main, err = inspect_git_repo_identity(main_repo)
+            self.assertIsNone(err)
+            assert ident_main is not None
+            self.assertEqual(ident_main["main_repo_root"], expected_main)
+            self.assertEqual(ident_main["origin_slug"], "org/demo")
+
+            ident_sub, err_sub = inspect_git_repo_identity(sub_dir)
+            self.assertIsNone(err_sub)
+            assert ident_sub is not None
+            self.assertEqual(ident_sub["main_repo_root"], expected_main)
+
+            ident_wt, err_wt = inspect_git_repo_identity(wt_dir)
+            self.assertIsNone(err_wt)
+            assert ident_wt is not None
+            self.assertEqual(ident_wt["main_repo_root"], expected_main)
+            self.assertEqual(ident_wt["origin_slug"], "org/demo")
+
+            # Repo without origin remote
+            no_origin = root / "no-origin"
+            no_origin.mkdir()
+            git_cmd(no_origin, "init", "-b", "main")
+            ident_no, err_no = inspect_git_repo_identity(no_origin)
+            self.assertIsNone(err_no)
+            assert ident_no is not None
+            self.assertIsNone(ident_no["origin_slug"])
+
+            # Non-git directory, non-existent path, file path
+            plain = root / "plain"
+            plain.mkdir()
+            self.assertIn("not inside a git", inspect_git_repo_identity(plain)[1] or "")
+            self.assertIn("does not exist", inspect_git_repo_identity(root / "missing")[1] or "")
+            f_path = root / "file.txt"
+            f_path.write_text("hi", encoding="utf-8")
+            self.assertIn("not a directory", inspect_git_repo_identity(f_path)[1] or "")
+
+            # Symlink target and symlink parent rejected
+            sym_repo = root / "sym-repo"
+            sym_repo.symlink_to(main_repo)
+            self.assertIn("symlink", inspect_git_repo_identity(sym_repo)[1] or "")
+            self.assertIn("symlink", inspect_git_repo_identity(sym_repo / "src")[1] or "")
+
+            # Symlink .git entry rejected
+            fake_sym_git = root / "sym-git"
+            fake_sym_git.mkdir()
+            (fake_sym_git / ".git").symlink_to(main_repo / ".git")
+            self.assertIn("symlink .git", inspect_git_repo_identity(fake_sym_git)[1] or "")
+
+            # Fake plain-text .git pointer file aiming at main repo's .git rejected
+            fake_ptr = root / "fake-shell"
+            fake_ptr.mkdir()
+            (fake_ptr / ".git").write_text(f"gitdir: {main_repo / '.git'}\n", encoding="utf-8")
+            self.assertIn("fake .git pointer", inspect_git_repo_identity(fake_ptr)[1] or "")
+
+            # Separate git dir (non-.git common_path.name) rejected fail-closed
+            sep_work = root / "sep-work"
+            sep_git = root / "sep-git-meta"
+            subprocess.run(
+                ["git", "init", "-b", "main", "--separate-git-dir", str(sep_git), str(sep_work)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("non-standard git common directory", inspect_git_repo_identity(sep_work)[1] or "")
+
+            # Ambient GIT_DIR env override must not hijack identity lookup
+            old_git_dir = os.environ.get("GIT_DIR")
+            os.environ["GIT_DIR"] = str(main_repo / ".git")
+            try:
+                self.assertIn("not inside a git", inspect_git_repo_identity(plain)[1] or "")
+            finally:
+                if old_git_dir is None:
+                    os.environ.pop("GIT_DIR", None)
+                else:
+                    os.environ["GIT_DIR"] = old_git_dir
