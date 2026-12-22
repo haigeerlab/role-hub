@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion":  1,
   "repoShape": "single",
   "blueprint": "contract-core",
   "languages": [
