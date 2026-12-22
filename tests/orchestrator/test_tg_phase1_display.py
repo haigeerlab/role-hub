@@ -392,7 +392,7 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
     async def test_t4_missing_sha_fail_closed_and_cross_project_owner_cannot_burn_action(self) -> None:
         # 1) Empty head_sha in callback payload must fail closed (no /t4-approve comment)
         empty_sha_aid = self.store.create_callback_action(
-            -100999, "role-hub", "approve_t4", {"pr_number": 175, "head_sha": ""}
+            -100999, "role-hub", "approve_t4", {"pr_number": 175, "head_sha": "", "base_ref": "main"}
         )
         gh_before = len(self.gh_calls)
         res_empty = await self.dispatcher.handle_tg_update(
