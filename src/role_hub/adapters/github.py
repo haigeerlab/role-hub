@@ -12,7 +12,9 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from role_hub.core.models import STANDARD_GITHUB_LABELS
 from role_hub.core.parsers import redact_secrets
+from role_hub.core.tickets import compute_missing_labels
 
 RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 _ISSUE_URL_NUM_RE = re.compile(r"/issues/(\d+)(?:\D|$)")
@@ -67,10 +69,83 @@ class GitHubAdapter:
     # --- Read-only operations ---
     def check_auth(self, *, hostname: str = "github.com") -> dict[str, Any]:
         proc = self._runner([self._gh_bin, "auth", "status", "--active", "--hostname", hostname], 10.0)
+        raw_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        has_project = False
+        for line in raw_out.splitlines():
+            match = re.search(r"Token scopes:\s*(.+)$", line, flags=re.IGNORECASE)
+            if match:
+                scopes = {tok.strip().strip("'\"").lower() for tok in match.group(1).split(",")}
+                if "project" in scopes:
+                    has_project = True
+                    break
         return {
             "ok": proc.returncode == 0,
-            "summary": redact_secrets((proc.stdout or proc.stderr or "").strip()[:240]),
+            "summary": redact_secrets(raw_out.strip()[:240]),
+            "has_project_scope": has_project,
         }
+
+    def list_labels(self, repo: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        proc = self._run(
+            [
+                "label",
+                "list",
+                "--repo",
+                repo,
+                "--limit",
+                str(limit),
+                "--json",
+                "name,color,description",
+            ]
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, list) else []
+
+    async def alist_labels(self, repo: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_labels, repo, limit=limit)
+
+    def ensure_labels(
+        self,
+        repo: str,
+        labels: list[dict[str, str]] | tuple[dict[str, str], ...] = STANDARD_GITHUB_LABELS,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        existing = self.list_labels(repo)
+        existing_names = {str(item.get("name") or "") for item in existing if isinstance(item, dict)}
+        missing = compute_missing_labels(existing_names, tuple(labels))
+        created: list[str] = []
+        if not dry_run:
+            for spec in missing:
+                self._run(
+                    [
+                        "label",
+                        "create",
+                        spec["name"],
+                        "--repo",
+                        repo,
+                        "--color",
+                        spec["color"],
+                        "--description",
+                        spec["description"],
+                    ]
+                )
+                created.append(spec["name"])
+        return {
+            "repo": repo,
+            "existingCount": len(existing_names),
+            "missing": [spec["name"] for spec in missing],
+            "created": created,
+            "dryRun": dry_run,
+        }
+
+    async def aensure_labels(
+        self,
+        repo: str,
+        labels: list[dict[str, str]] | tuple[dict[str, str], ...] = STANDARD_GITHUB_LABELS,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.ensure_labels, repo, labels, dry_run=dry_run)
 
     def get_issue(self, repo: str, issue_id: int) -> dict[str, Any]:
         proc = self._run(

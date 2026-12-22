@@ -48,6 +48,18 @@ pip install -e ".[dev]"
   - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
 
+## 标准化接入与桌面端工单
+
+```bash
+# 预览并接入新仓库（默认 dry-run，传 --confirm 备份写回 projects.yaml 并幂等补齐标准 Labels）
+role-hub onboard --repo owner/name --local-path <repo_dir> --config ~/.role-hub/projects.yaml --confirm --json
+# 批量补齐已接入仓库缺失的标准 GitHub Labels
+role-hub onboard --sync-labels --config ~/.role-hub/projects.yaml --confirm --json
+# 桌面端工单创建与只读查询（同 MCP: role_hub_ticket_create / role_hub_tickets）
+role-hub-bridge ticket-create --project <id> --title "..." --type chore --in-scope "..." --out-of-scope "..." --idempotency-key <key>
+role-hub-bridge tickets --project <id> --state all --limit 15
+```
+
 ## 本地验证命令
 
 ```bash

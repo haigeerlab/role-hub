@@ -60,7 +60,7 @@ from role_hub.core.parsers import (
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
-from role_hub.orchestrator import tg_callbacks, visual_delivery
+from role_hub.orchestrator import tg_callbacks, tickets, visual_delivery
 from role_hub.orchestrator.intake_flow import IntakeController
 
 DEFAULT_SECURITY_GLOBS = (
@@ -1145,6 +1145,12 @@ class RoleHubDispatcher:
                     "result": done.get("result"),
                 }
             ).to_dict()
+
+        if action == "ticket_create":
+            return await tickets.handle_bridge_ticket_create(self, req)
+
+        if action == "tickets":
+            return await tickets.handle_bridge_tickets_list(self, req)
 
         # action == "send"
         proj = self.projects.get(req["project"])

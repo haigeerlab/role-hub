@@ -36,6 +36,10 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 return ok_envelope({"taskId": "tsk_1", "mode": req["mode"], "status": "QUEUED"}).to_dict()
             if action == "wait":
                 return ok_envelope({"taskId": req["taskId"], "status": "PASS"}).to_dict()
+            if action == "ticket_create":
+                return ok_envelope({"issueNumber": 9, "issueUrl": "https://github.com/o/r/issues/9"}).to_dict()
+            if action == "tickets":
+                return ok_envelope({"items": [], "count": 0}).to_dict()
             return ok_envelope({}).to_dict()
 
         self.server = BridgeIpcServer(self.sock_path, "tok-initial", handler)
@@ -75,7 +79,17 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
         listed = self._call({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
         assert listed is not None
         names = [t["name"] for t in listed["result"]["tools"]]
-        self.assertEqual(names, ["role_hub_status", "role_hub_inbox", "role_hub_send", "role_hub_wait"])
+        self.assertEqual(
+            names,
+            [
+                "role_hub_status",
+                "role_hub_inbox",
+                "role_hub_send",
+                "role_hub_wait",
+                "role_hub_ticket_create",
+                "role_hub_tickets",
+            ],
+        )
 
         cases = [
             ("role_hub_status", {"project": "pilot"}, "status"),
@@ -94,6 +108,27 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                 "send",
             ),
             ("role_hub_wait", {"task_id": "tsk_1", "timeout": 30}, "wait"),
+            (
+                "role_hub_ticket_create",
+                {
+                    "project": "pilot",
+                    "title": "Decision record",
+                    "type": "chore",
+                    "summary": "why",
+                    "in_scope": ["a"],
+                    "out_of_scope": ["b"],
+                    "acceptance": ["c"],
+                    "related_refs": ["o/r#1"],
+                    "extra_labels": ["needs:arch"],
+                    "idempotency_key": "desktop:pilot:t1",
+                },
+                "ticket_create",
+            ),
+            (
+                "role_hub_tickets",
+                {"project": "pilot", "state": "open", "limit": 5, "query": "decision"},
+                "tickets",
+            ),
             (
                 "role_hub_send",
                 {
@@ -172,6 +207,26 @@ class TestMcpServer(unittest.IsolatedAsyncioTestCase):
                     "artifacts": [123],
                     "idempotency_key": "k",
                 },
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"project": "p", "title": "t", "type": "epic", "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"project": "p", "title": "t", "in_scope": [1], "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_ticket_create",
+                "arguments": {"project": "p", "title": "t", "extra_labels": ["signoff:qa"], "idempotency_key": "k"},
+            },
+            {
+                "name": "role_hub_tickets",
+                "arguments": {"state": "archived"},
+            },
+            {
+                "name": "role_hub_tickets",
+                "arguments": {"limit": 100},
             },
         ]
         for idx, params in enumerate(bad_params):
