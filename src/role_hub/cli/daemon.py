@@ -16,6 +16,7 @@ from role_hub.adapters.github import GitHubAdapter
 from role_hub.adapters.ipc_server import BridgeIpcServer, generate_and_save_client_token
 from role_hub.adapters.store import RoleHubStore
 from role_hub.adapters.telegram import TelegramAdapter
+from role_hub.core.media_cards import DEFAULT_TG_BOT_COMMANDS
 from role_hub.core.models import ErrorCode, error_envelope
 from role_hub.core.parsers import redact_secrets
 from role_hub.orchestrator.dispatcher import RoleHubDispatcher, load_projects_config
@@ -90,6 +91,10 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         await ipc.start()
         _log_stderr(f"started projects={','.join(sorted(projects))}", secrets)
+        try:
+            await telegram.aset_my_commands(DEFAULT_TG_BOT_COMMANDS)
+        except RuntimeError as exc:
+            _log_stderr(f"set_my_commands failed: {exc}", secrets)
         tick = 0
         try:
             while not stop_event.is_set():

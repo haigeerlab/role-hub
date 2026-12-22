@@ -60,7 +60,7 @@ from role_hub.core.parsers import (
 from role_hub.core.routing import evaluate_conflict_routing, parse_tg_intent, resolve_chat_project
 from role_hub.core.signoff import evaluate_signoff_invalidation
 from role_hub.core.state_machine import evaluate_transition, is_closure_authorized
-from role_hub.orchestrator import tg_callbacks
+from role_hub.orchestrator import tg_callbacks, visual_delivery
 from role_hub.orchestrator.intake_flow import IntakeController
 
 DEFAULT_SECURITY_GLOBS = (
@@ -464,29 +464,8 @@ class RoleHubDispatcher:
             self, proj, issue_id, title, summary=summary, sub_issues=sub_issues, url=url, thread_id=thread_id
         )
 
-    def enqueue_issue_status_card(
-        self,
-        proj: ProjectConfig,
-        issue_id: int,
-        *,
-        title: str,
-        stage: str,
-        signoffs: dict[str, str],
-        open_items: int = 0,
-        url: str | None = None,
-        thread_id: int | None = None,
-    ) -> int:
-        return tg_callbacks.enqueue_issue_status_card(
-            self,
-            proj,
-            issue_id,
-            title=title,
-            stage=stage,
-            signoffs=signoffs,
-            open_items=open_items,
-            url=url,
-            thread_id=thread_id,
-        )
+    def enqueue_issue_status_card(self, proj: ProjectConfig, issue_id: int, **kw: Any) -> int:
+        return tg_callbacks.enqueue_issue_status_card(self, proj, issue_id, **kw)
 
     # --- Guarded TG update ingestion ---
     async def handle_tg_update(self, raw_update: Any) -> dict[str, Any]:
@@ -1638,12 +1617,11 @@ class RoleHubDispatcher:
 
             final_status = TaskStatus(parsed_res.status.value)
             if mirror_to_tg:
-                art_str = ", ".join(parsed_res.artifacts[:3]) if parsed_res.artifacts else "N/A"
-                formatted = self.telegram.format_role_message(
-                    role_id,
-                    f"#{issue_id} {final_status.value}\n产物：{art_str}\n摘要：{parsed_res.summary}",
+                ci = [{"id": i.item_id, "checked": i.checked, "text": i.text} for i in parsed_res.checklist_items]
+                visual_delivery.enqueue_task_mirror(
+                    self, proj, issue_id, role_id, status=final_status.value, summary=parsed_res.summary,
+                    artifacts=parsed_res.artifacts, checklist_items=ci, workdir=workdir, thread_id=reply_thread_id,
                 )
-                self._enqueue_tg_alert(proj, formatted, thread_id=reply_thread_id)
             self.store.complete_task(task_id, final_status, result=run_res["structured_output"])
             if idem_key:
                 self.store.complete_idempotency_key(
@@ -1710,6 +1688,9 @@ class RoleHubDispatcher:
                         sent += 1
                     else:
                         skipped += 1
+                elif target == "telegram" and action == "deliver_visual_review":
+                    await visual_delivery.flush_deliver_visual_review(self, eid, payload)
+                    sent += 1
                 elif target == "github":
                     pid = payload.get("project_id")
                     issue_id = int(payload["issue_id"])
