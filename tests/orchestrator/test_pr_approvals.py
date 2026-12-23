@@ -165,9 +165,14 @@ class TestPrApprovalsOrchestrator(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(step1["ok"])
         await self.dispatcher.flush_outbox_once()
-        confirm_row = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]
-        confirm_cb = confirm_row[0]["callback_data"]
-        self.assertIn("确认 Squash 合并", confirm_row[0]["text"])
+        confirm_rows = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([len(row) for row in confirm_rows], [1, 2])
+        confirm_cb = confirm_rows[0][0]["callback_data"]
+        self.assertEqual(confirm_rows[0][0]["text"], "⚠️ 确认 Squash 合并（60s）")
+        self.assertEqual(confirm_rows[1][0]["text"], "✖️ 取消")
+        self.assertEqual(
+            confirm_rows[1][1], {"text": "🔗 查看 PR", "url": "https://example.invalid/pr/55"}
+        )
         self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.gh_calls))
 
         # Other owner 101 CANNOT confirm (and does NOT consume owner 100's confirm token!)
@@ -249,9 +254,9 @@ class TestPrApprovalsOrchestrator(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(req_res["ok"])
         await self.dispatcher.flush_outbox_once()
-        row = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]
-        confirm_cb_revoked = row[0]["callback_data"]
-        cancel_cb = row[1]["callback_data"]
+        rows = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"]
+        confirm_cb_revoked = rows[0][0]["callback_data"]
+        cancel_cb = rows[1][0]["callback_data"]
         res_cancel = await self.dispatcher.handle_tg_update(
             {
                 "update_id": 10,
