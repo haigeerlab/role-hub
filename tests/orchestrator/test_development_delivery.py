@@ -25,7 +25,9 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
         self.store = Mock()
         self.store.get_issue_creation_notice.return_value = {"event_id": 1}
         self.store.has_issue_closure.return_value = False
-        self.store.get_poll_watermark.return_value = None
+        self.store.get_poll_watermark.side_effect = lambda _, key: (
+            {"fingerprint": "c" * 64} if key == "development_git_context" else None
+        )
         self.store.list_active_worktrees.return_value = [{"worktree_path": str(self.path),
                                                         "branch_name": "rolehub/issue-7"}]
         self.github = SimpleNamespace(
@@ -55,7 +57,9 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
         self.github.aensure_managed_pr.assert_not_awaited()
 
     async def test_paused_issue_never_pushes(self) -> None:
-        self.store.get_poll_watermark.return_value = {"state": "paused"}
+        self.store.get_poll_watermark.side_effect = lambda _, key: (
+            {"state": "paused"} if key.startswith("issue_control:") else {"fingerprint": "c" * 64}
+        )
         with patch.object(development_delivery, "push_managed_development_head") as push:
             with self.assertRaises(RuntimeError):
                 await development_delivery.deliver_pr(self.d, self.proj, 7, self.path, self.head)
@@ -101,7 +105,7 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
 
     async def test_changed_git_delivery_settings_are_rejected(self) -> None:
         self.store.get_poll_watermark.side_effect = lambda _, key: (
-            {"fingerprint": "different"} if key.startswith("development_git_context:") else None
+            {"fingerprint": "different"} if key == "development_git_context" else None
         )
         with patch.object(development_delivery, "push_managed_development_head") as push:
             with self.assertRaisesRegex(RuntimeError, "settings have changed"):
@@ -112,7 +116,7 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
         self.d._enqueue_tg_alert = Mock()
 
         async def cancel(*args):
-            self.store.get_poll_watermark.return_value = {"state": "paused"}
+            self.store.get_poll_watermark.side_effect = lambda _, key: {"state": "paused"}
             raise RuntimeError("delivery interrupted")
 
         with patch.object(development_delivery, "deliver_pr", side_effect=cancel):
@@ -200,3 +204,18 @@ class TestDevelopmentDelivery(unittest.IsolatedAsyncioTestCase):
             git("config", "core.hooksPath", "")
             with self.assertRaisesRegex(RuntimeError, "empty Git hooks path"):
                 delivery_context(repo)
+
+
+    async def test_project_baseline_is_shared_and_missing_baseline_refuses_delivery(self) -> None:
+        self.store.get_poll_watermark.side_effect = lambda *_: None
+        with patch.object(development_delivery, "push_managed_development_head") as push:
+            with self.assertRaises(RuntimeError):
+                await development_delivery.deliver_pr(self.d, self.proj, 7, self.path, self.head)
+        push.assert_not_called()
+        await development_delivery.prepare_context(self.d, self.proj, 7)
+        self.store.set_poll_watermark.assert_called_once_with(
+            "plugin", "development_git_context", {"fingerprint": "c" * 64},
+        )
+        self.store.get_poll_watermark.side_effect = lambda *_: {"fingerprint": "different"}
+        with self.assertRaises(RuntimeError):
+            await development_delivery.prepare_context(self.d, self.proj, 8)

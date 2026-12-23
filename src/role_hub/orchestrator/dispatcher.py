@@ -1181,6 +1181,13 @@ class RoleHubDispatcher:
                         self.store.complete_idempotency_key(kwargs["idem_key"], IdemState.FAILED_TERMINAL)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 role_id = "dev-hotfix"
+                if kwargs.get("mode", "plan") != "plan":
+                    key = (str(Path(proj.local_path).resolve()), "managed")
+                    lock = self._workspace_locks.setdefault(key, asyncio.Lock())
+                    async with lock:
+                        return await self._execute_task(
+                            proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs,
+                        )
             return await self._execute_task(proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs)
         finally:
             self._issue_stop_events.pop(task_id, None)

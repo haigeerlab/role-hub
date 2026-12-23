@@ -14,12 +14,20 @@ from role_hub.orchestrator.issue_control import blocked
 
 
 async def prepare_context(dispatcher: Any, proj: Any, issue_id: int) -> None:
-    key = f"development_git_context:{issue_id}"
+    del issue_id
+    key = "development_git_context"
     actual = await asyncio.to_thread(delivery_context, proj.local_path)
     previous = dispatcher.store.get_poll_watermark(proj.project_id, key)
-    if previous is not None and previous.get("fingerprint") != actual:
-        raise RuntimeError("trusted Git delivery settings have changed")
-    dispatcher.store.set_poll_watermark(proj.project_id, key, {"fingerprint": actual})
+    if previous is None:
+        dispatcher.store.set_poll_watermark(proj.project_id, key, {"fingerprint": actual})
+    elif previous.get("fingerprint") != actual:
+        raise RuntimeError("trusted project Git delivery settings have changed")
+
+
+async def verify_context(dispatcher: Any, proj: Any) -> None:
+    previous = dispatcher.store.get_poll_watermark(proj.project_id, "development_git_context")
+    if previous is None or previous.get("fingerprint") != await asyncio.to_thread(delivery_context, proj.local_path):
+        raise RuntimeError("trusted project Git delivery settings have changed or were not initialized")
 
 
 async def deliver_pr(
@@ -35,7 +43,7 @@ async def deliver_pr(
     issue = await dispatcher.github.aget_issue(proj.repo, issue_id)
     if issue.get("number") != issue_id or issue.get("state") != "OPEN" or not authorized():
         raise RuntimeError("development delivery issue is no longer open")
-    await prepare_context(dispatcher, proj, issue_id)
+    await verify_context(dispatcher, proj)
     branch = f"rolehub/issue-{issue_id}"
     worktrees = dispatcher.store.list_active_worktrees(proj.project_id, issue_id)
     registered = {

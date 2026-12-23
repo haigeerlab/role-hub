@@ -36,6 +36,7 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
                                    "attempts": attempts + 1, "reviewed_at": int(time.time())},
         )
         if result["state"] == "passed":
+            dispatcher.store.set_poll_watermark(proj.project_id, f"pr_arch_remediation:{number}", {})
             text = f"✅ PR #{number} 架构师 / AGY 审查通过（{result['reviewed']} 个文件），等待门禁处理。"
         elif result["state"] == "blocked":
             text = f"⚠️ PR #{number} 架构师 / AGY 发现 {result['blocking']} 项阻断，修正后重新审查。"

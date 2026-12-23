@@ -12,7 +12,7 @@ from role_hub.core.parsers import is_valid_sha40
 PR_STATUS_JSON_FIELDS = (
     "number,title,body,url,state,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,"
     "autoMergeRequest,mergeable,mergeStateStatus,reviewDecision,"
-    "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup"
+    "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup,files"
 )
 ALLOWED_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 

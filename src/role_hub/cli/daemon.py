@@ -21,6 +21,7 @@ from role_hub.adapters.telegram import TelegramAdapter
 from role_hub.core.media_cards import DEFAULT_TG_BOT_COMMANDS
 from role_hub.core.models import ErrorCode, error_envelope
 from role_hub.core.parsers import redact_secrets
+from role_hub.orchestrator import release_authorization
 from role_hub.orchestrator.dispatcher import RoleHubDispatcher, load_projects_config
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
@@ -127,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
                                 _log_stderr(f"open_prs_fetch({proj.project_id}) failed: {exc}", secrets)
                         probes: list[tuple[str, Awaitable[Any]]] = [
                             ("release_poll", scheduler.tick_release_poll(proj)),
+                            ("release_authorization", release_authorization.tick(dispatcher, proj)),
                             ("new_issue_poll", scheduler.tick_new_issue_poll(proj)),
                             ("daily_patrol", scheduler.tick_daily_patrol(proj)),
                         ]

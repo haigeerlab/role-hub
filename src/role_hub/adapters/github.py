@@ -12,7 +12,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from role_hub.adapters import github_pr, github_release
+from role_hub.adapters import github_pr, github_release, release_authorization
 from role_hub.core.models import STANDARD_GITHUB_LABELS
 from role_hub.core.parsers import redact_secrets
 from role_hub.core.tickets import compute_missing_labels
@@ -224,6 +224,12 @@ class GitHubAdapter:
 
     async def aclose_registered_branch_prs(self, repo: str, branch: str, head: str) -> None:
         await asyncio.to_thread(github_pr.close_registered_branch_prs, self._run, repo, branch, head)
+
+    async def aversion_at(self, repo: str, path: str, head: str) -> str:
+        return await asyncio.to_thread(release_authorization.version_at, self._run, repo, path, head)
+
+    async def arelease_snapshot(self, repo: str, base: str, profile: dict[str, str]) -> dict[str, Any] | None:
+        return await asyncio.to_thread(release_authorization.release_snapshot, self._run, repo, base, profile)
 
     async def alist_merged_prs(self, repo: str) -> list[dict[str, Any]]:
         return await asyncio.to_thread(github_release.list_merged_prs, self._run, repo)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -228,3 +229,26 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
                                                          "TG start", mode="accept-edits")
         self.assertEqual(outcome, {"ok": False, "cancelled": True})
         self.assertEqual(self.store.get_task(task)["status"], "CANCELLED")
+
+
+    async def test_managed_development_is_serialized_per_project_repository(self) -> None:
+        proj = replace(self.proj, release_flow=True)
+        first = self._make_task(10, "owner", "dev-hotfix")
+        second = self._make_task(11, "owner", "dev-hotfix")
+        running = 0
+        peak = 0
+
+        async def execute(*args, **kwargs):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.02)
+            running -= 1
+            return {"ok": True}
+
+        with patch.object(self.dispatcher, "_execute_task", side_effect=execute):
+            await asyncio.gather(
+                self.dispatcher.execute_task(proj, first, "dev-hotfix", 10, "first", mode="accept-edits"),
+                self.dispatcher.execute_task(proj, second, "dev-hotfix", 11, "second", mode="accept-edits"),
+            )
+        self.assertEqual(peak, 1)
