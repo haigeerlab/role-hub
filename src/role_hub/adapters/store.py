@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from role_hub.adapters import intake_store, managed_worktrees, outbox_store, tg_store
+from role_hub.adapters import intake_store, managed_worktrees, outbox_store, poll_store, tg_store
 from role_hub.core.circuit import (
     DEFAULT_OUTBOX_MAX_ATTEMPTS,
     evaluate_idempotency_claim,
@@ -1210,32 +1210,17 @@ class RoleHubStore:
 
     # --- 15. Zero-token poll watermarks ---
     def get_poll_watermark(self, project_id: str, feed_kind: str) -> dict[str, Any] | None:
-        def _op() -> dict[str, Any] | None:
-            row = (
-                self._conn_or_raise()
-                .execute(
-                    "SELECT watermark_json FROM poll_watermarks WHERE project_id = ? AND feed_kind = ?",
-                    (project_id, feed_kind),
-                )
-                .fetchone()
-            )
-            if row is None:
-                return None
-            return json.loads(str(row["watermark_json"]))
-
-        return self._call(_op)
+        return self._call(lambda: poll_store.get_watermark(self._conn_or_raise(), project_id, feed_kind))
 
     def set_poll_watermark(self, project_id: str, feed_kind: str, data: dict[str, Any]) -> None:
-        def _op() -> None:
-            self._conn_or_raise().execute(
-                "INSERT INTO poll_watermarks (project_id, feed_kind, watermark_json, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(project_id, feed_kind) DO UPDATE SET "
-                "watermark_json = excluded.watermark_json, updated_at = excluded.updated_at",
-                (project_id, feed_kind, json.dumps(data, ensure_ascii=False), _now_ts()),
-            )
+        self._call(lambda: poll_store.set_watermark(self._conn_or_raise(), project_id, feed_kind, data, _now_ts()))
 
-        self._call(_op)
+    def record_architecture_review(self, project_id: str, repo: str, pr_number: int,
+                                   evidence: dict[str, Any], body: str) -> None:
+        """Persist the review result and its public receipt in the same transaction."""
+        self._call(lambda: poll_store.record_architecture_review(
+            self._conn_or_raise(), project_id, repo, pr_number, evidence, body, _now_ts(),
+        ))
 
     # --- 16. Pinned TG dashboards & one-shot callback actions (delegated to tg_store) ---
     def get_pinned_dashboard(self, chat_id: int, board_kind: str) -> dict[str, Any] | None:

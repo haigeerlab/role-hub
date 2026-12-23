@@ -12,6 +12,25 @@ from role_hub.core.parsers import is_valid_sha40
 from role_hub.orchestrator import architecture_remediation
 
 
+def _previous_review(prior: dict[str, Any], base: str, head: str, branch: str) -> dict[str, Any] | None:
+    candidate = prior.get("previous_review") if prior.get("state") == "failed" else prior
+    if (isinstance(candidate, dict) and candidate.get("state") == "blocked"
+            and candidate.get("base") == base and candidate.get("branch") == branch
+            and candidate.get("head") != head and candidate.get("report_path")):
+        return candidate
+    return None
+
+
+def _receipt(evidence: dict[str, Any]) -> str:
+    mode = "定向复审" if evidence.get("mode") == "recheck" else "完整审查"
+    state = "通过" if evidence["state"] == "passed" else "阻断，待整改"
+    # Only fixed fields and checked numeric counts belong in a public repository comment.
+    return (f"RoleHub 架构师 / AGY {mode}：**{state}**\n\n"
+            f"提交 `{evidence['head']}` · 基线 `{evidence['base']}`\n\n"
+            f"审查文件 {int(evidence['reviewed'])}，阻断 {int(evidence['blocking'])}，"
+            f"普通建议 {int(evidence['suggestions'])}。普通建议不阻断交付。")
+
+
 def approval_review_passed(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> bool:
     if not proj.release_flow:
         return True
@@ -27,17 +46,26 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
     head = str(raw.get("headRefOid") or "")
     branch = str(raw.get("baseRefName") or "")
     try:
-        async with dispatcher._architecture_review_lock:
-            result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head)
         previous = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
+        prior_block = _previous_review(previous, base, head, branch)
+        async with dispatcher._architecture_review_lock:
+            result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head, prior_block)
         same_target = previous.get("base") == base and previous.get("head") == head
         attempts = int(previous.get("attempts", 0)) if same_target else 0
         evidence = {**result, "base": base, "head": head, "branch": branch,
                     "attempts": attempts + 1, "reviewed_at": int(time.time())}
-        dispatcher.store.set_poll_watermark(proj.project_id, key, evidence)
+        if result["state"] in {"passed", "blocked"}:
+            dispatcher.store.record_architecture_review(
+                proj.project_id, proj.repo, number, evidence, _receipt(evidence),
+            )
+        else:
+            if prior_block:
+                evidence["previous_review"] = prior_block
+            dispatcher.store.set_poll_watermark(proj.project_id, key, evidence)
         if result["state"] == "passed":
             dispatcher.store.set_poll_watermark(proj.project_id, f"pr_arch_remediation:{number}", {})
-            text = f"✅ PR #{number} 架构师 / AGY 审查通过（{result['reviewed']} 个文件），等待门禁处理。"
+            kind = "定向复审" if result.get("mode") == "recheck" else "审查"
+            text = f"✅ PR #{number} 架构师 / AGY {kind}通过（{result['reviewed']} 个文件），等待门禁处理。"
         elif result["state"] == "blocked":
             sent = await architecture_remediation.schedule_remediation(dispatcher, proj, raw, evidence)
             if not sent:
@@ -56,11 +84,12 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
 
 
 def request_review(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> None:
-    number = int(raw["number"])
+    number = raw.get("number")
     base = str(raw.get("baseRefOid") or "")
     head = str(raw.get("headRefOid") or "")
     branch = str(raw.get("baseRefName") or "")
-    if raw.get("isCrossRepository") is not False or not is_valid_sha40(base) or not is_valid_sha40(head):
+    if (type(number) is not int or number <= 0 or raw.get("state") != "OPEN"
+            or raw.get("isCrossRepository") is not False or not is_valid_sha40(base) or not is_valid_sha40(head)):
         return
     key = f"pr_arch_review:{number}"
     prior = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
