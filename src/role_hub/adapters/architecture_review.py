@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from role_hub.adapters.git_worktree import inspect_git_repo_identity
-from role_hub.core.parsers import is_valid_sha40
+from role_hub.core.parsers import is_valid_sha40, redact_secrets
 
 
 def _git(repo: Path, args: list[str]) -> str:
@@ -46,8 +46,14 @@ def _review_summary(summary: dict[str, Any], base: str, head: str) -> dict[str, 
             or counts.get("other", 0) != 0):
         return {"state": "failed", "reason": "incomplete or mismatched review evidence"}
     blocking = counts["blocking"]
+    details = [
+        {"title": redact_secrets(str(f.get("title") or "审查发现阻断"))[:200],
+         "file": redact_secrets(str(f.get("file") or ""))[:160], "line": f.get("line"),
+         "suggestion": redact_secrets(str(f.get("suggestion") or ""))[:400]}
+        for f in findings if f.get("severity") == "blocking"
+    ][:10]
     return {"state": "passed" if blocking == 0 else "blocked", "blocking": blocking,
-            "reviewed": len(report["reviewed"]), "suggestions": counts.get("suggestion", 0)}
+            "reviewed": len(report["reviewed"]), "suggestions": counts.get("suggestion", 0), "findings": details}
 
 
 def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str) -> dict[str, Any]:

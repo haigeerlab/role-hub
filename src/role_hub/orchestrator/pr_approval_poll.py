@@ -19,7 +19,7 @@ from role_hub.core.pr_approvals import (
     filter_notified_watermark,
     update_ready_since_map,
 )
-from role_hub.orchestrator import architecture_review
+from role_hub.orchestrator import architecture_remediation, architecture_review, pr_waiting, release_authorization
 
 
 def _build_pr_approval_buttons(
@@ -112,6 +112,10 @@ async def tick_pr_approval_poll(
             continue
         eval_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ready_since=prev_ready)
         active_ready.update(eval_res.active_ready_keys)
+        if proj.release_flow:
+            evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"pr_arch_review:{snap.number}") or {}
+            if evidence.get("state") == "blocked" and evidence.get("head") == snap.head_sha:
+                await architecture_remediation.schedule_remediation(dispatcher, proj, raw_pr, evidence)
 
         if cold_start_rules:
             seed_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ignore_grace_period=True)
@@ -120,6 +124,15 @@ async def tick_pr_approval_poll(
                     if not proj.release_flow:
                         notified[match.dedupe_key] = ts
 
+        if proj.release_flow and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False):
+            pr_waiting.notify_waiting(dispatcher, proj, snap, raw_pr, notified, ts)
+
+        version_files = {"pyproject.toml", "package.json", "VERSION", "plugin.json"}
+        version_change = proj.release_flow and any(
+            isinstance(f, dict) and (f.get("path") in version_files
+                                     or str(f.get("path") or "").endswith("/plugin.json"))
+            for f in (raw_pr.get("files") or [])
+        )
         for match in eval_res.matches:
             dedupe_key = match.dedupe_key
             if proj.release_flow:
@@ -129,6 +142,14 @@ async def tick_pr_approval_poll(
             if proj.release_flow and not architecture_review.approval_review_passed(dispatcher, proj, raw_pr):
                 architecture_review.request_review(dispatcher, proj, raw_pr)
                 continue
+            release_version = (
+                await release_authorization.changed_version(dispatcher, proj, raw_pr) if version_change else None
+            )
+            reason = match.reason_title
+            if release_version:
+                reason = f"发版 v{release_version} · {reason}"
+            elif version_change:
+                reason = f"版本文件 PR · {reason}"
             if proj.tg_ui_mode == "html":
                 action_buttons = _build_pr_approval_buttons(dispatcher, proj, snap, match.rule_id, match.actions)
                 card, markup = format_pr_approval_html_card(
@@ -136,7 +157,7 @@ async def tick_pr_approval_poll(
                     snap.number,
                     snap.title,
                     snap.url,
-                    reason_title=match.reason_title,
+                    reason_title=reason,
                     reason_detail=(
                         "架构师 / AGY 已审查。" + match.reason_detail if proj.release_flow else match.reason_detail
                     ),
@@ -161,7 +182,7 @@ async def tick_pr_approval_poll(
                     snap.number,
                     snap.title,
                     snap.url,
-                    reason_title=match.reason_title,
+                    reason_title=reason,
                     head_sha=snap.head_sha,
                     base_ref=snap.base_ref,
                     rule_id=match.rule_id,
