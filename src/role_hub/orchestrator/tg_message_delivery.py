@@ -28,17 +28,17 @@ async def flush_message(dispatcher: Any, eid: int, payload: dict[str, Any]) -> N
         rows = card_state["rows"]
         status_row = rows[0] if rows and rows[0][0].get("callback_data") == "done" else []
         active = issue_control.control_state(dispatcher, card_proj, card_issue)["state"] == "active"
-        if (status_row and active and not dispatcher.store.has_active_issue_tasks(card_proj.project_id, card_issue)
-                and payload.get("enqueued_card_revision") == card_state["revision"]):
-            # A newly-created handoff carries fresh role-specific actions. Keep them while the issue is idle.
+        if status_row and active and payload.get("enqueued_card_revision") == card_state["revision"]:
+            # A fresh handoff keeps its original role actions; the callbacks enforce current authorization.
             original = payload["reply_markup"]["inline_keyboard"]
             payload["reply_markup"] = {"inline_keyboard": [status_row, *original]}
-        elif status_row and not active:
-            # Refresh expired ordinary action tokens for a paused or cleanup-failed issue.
-            buttons = issue_control.control_buttons(dispatcher, card_proj, card_issue, payload.get("thread_id"))
-            issue_control.sync_controls(dispatcher, card_proj, card_issue, None, buttons, status_row[0]["text"])
-            card_state = issue_control.card_state(dispatcher, card_proj.project_id, card_issue)
-            payload["reply_markup"] = {"inline_keyboard": card_state["rows"] + fixed}
+        elif status_row:
+            # Build fresh controls for this late card without rebroadcasting to all existing cards.
+            label = status_row[0]["text"]
+            buttons = issue_control.control_buttons(dispatcher, card_proj, card_issue, payload.get("thread_id"),
+                                                   start=label == "▶️ 已恢复")
+            current = issue_control.control_markup(buttons, label)["inline_keyboard"]
+            payload["reply_markup"] = {"inline_keyboard": current + fixed}
         else:
             payload["reply_markup"] = {"inline_keyboard": rows + fixed}
     posted = await dispatcher.telegram.asend_message(

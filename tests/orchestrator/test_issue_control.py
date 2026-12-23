@@ -86,16 +86,21 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
             d = SimpleNamespace(store=store, projects={"plugin": proj},
                                 telegram=SimpleNamespace(asend_message=AsyncMock(return_value={"message_id": 22})))
             issue_control.sync_controls(d, proj, 1, None, issue_control.control_buttons(d, proj, 1, 7), "已恢复")
-            aid = store.create_callback_action(-100, "plugin", "trigger_role",
-                                               {"issue_id": 1, "role_id": "architect"})
-            button = {"text": "启动架构", "callback_data": f"act:{aid}"}
-            event = store.enqueue_outbox("telegram", "send_message", {
-                "chat_id": -100, "text": "review", "reply_markup": {"inline_keyboard": [[button]]},
-            })
-            payload = next(e["payload"] for e in store.fetch_due_outbox() if e["event_id"] == event)
-            await flush_message(d, event, payload)
-            rows = d.telegram.asend_message.await_args.kwargs["reply_markup"]["inline_keyboard"]
-            self.assertEqual(rows, [[{"text": "已恢复", "callback_data": "done"}], [button]])
+            for running in (False, True):
+                with self.subTest(running=running):
+                    if running:
+                        store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="dev-hotfix",
+                                          mode="tg", payload={"text": "development"})
+                    aid = store.create_callback_action(-100, "plugin", "trigger_role",
+                                                       {"issue_id": 1, "role_id": "architect"})
+                    button = {"text": "启动架构", "callback_data": f"act:{aid}"}
+                    event = store.enqueue_outbox("telegram", "send_message", {
+                        "chat_id": -100, "text": "review", "reply_markup": {"inline_keyboard": [[button]]},
+                    })
+                    payload = next(e["payload"] for e in store.fetch_due_outbox() if e["event_id"] == event)
+                    await flush_message(d, event, payload)
+                    rows = d.telegram.asend_message.await_args.kwargs["reply_markup"]["inline_keyboard"]
+                    self.assertEqual(rows, [[{"text": "已恢复", "callback_data": "done"}], [button]])
 
     async def test_pause_and_resume_only_the_target_issue(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
