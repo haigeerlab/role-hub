@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic gate script for roles/designer/ v0.3 (stdlib only, no LLM)."""
+"""Deterministic gate script for roles/designer/ v0.4 (stdlib only, no LLM)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ _UI_ID_RE = re.compile(r"^UI-[1-9][0-9]*$")
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 _RGBA_RE = re.compile(r"\brgba?\s*\(", re.IGNORECASE)
 _RAW_COLOR_RE = re.compile(r"(?:#[0-9a-fA-F]{3,8}\b|\brgba?\s*\()")
-_RAW_GRADIENT_RE = re.compile(r"linear-gradient\s*\([^)]*(?:#[0-9a-fA-F]{3,8}|\brgba?\s*\()", re.IGNORECASE)
+_GRADIENT_START_RE = re.compile(r"(?:linear|radial|conic)-gradient\s*\(", re.IGNORECASE)
+_LOCAL_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])/(?:Users|home)/[^/\s'\"`<>)]+|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]Users[\\/][^\s'\"`<>)]+",
+    re.IGNORECASE,
+)
+_VISUAL_ASSETS_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?[*_`]*visual_assets[*_`]*\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 _SEVEN_STATES = ("Default", "Hover", "Focus", "Disabled", "Loading", "Empty", "Error")
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 _CONSOLE_ZERO_RE = re.compile(r"console\s+errors?\s*:\s*0\b", re.IGNORECASE)
@@ -90,6 +98,30 @@ def is_unmapped_raw_color_line(line: str, known_hexes: set[str]) -> bool:
     return not has_token_ref
 
 
+def _redact_local_paths(text: str) -> str:
+    return _LOCAL_HOME_PATH_RE.sub("<redacted-local-path>", text)
+
+
+def _extract_gradient_calls(line: str) -> list[str]:
+    """Extract balanced CSS gradient(...) calls handling nested var()/rgba() parens."""
+    calls: list[str] = []
+    for match in _GRADIENT_START_RE.finditer(line):
+        start = match.start()
+        depth = 0
+        end = match.end() - 1
+        for idx in range(end, len(line)):
+            if line[idx] == "(":
+                depth += 1
+            elif line[idx] == ")":
+                depth -= 1
+                if depth == 0:
+                    calls.append(line[start : idx + 1])
+                    break
+        else:
+            calls.append(line[start:])
+    return calls
+
+
 def _state_has_substantive_entry(text: str, state: str) -> bool:
     pattern = re.compile(rf"\b{re.escape(state)}\b", re.IGNORECASE)
     for line in text.splitlines():
@@ -127,6 +159,15 @@ def check_designer_result(result: dict[str, object], workspace: Path) -> list[st
     artifacts = [str(a) for a in (result.get("artifacts") or [])] if isinstance(result.get("artifacts"), list) else []
     summary = str(result.get("summary", ""))
 
+    # Reject local user-home absolute paths without echoing sensitive values
+    if _LOCAL_HOME_PATH_RE.search(summary):
+        errors.append("local absolute path detected in summary")
+    sensitive_indices: set[int] = set()
+    for idx, artifact in enumerate(artifacts):
+        if _LOCAL_HOME_PATH_RE.search(artifact):
+            errors.append(f"local absolute path detected in artifacts[{idx}]")
+            sensitive_indices.add(idx)
+
     if action == "GRANT":
         has_screenshot = any(a.lower().endswith(_IMAGE_EXTS) for a in artifacts)
         if not has_screenshot:
@@ -135,7 +176,11 @@ def check_designer_result(result: dict[str, object], workspace: Path) -> list[st
             errors.append("signoff:design GRANT requires 'Console errors: 0' evidence in summary")
 
     known_hexes = load_known_token_hexes(workspace)
-    design_docs = [a for a in artifacts if a.endswith("03-design.md") or a.endswith("-design.md")]
+    design_docs = [
+        a
+        for idx, a in enumerate(artifacts)
+        if idx not in sensitive_indices and (a.endswith("03-design.md") or a.endswith("-design.md"))
+    ]
     for doc_rel in design_docs:
         doc_path = (workspace / doc_rel).resolve()
         if not doc_path.is_relative_to(workspace.resolve()):
@@ -152,13 +197,27 @@ def check_designer_result(result: dict[str, object], workspace: Path) -> list[st
                 if "design_canvas" in line and _CANVAS_PLACEHOLDER_RE.search(line) and "SPEC_ONLY" not in line:
                     errors.append(f"placeholder design_canvas reference is not allowed at {doc_rel}:{idx}")
 
+        # Reject placeholder values on explicit optional visual_assets field declarations
+        for idx, line in enumerate(text.splitlines(), start=1):
+            m = _VISUAL_ASSETS_LINE_RE.match(line)
+            if not m:
+                continue
+            val = m.group(1).strip().strip("`*_ ")
+            if re.fullmatch(r"none", val, re.IGNORECASE) or re.fullmatch(
+                r"(?:(?:TBD|pending)\s*\(\s*SPEC_ONLY\s*\)|SPEC_ONLY)", val, re.IGNORECASE
+            ):
+                continue
+            if _CANVAS_PLACEHOLDER_RE.search(val):
+                errors.append(f"placeholder visual_assets reference is not allowed at {doc_rel}:{idx}")
+
         # Optional derived_from lineage format validation (required format if declared)
         for m in _DERIVED_FROM_LINE_RE.finditer(text):
             raw_val = m.group(1).strip().strip("`*_ ")
             token_val = raw_val.split()[0].strip("`*_ ") if raw_val else ""
             if not _DERIVED_FROM_VAL_RE.match(token_val):
+                safe_token = _redact_local_paths(token_val)
                 errors.append(
-                    f"invalid derived_from lineage '{token_val}': expected <style-id>@<semver> in {doc_rel}"
+                    f"invalid derived_from lineage '{safe_token}': expected <style-id>@<semver> in {doc_rel}"
                 )
 
         if "Token 增量" not in text and "Token Mapping" not in text:
@@ -184,14 +243,19 @@ def check_designer_result(result: dict[str, object], workspace: Path) -> list[st
                 errors.append(f"global token change declared without 'needs:arch' escalation: {doc_rel}")
 
         for idx, line in enumerate(text.splitlines(), start=1):
-            if _RAW_GRADIENT_RE.search(line):
+            if _LOCAL_HOME_PATH_RE.search(line):
+                errors.append(f"local absolute path detected at {doc_rel}:{idx}")
+            grad_calls = _extract_gradient_calls(line)
+            if grad_calls:
                 lowered = line.lower()
-                if "var(" not in lowered and "exception" not in lowered and "例外" not in line:
-                    errors.append(f"raw gradient with literal color at {doc_rel}:{idx}")
-                    continue
+                if "exception" not in lowered and "例外" not in line:
+                    bad_grad = any(_RAW_COLOR_RE.search(call) for call in grad_calls)
+                    if bad_grad:
+                        errors.append(f"raw gradient with literal color at {doc_rel}:{idx}")
+                        continue
             if is_unmapped_raw_color_line(line, known_hexes):
                 errors.append(f"unmapped raw color at {doc_rel}:{idx}")
-    return errors
+    return [_redact_local_paths(err) for err in errors]
 
 
 def main(argv: list[str] | None = None) -> int:

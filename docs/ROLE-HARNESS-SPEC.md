@@ -45,20 +45,20 @@
 
 ---
 
-## 二、核心护栏包 1：`roles/designer/`（专业设计师 Agent）
+## 二、核心护栏包 1：`roles/designer/`（专业设计师 Agent · v0.4）
 
-> 定位：解决「纯文本 AI 审美塑料、脱离项目 Token 体系、无真实视觉走查」的核心痛点。
+> 定位：解决「纯文本 AI 审美塑料、线性混色脏色、脱离项目 Token 与成熟组件库体系、无真实视觉走查」的核心痛点。
 
 ### 2.1 三段式标准设计作业流（Stage A1 → Stage A2 → Phase B）
 
-1. **Stage A1 · `0->1` 风格定调与多选一**：接到含 `ui-change` 的新产品或重大改版需求后，先完成 4 维气质诊断（密度、温度、平台载体、领域）。若只读挂载了可选环境变量 `STYLE_BANK_DIR`，严格按 **L0（`registry/index.json`）→ L1（仅读 top 3 `style.md`）→ L2（仅传选中 `anchors/*.png`）** 渐进调用 `query_styles.py --top 3 --diverse --json`；以轻约束简报喂入 `Stitch MCP`（`explore-designs`）产出 2–3 版风格方向，等待人类拍板并补充品牌微调（未挂载时诚实标注 `STYLE_BANK_DIR: unavailable`、跳过母库检索、退回目标仓库现有 `DESIGN.md` / `tokens.json` 并省略 `derived_from`）。
-2. **Stage A2 · 底座冻结与现代标准 6 件套交付**：方向锁定后（或复用既有已冻结底座时），只读盘点目标仓库 `DESIGN.md`、`tokens.json` 与共享组件清单；冻结三层多主题 `tokens.json`（`Primitive → Semantic → Component`，单向编译 `tokens.css`）并同步 Stitch `DESIGN.md`；精修 **2–3 个代表性核心样板页** 并写入 `docs/reqs/<id>/03-design.md`（同步更新 Issue 产物索引区 `design_canvas` / `design_doc` / `tokens`），必须包含：
-   - **血缘与真实视觉源**：`derived_from: <style_id>@<semver>`（若声明）与真实 Stitch `design_canvas`（`projects/<id>` / `node_id`）；
-   - **《组件映射与 Token 增量表》**：逐元素标明复用哪个现有组件/语义 Token 及新增增量（涉及底层共用 Token 变更时显式声明 `Global Token Change: YES` 并提示补打 `needs:arch`），并明确要求开发通过 `design-to-code` 翻译映射至项目组件与语义 CSS 变量、**严禁直拷 Stitch 裸 HTML**；
+1. **Stage A1 · `0->1` 风格定调与多选一**：接到含 `ui-change` 的新产品或重大改版需求后，先完成 4 维气质诊断（密度、温度、平台载体、领域）。若只读挂载了可选环境变量 `STYLE_BANK_DIR`，严格按 **L0（`registry/index.json`）→ L1（仅读 top 3 `style.md`）→ L2（仅传选中 `anchors/*.png`）** 渐进调用 `query_styles.py --platform <p> --theme <t> --strict --top 3 --diverse --json`；以轻约束简报喂入 `Stitch MCP`（`explore-designs`）产出 2–3 版风格方向，等待人类拍板并补充品牌微调（未挂载时诚实标注 `STYLE_BANK_DIR: unavailable`、跳过母库检索、退回目标仓库现有 `DESIGN.md` / `tokens.json` 并省略 `derived_from`）。
+2. **Stage A2 · 底座冻结与现代标准 6 件套交付**：方向锁定后（或复用既有已冻结底座时），只读盘点目标仓库 `DESIGN.md`、`tokens.json` 与共享组件清单；选定成熟 `component_base` 与官方色阶引擎（`MUI` HCT `createTheme`、`Ant Design v5` `SeedToken`、`Radix`/`OKLCH`、`Vant 4`、`Element Plus` 或目标仓既有组件，严禁线性 sRGB 混色推导状态色或把 `3:1` 焦点描边硬绑至静息细边框），在 `STYLE_BANK_DIR` 可用时按需调用 `export_adapter.py <style_id> --targets shadcn-tailwind,antd-v5,mui,vant-4,element-plus` 导出 5 端适配器；冻结三层多主题 `tokens.json`（`Primitive → Semantic → Component`，单向编译 `tokens.css`）并同步 Stitch `DESIGN.md`；精修 **2–3 个代表性核心样板页** 并写入 `docs/reqs/<id>/03-design.md`（同步更新 Issue 产物索引区 `design_canvas` / `design_doc` / `tokens`），必须包含：
+   - **血缘、组件底座与四柱视觉源**：可选 `derived_from: <style_id>@<semver>`、可选 `component_base`、可选 `visual_assets`（品牌官网/着陆页按四柱分工：Stitch 负责版式与 `DESIGN.md`、可选 `image-generator` 仅生成**无文字无水印** 3D/光学配图落仓内相对路径、真实 DOM 组件库承接全部交互与排版、GPU 合成动效服从 `prefers-reduced-motion`）与真实 Stitch `design_canvas`（`projects/<id>` / `node_id`）；
+   - **《组件映射与 Token 增量表》**：逐元素标明复用哪个现有/成熟组件库组件与语义 Token 及新增增量（涉及底层共用 Token 变更时显式声明 `Global Token Change: YES` 并提示补打 `needs:arch`），并明确要求开发通过 `design-to-code` 翻译映射至项目组件与语义 CSS 变量、**严禁手撸核心无障碍控件或直拷 Stitch 裸 HTML**；
    - **实质 7 态与异步分镜**：`Default` / `Hover` / `Focus` / `Disabled` / `Loading` / `Empty`（区分首次空与筛选空）/ `Error`（原因与恢复，保留旧数据）及复杂异步 `K0 -> K1 -> K2 / K2b` 分镜；
    - **响应式断点与暗黑模式独立 AA 校验**（`>= 1280px` / `768–1279px` / `< 768px` 与 Light/Dark 各自校验）及 `data-testid` 验收锚点。
    - 后续常规业务复用页直接吃冻结底座与轻量 `03-design.md`，仅全新复杂布局或核心首屏再次调用 Stitch。
-3. **Phase B · 真实浏览器多断点实拍与探针回检**：部署测试环境后，用 `Playwright` 对 `test_routes` 执行 `1440×900`、`768×1024`、`390×844` × Light/Dark 实拍，并运行 DOM/`axe-core` 检查（零报错、零横向溢出、触控热区、暗色表面分层、焦点环、AA 对比度），对照 `design_canvas` 与 `tokens.json` 并排审查：
+3. **Phase B · 真实浏览器 2 轮多断点实拍与探针回检**：部署测试环境后，用 `Playwright` 对 `test_routes` 执行 `1440×900`、`768×1024`、`390×844` × Light/Dark 实拍，并运行 DOM/`axe-core` 检查（零报错、零横向溢出、触控热区、暗色表面分层、`:focus-visible` 焦点环、暗色 Switch 滑块对比度、CJK 孤字与 AntD 2 字按钮间距、等高卡片、`<img>` HTTP 200 及浅深底画框、AA 对比度），对照 `design_canvas` 与 `tokens.json` 并排审查：
    - 发现问题（`HOLD`）：按 `- [ ] [UI-N] <页面/区域> — <客观差异与预期> — verify <视口/状态>` 输出清单并请求 `stage:changes-requested`（最多 2 轮收敛）；
    - 全部通过（`GRANT`）：附实拍截图路径、`Console errors: 0` 且无未勾选 `[UI-N]`，请求 `GRANT`（`signoff:design` + `deploy_sha`）。
 
@@ -68,15 +68,18 @@
 | :--- | :--- |
 | 严禁关单 | `signoffAction == "REQUEST_CLOSE"`（设计师永无权关闭 Issue） |
 | 出稿必填项 | 出稿阶段产物缺 `design_canvas`、**使用 `pending:`/`TBD`/虚拟占位符**（除非显式标 `SPEC_ONLY`），或 `03-design.md` 缺少《组件映射与 Token 增量表》/ **实质 7 态说明** / **响应式断点** / **暗黑模式映射** 任一节 |
+| 可选 `visual_assets` 占位拦截 | 文档声明 `visual_assets` 时出现 `pending:`/`TBD`/占位符（除非显式标 `SPEC_ONLY` 或 `none`） |
+| 本机用户目录路径防泄漏 | `summary`、`artifacts` 或 `03-design.md` 任一行出现 macOS/Linux/Windows 用户目录绝对路径（报错不回显敏感路径，并跳过该 artifact 后续路径展开） |
 | `derived_from` 血缘格式 | 文档声明 `derived_from:` 时，值未匹配 `<style-id>@<semver>`（`^[a-z0-9]+(?:-[a-z0-9]+)*@[0-9]+\.[0-9]+\.[0-9]+$`） |
-| 散色、渐变与 `tokens.json` 白名单 | 硬编码裸 `linear-gradient(...#...)` 且未映射到 `var(` 或未注明例外；存在 `workspace/tokens.json` 时，语义/对比度行允许引用已注册 hex（归一化 3 位简写，消除 AA 对比度表误报），但混入未注册散色或无语义上下文裸 hex 立即拦截；无 `tokens.json` 时回退 `var(`/ `token` 显式映射校验；声明 `Global Token Change: YES` 却未显式提示 `needs:arch` |
+| 散色、渐变与 `tokens.json` 白名单 | 硬编码裸 `(linear|radial|conic)-gradient(...#...)` 且未映射到 `var(` 或未注明例外；存在 `workspace/tokens.json` 时，语义/对比度行允许引用已注册 hex（归一化 3 位简写，消除 AA 对比度表误报），但混入未注册散色或无语义上下文裸 hex 立即拦截；无 `tokens.json` 时回退 `var(`/ `token` 显式映射校验；声明 `Global Token Change: YES` 却未显式提示 `needs:arch` |
 | 走查实证校验 | 走查阶段请求 `GRANT` 时缺少实拍截图路径、未包含 `Console errors: 0` 实证，或存在未勾选 `[UI-N]` |
 | 清单格式校验 | `checklistItems` ID 未匹配 `^UI-[1-9][0-9]*$` |
 
 ### 2.3 工具与模型配置要点
 
-- `allowed_mcp`: `["stitch_StitchMCP", "playwright"]`（已移除付费 `mobbin_mobbin`，改由本地按需 `catalog/` 速查卡提供风格母库契约与 PC + H5 双栖模式锚定，含新增 `catalog/style-bank-and-stitch.md`）
+- `allowed_mcp`: `["stitch_StitchMCP", "playwright"]`（已移除付费 `mobbin_mobbin`，改由本地按需 `catalog/` 速查卡提供风格母库契约、成熟组件库/官方色阶/四柱资产分工与 PC + H5 双栖模式锚定，含 `catalog/style-bank-and-stitch.md` 与 `catalog/component-bases-and-visual-assets.md`）
 - `optional_env`: `["STYLE_BANK_DIR"]`（声明式可选只读挂载契约，供后续按需接入私有风格母库；当前版本不在网关核心代码内强制改写宿主挂载，未配置时回退目标仓库现有 `DESIGN.md` / `tokens.json`，且严禁向公开仓拷贝任何第三方参考截图）
+- `optional_subagents`: `["image-generator"]`（声明式可选生图子代理，宿主提供时仅用于产出无文字无水印 3D/光学配图落仓内相对路径）
 - `agy_mode`: `accept-edits`（`sandbox: true`），`model_tier`: `flagship_multimodal`，`effort`: `medium`（复杂首屏定调可升 `high`），`timeout_sec`: `600`（为 Stitch 出图与落盘留足余量），`max_turns_before_restart`: `12`
 - `forbidden_actions`: `["close_issue", "edit_business_code", "merge_pr"]`
 

@@ -9,5 +9,6 @@ max_turns_before_restart: 12
 allow_kb_ask: false
 ignore_global_eng_rules: true
 optional_env: ["STYLE_BANK_DIR"]
+optional_subagents: ["image-generator"]
 allowed_mcp: ["stitch_StitchMCP", "playwright"]
 allowed_cli: ["gh", "git"]
