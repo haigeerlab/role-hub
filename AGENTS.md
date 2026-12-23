@@ -1,5 +1,6 @@
 # AGENTS.md — `role-hub` AI Navigation Map
 
+
 > `haigeerlab/role-hub`: `Python >= 3.10` standard-library-first runtime with minimal dependencies (`PyYAML`, `jsonschema`).
 
 ## Authoritative Docs
