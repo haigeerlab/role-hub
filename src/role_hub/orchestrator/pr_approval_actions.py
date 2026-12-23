@@ -26,27 +26,31 @@ _METHOD_LABELS: dict[str, str] = {
 }
 
 
-def _build_markup(buttons: list[dict[str, str]], url: str) -> dict[str, Any]:
-    row = list(buttons)
+def _build_markup(rows: list[list[dict[str, str]]], url: str) -> dict[str, Any]:
+    keyboard = [list(row) for row in rows]
     if url:
-        row.append({"text": "🔗 查看 PR", "url": url})
-    return {"inline_keyboard": [row]} if row else {"inline_keyboard": []}
+        if not keyboard:
+            keyboard.append([])
+        keyboard[-1].append({"text": "🔗 查看 PR", "url": url})
+    return {"inline_keyboard": keyboard}
 
 
-def _edit_markup(dispatcher: Any, chat_id: int, msg_id: int, buttons: list[dict[str, str]], url: str = "") -> None:
+def _edit_markup(
+    dispatcher: Any, chat_id: int, msg_id: int, rows: list[list[dict[str, str]]], url: str = ""
+) -> None:
     dispatcher.store.enqueue_outbox(
         "telegram",
         "edit_reply_markup",
         {
             "chat_id": chat_id,
             "message_id": msg_id,
-            "reply_markup": _build_markup(buttons, url),
+            "reply_markup": _build_markup(rows, url),
         },
     )
 
 
 def _mark_terminal(dispatcher: Any, chat_id: int, msg_id: int, label: str, url: str = "") -> None:
-    _edit_markup(dispatcher, chat_id, msg_id, [{"text": label, "callback_data": "expired"}], url)
+    _edit_markup(dispatcher, chat_id, msg_id, [[{"text": label, "callback_data": "expired"}]], url)
 
 
 async def handle_pr_merge_request(
@@ -95,8 +99,8 @@ async def handle_pr_merge_request(
         chat_id,
         msg_id,
         [
-            {"text": f"⚠️ 确认 {label} 合并（{CONFIRM_TTL_SEC}s）", "callback_data": f"act:{confirm_aid}"},
-            {"text": "✖️ 取消", "callback_data": f"act:{cancel_aid}"},
+            [{"text": f"⚠️ 确认 {label} 合并（{CONFIRM_TTL_SEC}s）", "callback_data": f"act:{confirm_aid}"}],
+            [{"text": "✖️ 取消", "callback_data": f"act:{cancel_aid}"}],
         ],
         url,
     )
@@ -174,7 +178,7 @@ async def handle_pr_approval_execute(
     """Acknowledge TG callback immediately and run live re-verification + action asynchronously."""
     pr_number = int(act_payload["pr_number"])
     url = str(act_payload.get("url") or f"https://github.com/{proj.repo}/pull/{pr_number}")
-    _edit_markup(dispatcher, chat_id, msg_id, [{"text": "⏳ 核验执行中…", "callback_data": "working"}], url)
+    _edit_markup(dispatcher, chat_id, msg_id, [[{"text": "⏳ 核验执行中…", "callback_data": "working"}]], url)
     await dispatcher._answer_cb_safe(callback_id, "⏳ 正在核验 PR 状态，请稍候…")
     _schedule_execution(dispatcher, proj, chat_id, msg_id, act_type, act_payload, from_id)
     return ok_envelope(
@@ -305,7 +309,7 @@ async def execute_pr_approval_action(
             dispatcher,
             chat_id,
             msg_id,
-            [{"text": "☑️ 已受理 T4 · 查看门禁", "url": url}] if url else [],
+            [[{"text": "☑️ 已受理 T4 · 查看门禁", "url": url}]] if url else [],
             "",
         )
         dispatcher._audit(
