@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -9,12 +10,95 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from role_hub.adapters.architecture_review import _review_summary
+from role_hub.adapters.architecture_review import _review_summary, review_pr
+from role_hub.adapters.github import GitHubAdapter
 from role_hub.orchestrator.architecture_review import approval_review_passed
 from role_hub.orchestrator.dispatcher import ProjectConfig
 
 
 class TestArchitectureReview(unittest.TestCase):
+    def test_native_previous_report_used_for_same_scope(self) -> None:
+        import subprocess
+
+        base, first, head = "a" * 40, "b" * 40, "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp) / "delegate-review"
+            reports.mkdir()
+            path = reports / "first.report.json"
+            prior_report = {"backend": "agy", "execution_status": "completed", "scope": {
+                "baseline": {"from": base, "to": first}, "paths": {"include": ["src", "tests"], "exclude": []}}}
+            path.write_text(json.dumps(prior_report), encoding="utf-8")
+            prior = {"report_path": str(path), "report_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                     "review_base": base, "head": first, "blocking": 1}
+            def git(_repo, args):
+                if args[0] == "ls-tree":
+                    return "src\0tests\0"
+                if args[0] == "diff":
+                    return "src/a.py\0tests/test_a.py\0"
+                if args == ["merge-base", base, head]:
+                    return base
+                return ""
+            module = "role_hub.adapters.architecture_review"
+            with (patch(f"{module}.tempfile.gettempdir", return_value=tmp),
+                  patch(f"{module}.inspect_git_repo_identity",
+                        return_value=({"origin_slug": "owner/plugin", "main_repo_root": tmp}, None)),
+                  patch(f"{module}.Path.is_file", return_value=True), patch(f"{module}._git", side_effect=git),
+                  patch(f"{module}.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run,
+                  patch(f"{module}._review_summary", return_value={"state": "passed"}) as summary):
+                self.assertEqual(review_pr(tmp, "owner/plugin", base, head, prior)["state"], "passed")
+                command = run.call_args.args[0]
+                self.assertIn("--previous-report", command)
+                self.assertIn("--paths=tests", command)
+                self.assertIn("--paths=src", command)
+                self.assertEqual(summary.call_args.kwargs["previous_count"], 1)
+                self.assertEqual(summary.call_args.kwargs["expected_paths"], ["src/a.py", "tests/test_a.py"])
+
+    def test_review_comment_is_deduplicated_by_authenticated_author(self) -> None:
+        import subprocess
+
+        body = "RoleHub architecture review passed"
+        for viewer_author in (True, False):
+            runner = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps({"isCrossRepository": False,
+                "comments": [{"viewerDidAuthor": viewer_author, "body": body}]}), ""),
+                subprocess.CompletedProcess([], 0, "", "")])
+            github = GitHubAdapter(runner=runner)
+            github.comment_pr_review_once("owner/plugin", 42, body)
+            self.assertEqual(runner.call_count, 1 if viewer_author else 2)
+            if not viewer_author:
+                self.assertIn("--body-file", runner.call_args.args[0])
+
+    def test_recheck_unresolved_previous_blocker_is_not_a_pass(self) -> None:
+        base, head = "a" * 40, "b" * 40
+        prior_digest = "d" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp) / "delegate-review"
+            reports.mkdir()
+            path = reports / "recheck.report.json"
+            finding = {"severity": "blocking", "title": "contract failure", "file": "a.py", "line": 1}
+            report = {"backend": "agy", "execution_status": "completed", "review_outcome": "findings",
+                      "criteria": "delivery-v2",
+                      "scope": {"baseline": {"from": base, "to": head}, "fingerprint": {"paths": ["a.py"]}},
+                      "reviewed": ["a.py"], "unreviewed": [], "findings": [],
+                      "recheck": {"previous_report_sha256": prior_digest,
+                                  "items": [{"index": 1, "status": "unresolved", "finding": finding}]}}
+            summary = {"backend": "agy", "execution_status": "completed", "review_outcome": "findings",
+                       "criteria": "delivery-v2",
+                       "report_path": str(path), "counts": {"blocking": 0, "suggestion": 0, "other": 0}}
+            with patch("role_hub.adapters.architecture_review.tempfile.gettempdir", return_value=tmp):
+                path.write_text(json.dumps(report), encoding="utf-8")
+                evidence = _review_summary(summary, base, head, previous_digest=prior_digest, previous_count=1)
+                self.assertEqual((evidence["state"], evidence["blocking"], evidence["mode"]), ("blocked", 1, "recheck"))
+                self.assertEqual(evidence["report_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                report["recheck"]["items"][0]["status"] = "resolved"
+                report["review_outcome"] = summary["review_outcome"] = "no_findings_in_scope"
+                path.write_text(json.dumps(report), encoding="utf-8")
+                self.assertEqual(_review_summary(summary, base, head, previous_digest=prior_digest,
+                                                 previous_count=1)["state"], "passed")
+                self.assertEqual(_review_summary(summary, base, head, previous_digest="e" * 64,
+                                                 previous_count=1)["state"], "failed")
+                self.assertEqual(_review_summary(summary, base, head, previous_digest=prior_digest,
+                                                 previous_count=2)["state"], "failed")
+
     def test_summary_rejects_incomplete_blocking_or_stale_evidence(self) -> None:
         base, head = "a" * 40, "b" * 40
         with tempfile.TemporaryDirectory() as tmp:
@@ -23,10 +107,12 @@ class TestArchitectureReview(unittest.TestCase):
             report_path = reports / "test.report.json"
             report = {
                 "backend": "agy", "execution_status": "completed", "review_outcome": "no_findings_in_scope",
+                "criteria": "delivery-v2",
                 "scope": {"baseline": {"from": base, "to": head}, "fingerprint": {"paths": ["a.py"]}},
                 "reviewed": ["a.py"], "unreviewed": [], "findings": [],
             }
             summary = {"backend": "agy", "execution_status": "completed", "review_outcome": "no_findings_in_scope",
+                       "criteria": "delivery-v2",
                        "report_path": str(report_path), "counts": {"blocking": 0, "other": 0}}
             with patch("role_hub.adapters.architecture_review.tempfile.gettempdir", return_value=tmp):
                 report_path.write_text(json.dumps(report), encoding="utf-8")
@@ -56,6 +142,50 @@ class TestArchitectureReview(unittest.TestCase):
 
 
 class TestArchitectureReviewIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_blocked_review_rechecks_and_queues_safe_comment_per_head(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from role_hub.adapters.store import RoleHubStore
+        from role_hub.orchestrator import architecture_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RoleHubStore(Path(tmp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", tmp, tmp, release_flow=True)
+            d = SimpleNamespace(store=store, _architecture_review_lock=asyncio.Lock(),
+                                _architecture_review_inflight=set(),
+                                _background_tasks=set(), _enqueue_tg_alert=Mock())
+            base, first, head = "a" * 40, "b" * 40, "c" * 40
+            raw = {"number": 42, "state": "OPEN", "isCrossRepository": False, "baseRefOid": base,
+                   "headRefOid": first, "baseRefName": "main"}
+            blocked = {"state": "blocked", "mode": "full", "reviewed": 2, "blocking": 1, "suggestions": 0,
+                       "report_path": "/private/secret.report.json", "report_sha256": "d" * 64,
+                       "findings": [{"title": "private raw finding"}]}
+            passed = {"state": "passed", "mode": "recheck", "reviewed": 2, "blocking": 0, "suggestions": 1}
+            with (patch.object(architecture_review, "review_pr", side_effect=[blocked, passed]) as review,
+                  patch.object(architecture_review.architecture_remediation, "schedule_remediation",
+                               AsyncMock(return_value=True))):
+                architecture_review.request_review(d, proj, raw)
+                await asyncio.gather(*d._background_tasks)
+                self.assertFalse(approval_review_passed(d, proj, raw))
+                current = {**raw, "headRefOid": head}
+                architecture_review.request_review(d, proj, current)
+                await asyncio.gather(*d._background_tasks)
+                prior = review.call_args.args[-1]
+                self.assertEqual(prior["head"], first)
+                self.assertTrue(approval_review_passed(d, proj, current))
+                architecture_review.request_review(d, proj, current)
+                self.assertEqual(review.call_count, 2)
+                events = store.fetch_due_outbox()
+                self.assertEqual([event["action"] for event in events], ["review_comment", "review_comment"])
+                bodies = [event["payload"]["body"] for event in events]
+                self.assertIn(first, bodies[0])
+                self.assertIn("定向复审", bodies[1])
+                self.assertIn(head, bodies[1])
+                self.assertNotIn("private raw finding", " ".join(bodies))
+                self.assertNotIn("/private/", " ".join(bodies))
+
     async def test_review_retries_are_bounded_and_approval_waits_for_exact_evidence(self) -> None:
         import asyncio
         from unittest.mock import AsyncMock

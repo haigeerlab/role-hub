@@ -63,6 +63,7 @@ from role_hub.core.state_machine import evaluate_transition, is_closure_authoriz
 from role_hub.orchestrator import (
     cancellation,
     development_delivery,
+    github_outbox,
     issue_control,
     role_checks,
     tg_callbacks,
@@ -1686,15 +1687,8 @@ class RoleHubDispatcher:
                         await self.github.aadd_labels(payload["repo"], issue_id, payload["labels"])
                     elif action == "remove_label":
                         await self.github.aremove_labels(payload["repo"], issue_id, payload["labels"])
-                    elif action == "create_issue":
-                        await self.github.acreate_issue(
-                            payload["repo"],
-                            payload["title"],
-                            payload["body"],
-                            payload.get("labels", ()),
-                        )
-                    elif action == "comment":
-                        await self.github.acomment_issue(payload["repo"], issue_id, payload["body"])
+                    else:
+                        await github_outbox.deliver(self, action, payload, issue_id)
                     self.store.mark_outbox_sent(eid)
                     sent += 1
                 else:

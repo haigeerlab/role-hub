@@ -346,6 +346,23 @@ class GitHubAdapter:
     async def acomment_issue(self, repo: str, issue_id: int, body: str) -> None:
         await asyncio.to_thread(self.comment_issue, repo, issue_id, body)
 
+    def comment_pr_review_once(self, repo: str, pr_number: int, body: str) -> None:
+        result = self._run(["pr", "view", str(pr_number), "--repo", repo, "--json", "comments,isCrossRepository"])
+        pr = json.loads(result.stdout)
+        if pr.get("isCrossRepository") is not False or not isinstance(pr.get("comments"), list):
+            raise RuntimeError("review comment PR identity not verified")
+        if any(comment.get("viewerDidAuthor") is True and comment.get("body") == body
+               for comment in pr["comments"] if isinstance(comment, dict)):
+            return
+        body_path = self._write_temp_body(body)
+        try:
+            self._run(["pr", "comment", str(pr_number), "--repo", repo, "--body-file", str(body_path)])
+        finally:
+            body_path.unlink(missing_ok=True)
+
+    async def acomment_pr_review_once(self, repo: str, pr_number: int, body: str) -> None:
+        await asyncio.to_thread(self.comment_pr_review_once, repo, pr_number, body)
+
     def create_issue(
         self,
         repo: str,
