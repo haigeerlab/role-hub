@@ -6,7 +6,7 @@ import asyncio
 import time
 from typing import Any
 
-from role_hub.core.models import ErrorCode, error_envelope, ok_envelope
+from role_hub.core.models import ROLE_DISPLAY_NAMES, ErrorCode, error_envelope, ok_envelope
 from role_hub.core.notifications import (
     NotificationTarget,
     compute_card_hash,
@@ -31,6 +31,8 @@ _HANDOFF_BUTTON_LABELS: dict[str, str] = {
     "security": "启动安全审计",
     "qa": "启动测试",
     "developer": "启动开发",
+    "dev-hotfix": "热修开发",
+    "dev-feature": "启动开发",
 }
 
 
@@ -328,14 +330,16 @@ async def _handle_trigger_role(
         )
         dispatcher._background_tasks.add(bg)
         bg.add_done_callback(dispatcher._background_tasks.discard)
-    control_row = issue_control.control_buttons(dispatcher, proj, issue_id, reply_tid) if proj.release_flow else []
-    done_markup = {"inline_keyboard": [[{"text": f"✅ 已启动 {role_id}", "callback_data": "done"}, *control_row]]}
-    dispatcher.store.enqueue_outbox(
-        "telegram",
-        "edit_reply_markup",
-        {"chat_id": chat_id, "message_id": msg_id, "reply_markup": done_markup},
-    )
-    await dispatcher._answer_cb_safe(callback_id, f"已启动 {role_id}")
+    label = "✅ 已启动 " + ROLE_DISPLAY_NAMES.get(role_id, role_id)
+    if proj.release_flow:
+        issue_control.sync_controls(dispatcher, proj, issue_id, msg_id,
+                                    issue_control.control_buttons(dispatcher, proj, issue_id, reply_tid), label)
+    else:
+        dispatcher.store.enqueue_outbox(
+            "telegram", "edit_reply_markup",
+            {"chat_id": chat_id, "message_id": msg_id, "reply_markup": issue_control.control_markup([], label)},
+        )
+    await dispatcher._answer_cb_safe(callback_id, label)
     return ok_envelope(
         {"action": "trigger_role", "project": proj.project_id, "role": role_id, "issue": issue_id}
     ).to_dict()

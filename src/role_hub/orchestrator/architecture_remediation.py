@@ -49,7 +49,7 @@ def review_buttons(dispatcher: Any, proj: Any, raw: dict[str, Any], issue: int |
     if issue is not None:
         controls = issue_control.control_buttons(dispatcher, proj, issue, proj.announce_thread_id)
         if controls:
-            rows.append(controls)
+            rows.extend(issue_control.control_markup(controls)["inline_keyboard"])
     return {"inline_keyboard": rows}
 
 

@@ -168,9 +168,11 @@ async def handle_bridge_ticket_create(dispatcher: Any, req: dict[str, Any]) -> d
             project_sync=project_sync,
         )
         if proj.release_flow:
-            from role_hub.orchestrator.issue_control import control_buttons
+            from role_hub.orchestrator.issue_control import control_buttons, control_markup
             markup = markup or {"inline_keyboard": []}
-            markup["inline_keyboard"].append(control_buttons(dispatcher, proj, issue_num, tg_thread_id, start=True))
+            markup["inline_keyboard"].extend(control_markup(
+                control_buttons(dispatcher, proj, issue_num, tg_thread_id, start=True),
+            )["inline_keyboard"])
         dispatcher.store.enqueue_outbox(
             "telegram",
             "send_message",

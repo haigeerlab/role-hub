@@ -68,6 +68,7 @@ from role_hub.orchestrator import (
     role_checks,
     task_recovery,
     tg_callbacks,
+    tg_message_delivery,
     visual_delivery,
 )
 from role_hub.orchestrator.intake_flow import IntakeController
@@ -1554,23 +1555,7 @@ class RoleHubDispatcher:
             payload = ev["payload"]
             try:
                 if target == "telegram" and action == "send_message":
-                    creation_mother = payload.get("creation_mother")
-                    if creation_mother:
-                        reason = self.store.get_issue_close_reason(str(creation_mother[0]), int(creation_mother[1]))
-                        if reason is not None:
-                            label = "已取消" if reason == CloseReason.CANCELLED.value else "已关闭"
-                            payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": "done"}]]}
-                    posted = await self.telegram.asend_message(
-                        int(payload["chat_id"]),
-                        str(payload["text"]),
-                        thread_id=payload.get("thread_id"),
-                        disable_notification=bool(payload.get("disable_notification", False)),
-                        parse_mode=payload.get("parse_mode"),
-                        disable_web_page_preview=bool(payload.get("disable_web_page_preview", False)),
-                        reply_markup=payload.get("reply_markup"),
-                    )
-                    message_id = posted.get("message_id") if isinstance(posted, dict) else None
-                    self.store.mark_outbox_sent(eid, message_id=message_id)
+                    await tg_message_delivery.flush_message(self, eid, payload)
                     sent += 1
                 elif target == "telegram" and action == "set_reaction":
                     try:
@@ -1584,14 +1569,21 @@ class RoleHubDispatcher:
                     self.store.mark_outbox_sent(eid)
                     sent += 1
                 elif target == "telegram" and action == "edit_reply_markup":
+                    ref = payload.get("issue_card")
+                    if (ref and issue_control.card_state(self, ref[0], ref[1]).get("revision")
+                            != payload.get("card_revision")):
+                        self.store.mark_outbox_sent(eid)
+                        skipped += 1
+                        continue
                     try:
                         await self.telegram.aedit_message_reply_markup(
                             int(payload["chat_id"]),
                             int(payload["message_id"]),
                             payload.get("reply_markup"),
                         )
-                    except RuntimeError:
-                        pass
+                    except RuntimeError as exc:
+                        if ref and "message to edit not found" not in str(exc).lower():
+                            raise
                     self.store.mark_outbox_sent(eid)
                     sent += 1
                 elif target == "telegram" and action == "upsert_pinned_dashboard":
@@ -1640,10 +1632,8 @@ class RoleHubDispatcher:
                         )
                         closed_proj = self.projects.get(str(pid))
                         if closed_proj and closed_proj.release_flow:
-                            notice = self.store.get_issue_creation_notice(closed_proj.project_id, issue_id)
-                            if notice and notice.get("message_id"):
-                                label = "✅ 已发布 · 已关闭" if payload.get("reason") == "released" else "已取消"
-                                issue_control.edit_controls(self, closed_proj, int(notice["message_id"]), [], label)
+                            label = issue_control.closed_label(close_reason)
+                            issue_control.sync_controls(self, closed_proj, issue_id, None, [], label)
                         await self.intake.close_issue_topic_if_any(pid, issue_id)
                     elif action == "add_label":
                         if pid and "generation" in payload:

@@ -53,26 +53,29 @@ def recovery_buttons(dispatcher: Any, proj: Any, issue_id: int, thread_id: int |
 async def run_managed_task(dispatcher: Any, proj: Any, task_id: str, role_id: str, issue_id: int,
                            message: str, **kwargs: Any) -> dict[str, Any]:
     dispatcher.store.set_poll_watermark(proj.project_id, _key(issue_id), {"task_id": task_id})
+    thread = kwargs.get("reply_thread_id")
+    if not issue_control.blocked(dispatcher, proj, issue_id):
+        issue_control.sync_controls(dispatcher, proj, issue_id, None,
+                                    issue_control.control_buttons(dispatcher, proj, issue_id, thread), "开发中")
     result = await dispatcher._execute_task(proj, task_id, role_id, issue_id, message, **kwargs)
     task = dispatcher.store.get_task(task_id)
     if not task or issue_control.blocked(dispatcher, proj, issue_id):
         return result
-    thread = kwargs.get("reply_thread_id")
     failed = task["status"] in {"BLOCKED", "FAIL"}
+    buttons = issue_control.control_buttons(dispatcher, proj, issue_id, thread)
+    old_card = task["payload"].get("recovery_card") if isinstance(task["payload"], dict) else None
+    mid = (old_card["message_id"] if isinstance(old_card, dict) and old_card.get("chat_id") == proj.tg_chat_id
+           and type(old_card.get("message_id")) is int and old_card["message_id"] > 0 else None)
     if failed:
-        buttons = issue_control.control_buttons(dispatcher, proj, issue_id, thread)
+        label = "等待处理"
         reason = _REASONS.get(task["error_code"], "开发任务未完成，请查看工单。")
         dispatcher._enqueue_tg_alert(proj, f"⚠️ 工单 #{issue_id} 开发等待处理\n{reason}", thread_id=thread,
-                                     reply_markup={"inline_keyboard": [buttons]} if buttons else None)
-    old_card = task["payload"].get("recovery_card") if isinstance(task["payload"], dict) else None
-    if (isinstance(old_card, dict) and old_card.get("chat_id") == proj.tg_chat_id
-            and type(old_card.get("message_id")) is int and old_card["message_id"] > 0):
-        if failed:
-            issue_control.edit_controls(dispatcher, proj, old_card["message_id"], [], "⚠️ 重试未完成 · 查看最新卡片")
-        else:
-            label = "✅ 重试完成" if task["status"] == "PASS" else "重试已停止"
-            issue_control.edit_controls(dispatcher, proj, old_card["message_id"],
-                                        issue_control.control_buttons(dispatcher, proj, issue_id, thread), label)
+                                     reply_markup=issue_control.control_markup(buttons))
+    elif task["status"] == "PASS":
+        label = "✅ 重试完成" if mid else "✅ 开发完成"
+    else:
+        label = "开发已停止"
+    issue_control.sync_controls(dispatcher, proj, issue_id, mid, buttons, label)
     return result
 
 
@@ -98,20 +101,34 @@ async def handle_recovery(dispatcher: Any, proj: Any, msg_id: int, callback_id: 
                     and dispatcher.store.get_issue_creation_notice(proj.project_id, issue_id))
 
     thread = payload.get("thread_id")
+    def refresh_current() -> None:
+        closed = dispatcher.store.get_issue_close_reason(proj.project_id, issue_id)
+        if closed:
+            issue_control.sync_controls(dispatcher, proj, issue_id, msg_id, [],
+                                        issue_control.closed_label(closed))
+            return
+        current = issue_control.card_state(dispatcher, proj.project_id, issue_id)
+        if current:
+            dispatcher.store.sync_issue_cards(proj.project_id, issue_id, proj.tg_chat_id, msg_id, current["rows"])
+
     if not ready():
-        issue_control.edit_controls(
-            dispatcher, proj, msg_id, issue_control.control_buttons(dispatcher, proj, issue_id, thread), "等待处理",
-        )
+        refresh_current()
         await dispatcher._answer_cb_safe(callback_id, "工单暂停、已处理或正在执行，请查看最新状态。", show_alert=True)
         return error_envelope(ErrorCode.ERR_LOCK_BUSY, "recovery unavailable").to_dict()
     try:
         remote = await dispatcher.github.aget_issue(proj.repo, issue_id)
     except (RuntimeError, OSError, ValueError):
         remote = {}
-    if not isinstance(remote, dict) or remote.get("number") != issue_id or remote.get("state") != "OPEN" or not ready():
-        issue_control.edit_controls(
-            dispatcher, proj, msg_id, issue_control.control_buttons(dispatcher, proj, issue_id, thread), "等待核验",
-        )
+    still_ready = ready()
+    if (not isinstance(remote, dict) or remote.get("number") != issue_id
+            or remote.get("state") != "OPEN" or not still_ready):
+        if still_ready:
+            issue_control.sync_controls(
+                dispatcher, proj, issue_id, msg_id,
+                issue_control.control_buttons(dispatcher, proj, issue_id, thread), "等待核验",
+            )
+        else:
+            refresh_current()
         await dispatcher._answer_cb_safe(callback_id, "未能确认工单仍处于打开状态，请稍后重试。", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue not confirmed open").to_dict()
     original = row["payload"]
@@ -127,8 +144,9 @@ async def handle_recovery(dispatcher: Any, proj: Any, msg_id: int, callback_id: 
                                                        mode="accept-edits", reply_thread_id=thread))
     dispatcher._background_tasks.add(task)
     task.add_done_callback(dispatcher._background_tasks.discard)
-    issue_control.edit_controls(
-        dispatcher, proj, msg_id, issue_control.control_buttons(dispatcher, proj, issue_id, thread), "🔄 已安排重试",
+    issue_control.sync_controls(
+        dispatcher, proj, issue_id, msg_id,
+        issue_control.control_buttons(dispatcher, proj, issue_id, thread), "🔄 已安排重试",
     )
     await dispatcher._answer_cb_safe(callback_id, "已安排原工单重试，保留现有工作。")
     return ok_envelope({"action": action, "taskId": new_id}).to_dict()

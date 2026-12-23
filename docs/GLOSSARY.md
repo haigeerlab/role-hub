@@ -37,7 +37,7 @@
 | `architect` | 顶层角色 | 架构师 | 只读方案把关 + ADR/OpenAPI + `arch-harness`/`delegate` 审码 | V1 启用 |
 | `developer` | 顶层角色 | 开发 | 对外统一角色名，内部按 Topic 路由至双泳道 | V1 启用 |
 | `dev-feature` | 内部泳道 | 主开发（桌面端） | AGY 桌面端 + 特性 Worktree，专攻大功能 | V1 启用 |
-| `dev-hotfix` | 内部泳道 | 热修值班（后台） | 后台按需冷启短命 Worker + 干净 `main` Worktree | V1 启用 |
+| `dev-hotfix` | 内部泳道 | 热修开发（后台，`@热修开发`，兼容 `@热修值班`） | 后台按需冷启短命 Worker + 干净 `main` Worktree | V1 启用 |
 | `qa` | 顶层角色 | 测试 | 提前写验收矩阵 + 合后测试环境回归 + **唯一终审关单人** | V1 启用 |
 | `devops` | 预留角色槽位 | 运维 | CI/部署/监控与基础设施维护 | V2 预留 |
 | `security` | 顶层角色 | 安全审计 | 只读专项安全评审与合规检查（`needs:security` 触发） | V1 启用 |

@@ -38,6 +38,17 @@ VALID_SHA = "a" * 40
 
 
 class TestModelsAndParsers(unittest.TestCase):
+    def test_hotfix_display_name_and_legacy_mention_use_the_same_role(self) -> None:
+        from role_hub.core.routing import parse_tg_intent
+
+        for name in (ROLE_DISPLAY_NAMES["dev-hotfix"], "热修值班"):
+            for sender, expected in ((1, "mention"), (2, "auth_denied")):
+                with self.subTest(name=name, sender=sender):
+                    decision = parse_tg_intent(from_id=sender, from_is_bot=False, text=f"@{name} #1",
+                                               thread_id=None, owner_tg_ids={1}, collaborator_tg_ids={2})
+                    self.assertEqual(decision.action, expected)
+                    self.assertEqual(decision.target_role, "dev-hotfix")
+
     def test_envelopes(self) -> None:
         ok = ok_envelope({"x": 1}).to_dict()
         self.assertEqual(ok, {"schemaVersion": 1, "ok": True, "data": {"x": 1}, "error": None})

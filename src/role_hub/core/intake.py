@@ -352,7 +352,7 @@ def build_sub_issue_body(
 
 
 def _role_mentions(roles: list[str] | tuple[str, ...]) -> str:
-    labels = [f"@{ROLE_DISPLAY_NAMES.get(r, r)}" for r in roles]
+    labels = [f"@{ROLE_DISPLAY_NAMES.get('developer' if r == 'dev-feature' else r, r)}" for r in roles]
     return " · ".join(labels) if labels else "@开发"
 
 

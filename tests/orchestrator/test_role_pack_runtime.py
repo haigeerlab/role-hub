@@ -259,7 +259,7 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         events = self.store.fetch_due_outbox()
         card = next(e["payload"] for e in events if "等待处理" in e["payload"].get("text", ""))
         self.assertNotIn("ERR_CONTRACT_INVALID", card["text"])
-        buttons = card["reply_markup"]["inline_keyboard"][0]
+        buttons = [b for row in card["reply_markup"]["inline_keyboard"] for b in row]
         self.assertTrue(all(any(label in b["text"] for b in buttons) for label in ("重试", "暂停", "取消", "详情")))
         details = next(b for b in buttons if "详情" in b["text"])
         detail_action = self.store.consume_callback_action(details["callback_data"][4:], proj.tg_chat_id, 1,
@@ -275,6 +275,7 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         refused = await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
                                                            "issue_retry", action["payload"])
         self.assertFalse(refused["ok"])
+        self.assertIn("已暂停", issue_control.card_state(self.dispatcher, proj.project_id, 20)["rows"][0][0]["text"])
         await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1, "issue_resume", {"issue_id": 20})
         buttons = issue_control.control_buttons(self.dispatcher, proj, 20, None)
         retry = next(b for b in buttons if "重试" in b["text"])

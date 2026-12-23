@@ -48,10 +48,10 @@ async def cancel_intake_or_issue(
     if proj.release_flow and not controls_verified:
         if close_reason == CloseReason.CANCELLED.value:
             return ok_envelope({"action": "already_cancelled", "issue": issue_id}).to_dict()
-        from role_hub.orchestrator.issue_control import control_buttons
+        from role_hub.orchestrator.issue_control import control_buttons, control_markup
         dispatcher._enqueue_tg_alert(
             proj, f"请使用工单 #{issue_id} 的取消按钮确认清理。", thread_id=thread_id,
-            reply_markup={"inline_keyboard": [control_buttons(dispatcher, proj, issue_id, thread_id)]},
+            reply_markup=control_markup(control_buttons(dispatcher, proj, issue_id, thread_id)),
         )
         return ok_envelope({"action": "confirmation_required", "issue": issue_id}).to_dict()
     draft = dispatcher.store.find_intake_mother(proj.project_id, issue_id)
