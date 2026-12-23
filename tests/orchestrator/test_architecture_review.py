@@ -17,6 +17,18 @@ from role_hub.orchestrator.dispatcher import ProjectConfig
 
 
 class TestArchitectureReview(unittest.TestCase):
+    def test_malformed_pr_number_does_not_start_review(self) -> None:
+        from role_hub.orchestrator.architecture_review import request_review
+
+        raw = {"state": "OPEN", "isCrossRepository": False, "baseRefOid": "a" * 40,
+               "headRefOid": "b" * 40, "baseRefName": "main"}
+        dispatcher = Mock()
+        for number in (None, "invalid", "12", False, -1):
+            with self.subTest(number=number):
+                request_review(dispatcher, Mock(), {**raw, "number": number})
+        request_review(dispatcher, Mock(), raw)
+        dispatcher.store.get_poll_watermark.assert_not_called()
+
     def test_native_previous_report_used_for_same_scope(self) -> None:
         import subprocess
 
@@ -52,6 +64,15 @@ class TestArchitectureReview(unittest.TestCase):
                 self.assertIn("--paths=src", command)
                 self.assertEqual(summary.call_args.kwargs["previous_count"], 1)
                 self.assertEqual(summary.call_args.kwargs["expected_paths"], ["src/a.py", "tests/test_a.py"])
+                run.side_effect = [subprocess.CompletedProcess([], 1, "", ""),
+                                   subprocess.CompletedProcess([], 0, "{}", "")]
+                self.assertEqual(review_pr(tmp, "owner/plugin", base, head, prior)["state"], "passed")
+                self.assertNotIn("--previous-report", run.call_args.args[0])
+                self.assertEqual(summary.call_args.kwargs["previous_count"], 0)
+                path.unlink()
+                run.side_effect = None
+                self.assertEqual(review_pr(tmp, "owner/plugin", base, head, prior)["state"], "passed")
+                self.assertNotIn("--previous-report", run.call_args.args[0])
 
     def test_review_comment_is_deduplicated_by_authenticated_author(self) -> None:
         import subprocess

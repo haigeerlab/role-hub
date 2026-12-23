@@ -84,11 +84,11 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
 
 
 def request_review(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> None:
-    number = int(raw["number"])
+    number = raw.get("number")
     base = str(raw.get("baseRefOid") or "")
     head = str(raw.get("headRefOid") or "")
     branch = str(raw.get("baseRefName") or "")
-    if (type(raw.get("number")) is not int or raw["number"] <= 0 or raw.get("state") != "OPEN"
+    if (type(number) is not int or number <= 0 or raw.get("state") != "OPEN"
             or raw.get("isCrossRepository") is not False or not is_valid_sha40(base) or not is_valid_sha40(head)):
         return
     key = f"pr_arch_review:{number}"
