@@ -39,8 +39,15 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
             dispatcher.store.set_poll_watermark(proj.project_id, f"pr_arch_remediation:{number}", {})
             text = f"✅ PR #{number} 架构师 / AGY 审查通过（{result['reviewed']} 个文件），等待门禁处理。"
         elif result["state"] == "blocked":
-            text = f"⚠️ PR #{number} 架构师 / AGY 发现 {result['blocking']} 项阻断，修正后重新审查。"
-            await architecture_remediation.schedule_remediation(dispatcher, proj, raw, evidence)
+            sent = await architecture_remediation.schedule_remediation(dispatcher, proj, raw, evidence)
+            if not sent:
+                issue = architecture_remediation.managed_issue(dispatcher, proj, raw)
+                dispatcher._enqueue_tg_alert(
+                    proj, f"⚠️ PR #{number} 架构师 / AGY 发现 {result['blocking']} 项阻断，等待整改。",
+                    target=NotificationTarget.ANNOUNCE,
+                    reply_markup=architecture_remediation.review_buttons(dispatcher, proj, raw, issue),
+                )
+            return
         else:
             text = f"⚠️ PR #{number} 架构师 / AGY 审查未完成，暂不提供审批按钮。"
         dispatcher._enqueue_tg_alert(proj, text, disable_notification=True, target=NotificationTarget.ANNOUNCE)

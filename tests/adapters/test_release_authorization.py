@@ -86,3 +86,18 @@ class TestReleaseCandidate(unittest.TestCase):
                 (repo / "dirty").unlink()
                 release_authorization.synchronize_release_head(str(repo), "owner/plugin", "main", head)
                 self.assertEqual(git(repo, "rev-parse", "HEAD"), head)
+
+
+    def test_release_policy_is_rechecked_after_sync(self) -> None:
+        profile = {"driver": "plugin", "policy": "auto-confirm", "version_file": "plugin.json"}
+        plan = {**profile, "version": "1.2.1", "head": "a" * 40, "base": "main", "ci_green": True}
+        with (patch.object(release_authorization, "inspect_git_repo_identity",
+                           return_value=({"origin_slug": "owner/plugin"}, None)),
+              patch.object(release_authorization, "release_profile",
+                           side_effect=[profile, {**profile, "policy": "human"}]),
+              patch.object(release_authorization, "synchronize_release_head") as sync,
+              patch.object(release_authorization, "_autopilot") as execute):
+            with self.assertRaisesRegex(RuntimeError, "changed after synchronization"):
+                release_authorization.execute_plugin_release("/tmp/repo", "owner/plugin", plan, 10)
+        sync.assert_called_once()
+        execute.assert_not_called()

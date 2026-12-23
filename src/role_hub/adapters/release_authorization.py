@@ -167,11 +167,12 @@ def execute_plugin_release(local_path: str, repo: str, snapshot: dict[str, Any],
         raise RuntimeError("release identity or existing takeover policy does not allow execution")
     if type(owner_id) is not int or owner_id <= 0 or not is_valid_sha40(snapshot.get("head")):
         raise RuntimeError("invalid release authorization")
-    if version_number(snapshot.get("version")) is None or release_profile(local_path) != {
-        k: snapshot[k] for k in ("driver", "policy", "version_file")
-    }:
+    expected_profile = {k: snapshot[k] for k in ("driver", "policy", "version_file")}
+    if version_number(snapshot.get("version")) is None or release_profile(local_path) != expected_profile:
         raise RuntimeError("release configuration has changed")
     synchronize_release_head(local_path, repo, snapshot["base"], snapshot["head"])
+    if release_profile(local_path) != expected_profile:
+        raise RuntimeError("release configuration changed after synchronization")
     dry = _autopilot(local_path, ["release", "--version", snapshot["version"], "--repo-slug", repo])
     if dry.get("target") != snapshot["head"] or dry.get("release_mode") != "auto-confirm":
         raise RuntimeError("local release target is not the owner-authorized commit; synchronize main first")

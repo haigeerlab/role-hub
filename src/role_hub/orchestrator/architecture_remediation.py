@@ -70,51 +70,56 @@ async def show_details(dispatcher: Any, proj: Any, payload: dict[str, Any], owne
     return ok_envelope({"action": "review_details", "pr": number}).to_dict()
 
 
-async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], evidence: dict[str, Any]) -> None:
+async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], evidence: dict[str, Any]) -> bool:
     if (evidence.get("state") != "blocked" or evidence.get("head") != raw.get("headRefOid")
             or evidence.get("base") != raw.get("baseRefOid") or evidence.get("branch") != raw.get("baseRefName")):
-        return
+        return False
     number = raw.get("number")
     head = raw.get("headRefOid")
     if type(number) is not int or number <= 0 or not is_valid_sha40(head):
-        return
+        return False
     issue = managed_issue(dispatcher, proj, raw)
     key = f"pr_arch_remediation:{number}"
     state = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
+    target = f"{evidence.get('base')}:{head}"
     if issue is None or raw.get("autoMergeRequest"):
-        if state.get("manual_head") != head:
-            dispatcher.store.set_poll_watermark(proj.project_id, key, {**state, "manual_head": head})
+        if state.get("manual_target") != target:
+            dispatcher.store.set_poll_watermark(proj.project_id, key, {**state, "manual_target": target})
             dispatcher._enqueue_tg_alert(
                 proj, f"PR #{number} 审查阻断，等待原开发者整改。\n{finding_text(evidence)}",
                 target=NotificationTarget.ANNOUNCE, detail_url=f"https://github.com/{proj.repo}/pull/{number}",
                 reply_markup=review_buttons(dispatcher, proj, raw, None),
             )
-        return
+            return True
+        return False
     if (getattr(dispatcher, "is_project_paused", lambda _: False)(proj.project_id)
             or issue_control.blocked(dispatcher, proj, issue)
             or dispatcher.store.has_active_issue_tasks(proj.project_id, issue)):
-        return
+        return False
     attempts = state.get("attempts", [])
     cycle = state.get("cycle") or head
     if len(attempts) >= 2:
-        if not state.get("stopped"):
-            dispatcher.store.set_poll_watermark(proj.project_id, key, {**state, "stopped": True})
+        if state.get("stopped_target") != target:
+            dispatcher.store.set_poll_watermark(
+                proj.project_id, key, {**state, "stopped": True, "stopped_target": target},
+            )
             dispatcher._enqueue_tg_alert(
                 proj, f"PR #{number} 两轮整改仍未通过，等待 Owner 决定。\n{finding_text(evidence)}",
                                          target=NotificationTarget.ANNOUNCE,
                                          detail_url=f"https://github.com/{proj.repo}/pull/{number}",
                                          reply_markup=review_buttons(dispatcher, proj, raw, issue))
-        return
+            return True
+        return False
     try:
         live = await dispatcher.github.aget_pr_with_status(proj.repo, number)
     except (RuntimeError, OSError, ValueError):
-        return
+        return False
     if (getattr(dispatcher, "is_project_paused", lambda _: False)(proj.project_id)
             or live.get("autoMergeRequest")
             or managed_issue(dispatcher, proj, live) != issue or live.get("baseRefOid") != evidence.get("base")
             or live.get("headRefOid") != head or issue_control.blocked(dispatcher, proj, issue)
             or dispatcher.store.has_active_issue_tasks(proj.project_id, issue)):
-        return
+        return False
     ordinal = len(attempts) + 1
     identity = f"arch-repair:{proj.project_id}:{number}:{cycle}:{ordinal}"
     task_id = "tsk_" + hashlib.sha256(identity.encode()).hexdigest()[:12]
@@ -122,7 +127,7 @@ async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], 
     existing = dispatcher.store.get_task(task_id)
     if existing is not None:
         dispatcher.store.set_poll_watermark(proj.project_id, key, next_state)
-        return
+        return False
     message = (
         f"架构审查整改，第 {ordinal}/2 轮。原 PR #{number}，已审查提交 {head}。"
         "在原工单范围内独立验证以下审查发现，修正已确认的问题并提交到原工作树。"
@@ -144,3 +149,4 @@ async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], 
                                  target=NotificationTarget.ANNOUNCE,
                                  detail_url=f"https://github.com/{proj.repo}/pull/{number}",
                                  reply_markup=review_buttons(dispatcher, proj, raw, issue))
+    return True

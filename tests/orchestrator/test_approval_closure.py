@@ -127,3 +127,14 @@ class TestApprovalClosure(unittest.IsolatedAsyncioTestCase):
         self.d.github.aget_pr_with_status.return_value = {**self.raw, "autoMergeRequest": {"enabledAt": "now"}}
         await architecture_remediation.schedule_remediation(self.d, self.proj, self.raw, self.evidence)
         self.d.execute_task.assert_not_awaited()
+
+
+    async def test_changed_base_reemits_blocked_manual_card_even_if_head_same(self) -> None:
+        raw = {**self.raw, "isCrossRepository": True}
+        self.assertTrue(await architecture_remediation.schedule_remediation(self.d, self.proj, raw, self.evidence))
+        self.assertFalse(await architecture_remediation.schedule_remediation(self.d, self.proj, raw, self.evidence))
+        new_base = "c" * 40
+        self.assertTrue(await architecture_remediation.schedule_remediation(
+            self.d, self.proj, {**raw, "baseRefOid": new_base}, {**self.evidence, "base": new_base},
+        ))
+        self.assertEqual(self.d._enqueue_tg_alert.call_count, 2)
