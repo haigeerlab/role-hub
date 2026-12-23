@@ -222,6 +222,12 @@ async def handle_callback_query(
             dispatcher._audit("cb_denied", chat=chat_id, user=from_id, data=data, reason="requester_mismatch")
             await dispatcher._answer_cb_safe(callback_id, "仅限原发起管理员确认", show_alert=True)
             return error_envelope(ErrorCode.ERR_AUTH_DENIED, "only original requester may confirm").to_dict()
+        if reason == "expired" and consumed.get("renew_cancel"):
+            proj = dispatcher.projects.get(str(consumed["project_id"]))
+            if proj is not None and from_id in proj.owner_tg_ids:
+                return await issue_control.handle_issue_control(
+                    dispatcher, proj, msg_id, callback_id, from_id, "issue_cancel_request", dict(consumed["payload"]),
+                )
         msg_map = {
             "already_consumed": "该操作已被处理，无需重复点击",
             "expired": "该按钮已过期，请刷新看板",

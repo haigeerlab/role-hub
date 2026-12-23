@@ -484,11 +484,12 @@ class GitHubAdapter:
     async def aremove_labels(self, repo: str, issue_id: int, labels: list[str] | tuple[str, ...]) -> None:
         await asyncio.to_thread(self.remove_labels, repo, issue_id, labels)
 
-    def close_issue(self, repo: str, issue_id: int) -> None:
-        self._run(["issue", "close", str(issue_id), "--repo", repo])
+    def close_issue(self, repo: str, issue_id: int, *, cancelled: bool = False) -> None:
+        reason = "not planned" if cancelled else "completed"
+        self._run(["issue", "close", str(issue_id), "--repo", repo, "--reason", reason])
 
-    async def aclose_issue(self, repo: str, issue_id: int) -> None:
-        await asyncio.to_thread(self.close_issue, repo, issue_id)
+    async def aclose_issue(self, repo: str, issue_id: int, *, cancelled: bool = False) -> None:
+        await asyncio.to_thread(self.close_issue, repo, issue_id, cancelled=cancelled)
 
     def reopen_issue(self, repo: str, issue_id: int) -> None:
         self._run(["issue", "reopen", str(issue_id), "--repo", repo])

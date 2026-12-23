@@ -61,6 +61,58 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issue_control.control_state(d, proj, 1)["state"], "cleanup_failed")
             self.assertFalse(store.has_issue_closure("plugin", 1))
 
+    async def test_expired_cancel_renews_confirmation_without_cancelling(self) -> None:
+        from dataclasses import replace
+
+        from role_hub.orchestrator.tg_callbacks import handle_callback_query
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = replace(ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True),
+                           owner_tg_ids=frozenset({1, 2}))
+            d = SimpleNamespace(store=store, bot_id="bot", projects={"plugin": proj},
+                                _issue_stop_events={}, _answer_cb_safe=AsyncMock(), _audit=Mock())
+            for action, payload in (("issue_cancel_confirm", {"issue_id": 1, "requested_by": 1}),
+                                    ("issue_cancel_request", {"issue_id": 1})):
+                aid = store.create_callback_action(-100, "plugin", action, payload, ttl_sec=1, now_ts=1)
+                parsed = {"chat_id": -100, "message_id": 5, "callback_id": "cb", "from_id": 1,
+                          "data": f"act:{aid}", "from_is_bot": False, "update_id": 1}
+                if action == "issue_cancel_confirm":
+                    denied = await handle_callback_query(d, {**parsed, "from_id": 2}, [proj])
+                    self.assertFalse(denied["ok"])
+                    self.assertFalse(store.fetch_due_outbox())
+                result = await handle_callback_query(d, parsed, [proj])
+                self.assertTrue(result["ok"])
+                self.assertFalse(store.has_issue_closure("plugin", 1))
+                events = store.fetch_due_outbox()
+                button = events[-1]["payload"]["reply_markup"]["inline_keyboard"][0][0]
+                self.assertIn("确认取消", button["text"])
+                renewed = store.consume_callback_action(button["callback_data"][4:], -100, 1,
+                                                        allowed_project_ids={"plugin"})
+                self.assertTrue(renewed["ok"])
+                self.assertEqual(renewed["action_type"], "issue_cancel_confirm")
+                self.assertEqual(renewed["payload"]["requested_by"], 1)
+
+    async def test_github_cancellation_close_reason_and_release_reason(self) -> None:
+        from role_hub.adapters.github import GitHubAdapter
+        from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            runner = Mock(side_effect=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, "", ""))
+            github = GitHubAdapter(runner=runner)
+            d = SimpleNamespace(store=store, github=github, projects={},
+                                intake=SimpleNamespace(close_issue_topic_if_any=AsyncMock()))
+            store.enqueue_issue_cancellation("plugin", "owner/plugin", 1)
+            store.enqueue_release_closure("plugin", "owner/plugin", 2, "released")
+            await RoleHubDispatcher.flush_outbox_once(d)
+            close_calls = [call.args[0] for call in runner.call_args_list if call.args[0][1:3] == ["issue", "close"]]
+            self.assertEqual(len(close_calls), 2)
+            self.assertIn("not planned", close_calls[0])
+            self.assertNotIn("not planned", close_calls[1])
+
     def test_verified_cleanup_removes_only_the_registered_issue_branch(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp) / "repo"

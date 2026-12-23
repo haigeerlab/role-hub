@@ -119,18 +119,22 @@ def consume_callback_action(
         if str(row["status"]) != "PENDING":
             conn.execute("ROLLBACK")
             return {"ok": False, "reason": "already_consumed"}
+        payload = json.loads(str(row["payload_json"]))
+        req_by = payload.get("requested_by") if isinstance(payload, dict) else None
+        if req_by is not None and int(req_by) != user_id:
+            conn.execute("ROLLBACK")
+            return {"ok": False, "reason": "requester_mismatch"}
         if int(row["expires_at"]) <= now:
             conn.execute(
                 "UPDATE tg_callback_actions SET status = 'EXPIRED' WHERE action_id = ?",
                 (action_id,),
             )
             conn.execute("COMMIT")
-            return {"ok": False, "reason": "expired"}
-        payload = json.loads(str(row["payload_json"]))
-        req_by = payload.get("requested_by") if isinstance(payload, dict) else None
-        if req_by is not None and int(req_by) != user_id:
-            conn.execute("ROLLBACK")
-            return {"ok": False, "reason": "requester_mismatch"}
+            result = {"ok": False, "reason": "expired"}
+            # Only issue cancellation may renew an expired token, never execute it.
+            if str(row["action_type"]) in {"issue_cancel_request", "issue_cancel_confirm"}:
+                result.update(project_id=str(row["project_id"]), payload=payload, renew_cancel=True)
+            return result
         conn.execute(
             "UPDATE tg_callback_actions SET status = 'CONSUMED', consumed_at = ?, consumed_by = ? "
             "WHERE action_id = ?",
