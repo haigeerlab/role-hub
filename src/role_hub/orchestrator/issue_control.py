@@ -17,7 +17,7 @@ from role_hub.adapters.git_worktree import (
     remove_managed_worktree,
     verify_safe_delete_target,
 )
-from role_hub.core.models import ErrorCode, IdemState, TaskStatus, error_envelope, ok_envelope
+from role_hub.core.models import CloseReason, ErrorCode, IdemState, TaskStatus, error_envelope, ok_envelope
 
 
 def control_state(dispatcher: Any, proj: Any, issue_id: int) -> dict[str, Any]:
@@ -77,12 +77,38 @@ def control_buttons(
     return result
 
 
-def edit_controls(dispatcher: Any, proj: Any, msg_id: int, buttons: list[dict[str, str]], label: str = "") -> None:
-    if label:
-        buttons = [{"text": label, "callback_data": "done"}, *buttons]
+def control_markup(buttons: list[dict[str, str]], label: str = "") -> dict[str, Any]:
+    rows = [[{"text": label, "callback_data": "done"}]] if label else []
+    if buttons and len(buttons[0]["text"]) > 8:
+        rows.append([buttons[0]])
+        buttons = buttons[1:]
+    rows.extend(buttons[i:i + 2] for i in range(0, len(buttons), 2))
+    return {"inline_keyboard": rows}
+
+
+def closed_label(reason: str) -> str:
+    if reason == CloseReason.CANCELLED.value:
+        return "已取消"
+    return "✅ 已发布 · 已关闭" if reason == CloseReason.RELEASED.value else "已关闭"
+
+
+def card_state(dispatcher: Any, project_id: str, issue_id: int) -> dict[str, Any]:
+    return dispatcher.store.get_poll_watermark(project_id, f"issue_cards:{issue_id}") or {}
+
+
+def queue_card_edit(dispatcher: Any, proj: Any, issue_id: int, msg_id: int,
+                    state: dict[str, Any], fixed: list) -> None:
     dispatcher.store.enqueue_outbox("telegram", "edit_reply_markup", {
-        "chat_id": proj.tg_chat_id, "message_id": msg_id, "reply_markup": {"inline_keyboard": [buttons]},
+        "project_id": proj.project_id, "chat_id": proj.tg_chat_id, "message_id": msg_id,
+        "issue_card": [proj.project_id, issue_id], "card_revision": state["revision"],
+        "reply_markup": {"inline_keyboard": state["rows"] + fixed},
     })
+
+
+def sync_controls(dispatcher: Any, proj: Any, issue_id: int, msg_id: int | None,
+                  buttons: list[dict[str, str]], label: str = "") -> None:
+    dispatcher.store.sync_issue_cards(proj.project_id, issue_id, proj.tg_chat_id, msg_id,
+                                      control_markup(buttons, label)["inline_keyboard"])
 
 
 def active_stop_event(dispatcher: Any, proj: Any, issue_id: int, task_id: str) -> threading.Event | None:
@@ -219,7 +245,9 @@ async def _handle_issue_control(
     current = control_state(dispatcher, proj, num)
     state = current["state"]
     closed = dispatcher.store.get_issue_close_reason(proj.project_id, num)
-    if not proj.release_flow or (closed and closed != "cancelled"):
+    if not proj.release_flow or closed:
+        if proj.release_flow and closed:
+            sync_controls(dispatcher, proj, num, msg_id, [], closed_label(closed))
         await dispatcher._answer_cb_safe(callback_id, "工单已关闭或操作不可用", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue control unavailable").to_dict()
     if action in {"issue_retry", "issue_error_details"} and not closed:
@@ -233,8 +261,8 @@ async def _handle_issue_control(
             proj.tg_chat_id, proj.project_id, "issue_cancel_confirm", {**payload, "requested_by": from_id}, ttl_sec=300,
         )
         renewed = action == "issue_cancel_renew"
-        label = "🔄 已刷新 · 确认取消" if renewed else "⚠️ 确认取消并清理（5分钟）"
-        edit_controls(dispatcher, proj, msg_id, [
+        label = "🔄 已刷新 · 确认取消" if renewed else "⚠️ 确认取消（5分钟）"
+        sync_controls(dispatcher, proj, num, msg_id, [
             {"text": label, "callback_data": f"act:{aid}"},
             *control_buttons(dispatcher, proj, num, thread_id),
         ])
@@ -249,12 +277,13 @@ async def _handle_issue_control(
         await dispatcher._answer_cb_safe(callback_id, "正在停止本工单的受管任务")
         stopped = await stop_issue_tasks(dispatcher, proj, num)
         set_control_state(dispatcher, proj, num, {"state": "paused", "resume_tasks": task_ids})
-        edit_controls(dispatcher, proj, msg_id, control_buttons(dispatcher, proj, num, thread_id),
+        sync_controls(dispatcher, proj, num, msg_id, control_buttons(dispatcher, proj, num, thread_id),
                       "⏸ 已暂停" if stopped else "⚠️ 暂停待核验")
         return ok_envelope({"action": action, "stopped": stopped}).to_dict()
     if action == "issue_resume" and state == "paused" and not closed:
         if dispatcher.store.has_active_issue_tasks(proj.project_id, num):
-            edit_controls(dispatcher, proj, msg_id, control_buttons(dispatcher, proj, num, thread_id), "⏸ 暂停待核验")
+            sync_controls(dispatcher, proj, num, msg_id,
+                          control_buttons(dispatcher, proj, num, thread_id), "⏸ 暂停待核验")
             await dispatcher._answer_cb_safe(callback_id, "仍有任务正在停止，请稍后恢复", show_alert=True)
             return error_envelope(ErrorCode.ERR_LOCK_BUSY, "task still stopping").to_dict()
         set_control_state(dispatcher, proj, num, {"state": "active"})
@@ -275,8 +304,8 @@ async def _handle_issue_control(
             ))
             dispatcher._background_tasks.add(task)
             task.add_done_callback(dispatcher._background_tasks.discard)
-        edit_controls(
-            dispatcher, proj, msg_id, control_buttons(dispatcher, proj, num, thread_id, start=True), "▶️ 已恢复",
+        sync_controls(
+            dispatcher, proj, num, msg_id, control_buttons(dispatcher, proj, num, thread_id, start=True), "▶️ 已恢复",
         )
         await dispatcher._answer_cb_safe(callback_id, "已恢复工单派发")
         return ok_envelope({"action": action}).to_dict()
@@ -291,12 +320,13 @@ async def _handle_issue_control(
             cleaned = False
         if not cleaned:
             set_control_state(dispatcher, proj, num, {"state": "cleanup_failed"})
-            edit_controls(dispatcher, proj, msg_id, control_buttons(dispatcher, proj, num, thread_id), "⚠️ 清理待重试")
+            sync_controls(dispatcher, proj, num, msg_id,
+                          control_buttons(dispatcher, proj, num, thread_id), "⚠️ 清理待重试")
             return error_envelope(ErrorCode.ERR_LOCK_BUSY, "issue cleanup incomplete").to_dict()
         from role_hub.orchestrator.cancellation import cancel_intake_or_issue
         result = await cancel_intake_or_issue(dispatcher, proj, num, from_id, thread_id, controls_verified=True)
         set_control_state(dispatcher, proj, num, {"state": "cancelled"})
-        edit_controls(dispatcher, proj, msg_id, [], "已受理取消")
+        sync_controls(dispatcher, proj, num, msg_id, [], "已取消")
         return result
     await dispatcher._answer_cb_safe(callback_id, "工单状态已变化，请使用当前按钮", show_alert=True)
     return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue control state changed").to_dict()

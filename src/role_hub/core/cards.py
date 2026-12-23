@@ -16,6 +16,8 @@ _HANDOFF_ROLE_LABELS: dict[str, str] = {
     "security": "@安全审计",
     "qa": "@测试",
     "developer": "@开发",
+    "dev-feature": "@开发",
+    "dev-hotfix": "@热修开发",
     "owner": "@Owner",
 }
 

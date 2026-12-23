@@ -136,7 +136,7 @@ ROLE_DISPLAY_NAMES: dict[str, str] = {
     RoleId.ARCHITECT.value: "架构师",
     RoleId.DEVELOPER.value: "开发",
     RoleId.DEV_FEATURE.value: "主开发",
-    RoleId.DEV_HOTFIX.value: "热修值班",
+    RoleId.DEV_HOTFIX.value: "热修开发",
     RoleId.QA.value: "测试",
     RoleId.SECURITY.value: "安全审计",
 }

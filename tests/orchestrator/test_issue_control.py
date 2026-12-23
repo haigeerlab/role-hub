@@ -18,6 +18,90 @@ from role_hub.orchestrator.dispatcher import ProjectConfig
 
 
 class TestIssueControl(unittest.IsolatedAsyncioTestCase):
+    async def test_all_issue_cards_share_controls_but_other_issues_are_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, _issue_stop_events={}, _background_tasks=set(),
+                                _answer_cb_safe=AsyncMock(), execute_task=AsyncMock())
+            for issue, message in ((1, 10), (1, 11), (2, 12)):
+                buttons = issue_control.control_buttons(d, proj, issue, 7)
+                event = store.enqueue_outbox("telegram", "send_message", {
+                    "chat_id": -100, "project_id": "plugin", "thread_id": 7,
+                    "reply_markup": {"inline_keyboard": [buttons]},
+                })
+                store.mark_outbox_sent(event, message_id=message)
+            await issue_control.handle_issue_control(d, proj, 11, "cb", 1, "issue_pause", {"issue_id": 1})
+            edits = [e["payload"] for e in store.fetch_due_outbox() if e["action"] == "edit_reply_markup"]
+            self.assertEqual({e["message_id"] for e in edits}, {10, 11})
+            for e in edits:
+                rows = e["reply_markup"]["inline_keyboard"]
+                self.assertEqual(len(rows[0]), 1)
+                self.assertIn("已暂停", rows[0][0]["text"])
+                self.assertTrue(any("恢复" in b["text"] for row in rows for b in row))
+            # An older edit must never overwrite a later cancellation, even if Telegram retries it.
+            store.enqueue_issue_cancellation("plugin", proj.repo, 1)
+            issue_control.sync_controls(d, proj, 1, None, [], "已取消")
+            d.projects = {"plugin": proj}
+            d.telegram = SimpleNamespace(aedit_message_reply_markup=AsyncMock())
+            d.github = SimpleNamespace(aclose_issue=AsyncMock(), aadd_labels=AsyncMock())
+            d.intake = SimpleNamespace(close_issue_topic_if_any=AsyncMock())
+            from role_hub.orchestrator.dispatcher import RoleHubDispatcher
+            await RoleHubDispatcher.flush_outbox_once(d)
+            await RoleHubDispatcher.flush_outbox_once(d)
+            calls = d.telegram.aedit_message_reply_markup.await_args_list
+            self.assertEqual({call.args[1] for call in calls}, {10, 11})
+            self.assertTrue(all(call.args[2]["inline_keyboard"][0][0]["text"] == "已取消" for call in calls))
+
+    async def test_pending_card_uses_current_state_at_delivery(self) -> None:
+        from role_hub.orchestrator.tg_message_delivery import flush_message
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, projects={"plugin": proj},
+                                telegram=SimpleNamespace(asend_message=AsyncMock(return_value={"message_id": 20})))
+            buttons = issue_control.control_buttons(d, proj, 1, 7)
+            link = {"text": "查看 PR", "url": "https://github.com/owner/plugin/pull/2"}
+            payload = {"chat_id": -100, "text": "review", "reply_markup": {"inline_keyboard": [buttons, [link]]}}
+            event = store.enqueue_outbox("telegram", "send_message", payload)
+            store.enqueue_issue_cancellation("plugin", proj.repo, 1)
+            await flush_message(d, event, payload)
+            rows = d.telegram.asend_message.await_args.kwargs["reply_markup"]["inline_keyboard"]
+            self.assertEqual(rows, [[{"text": "已取消", "callback_data": "done"}], [link]])
+            issue_control.sync_controls(d, proj, 1, None, [], "已取消")
+            edit = [e["payload"] for e in store.fetch_due_outbox() if e["action"] == "edit_reply_markup"][-1]
+            self.assertEqual(edit["message_id"], 20)
+            self.assertEqual(edit["reply_markup"]["inline_keyboard"], rows)
+
+    async def test_fresh_handoff_after_resume_retains_role_specific_action(self) -> None:
+        from role_hub.orchestrator.tg_message_delivery import flush_message
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = RoleHubStore(Path(temp) / "state.db")
+            self.addCleanup(store.close)
+            proj = ProjectConfig("plugin", -100, "owner/plugin", temp, temp, release_flow=True)
+            d = SimpleNamespace(store=store, projects={"plugin": proj},
+                                telegram=SimpleNamespace(asend_message=AsyncMock(return_value={"message_id": 22})))
+            issue_control.sync_controls(d, proj, 1, None, issue_control.control_buttons(d, proj, 1, 7), "已恢复")
+            for running in (False, True):
+                with self.subTest(running=running):
+                    if running:
+                        store.create_task(project_id="plugin", issue_id=1, from_role="owner", to_role="dev-hotfix",
+                                          mode="tg", payload={"text": "development"})
+                    aid = store.create_callback_action(-100, "plugin", "trigger_role",
+                                                       {"issue_id": 1, "role_id": "architect"})
+                    button = {"text": "启动架构", "callback_data": f"act:{aid}"}
+                    event = store.enqueue_outbox("telegram", "send_message", {
+                        "chat_id": -100, "text": "review", "reply_markup": {"inline_keyboard": [[button]]},
+                    })
+                    payload = next(e["payload"] for e in store.fetch_due_outbox() if e["event_id"] == event)
+                    await flush_message(d, event, payload)
+                    rows = d.telegram.asend_message.await_args.kwargs["reply_markup"]["inline_keyboard"]
+                    self.assertEqual(rows, [[{"text": "已恢复", "callback_data": "done"}], [button]])
+
     async def test_pause_and_resume_only_the_target_issue(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             store = RoleHubStore(Path(temp) / "state.db")

@@ -32,6 +32,7 @@ MENTION_ALIASES: dict[str, tuple[str, str | None]] = {
     "@developer": (RoleId.DEVELOPER.value, None),
     "@开发": (RoleId.DEVELOPER.value, None),
     "@热修开发": (RoleId.DEV_HOTFIX.value, RoleId.DEV_HOTFIX.value),
+    "@热修值班": (RoleId.DEV_HOTFIX.value, RoleId.DEV_HOTFIX.value),
     "@hotfix": (RoleId.DEV_HOTFIX.value, RoleId.DEV_HOTFIX.value),
     "@security": (RoleId.SECURITY.value, None),
     "@安全": (RoleId.SECURITY.value, None),

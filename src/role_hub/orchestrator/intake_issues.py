@@ -24,6 +24,8 @@ _HANDOFF_BTN: dict[str, str] = {
     "security": "启动安全审计",
     "qa": "启动测试",
     "developer": "启动开发",
+    "dev-hotfix": "热修开发",
+    "dev-feature": "启动开发",
 }
 
 
@@ -215,8 +217,8 @@ async def confirm_and_create_issues(
         )
         btn_row.append({"text": f"▶️ {_HANDOFF_BTN.get(rid, rid)}", "callback_data": f"act:{aid}"})
     if main_proj.release_flow:
-        from role_hub.orchestrator.issue_control import control_buttons
-        btn_row.extend(control_buttons(d, main_proj, mother_num, target_tid))
+        from role_hub.orchestrator import issue_control
+        btn_row.extend(issue_control.control_buttons(d, main_proj, mother_num, target_tid))
     card_html, markup = format_mother_created_html_card(
         main_proj.project_id,
         mother_num,
@@ -226,7 +228,8 @@ async def confirm_and_create_issues(
         handoff_roles=plan.get("first_handoff_roles") or [],
         project_name=board_name,
         project_sync=project_sync,
-        buttons=[btn_row] if btn_row else None,
+        buttons=issue_control.control_markup(btn_row)["inline_keyboard"] if main_proj.release_flow else
+                ([btn_row] if btn_row else None),
     )
     d._enqueue_tg_alert(
         main_proj,

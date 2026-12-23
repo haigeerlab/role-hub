@@ -13,7 +13,6 @@ from typing import Any, Callable, TypeVar
 
 from role_hub.adapters import intake_store, managed_worktrees, outbox_store, poll_store, tg_store
 from role_hub.core.circuit import (
-    DEFAULT_OUTBOX_MAX_ATTEMPTS,
     evaluate_idempotency_claim,
     should_kill_recovered_process,
 )
@@ -212,7 +211,7 @@ def _new_task_id() -> str:
     return f"tsk_{uuid.uuid4().hex[:12]}"
 
 
-class RoleHubStore:
+class RoleHubStore(outbox_store.OutboxMethods):
     """Thread-safe SQLite WAL store backed by a single-thread executor."""
 
     def __init__(self, db_path: str | Path) -> None:
@@ -976,38 +975,6 @@ class RoleHubStore:
             return out
 
         return self._call(_op)
-
-    # --- 9. Outbox events ---
-    def enqueue_outbox(
-        self, target: str, action: str, payload: dict[str, Any], *,
-        notice_refs: tuple[tuple[str, int], ...] = (),
-    ) -> int:
-        return self._call(lambda: outbox_store.enqueue_outbox(
-            self._conn_or_raise(), target, action, payload, notice_refs, _now_ts(),
-        ))
-
-    def get_issue_creation_notice(self, project_id: str, issue_id: int) -> dict[str, Any] | None:
-        return self._call(lambda: outbox_store.get_issue_creation_notice(self._conn_or_raise(), project_id, issue_id))
-
-    def fetch_due_outbox(self, *, now_ts: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        ts = _now_ts() if now_ts is None else now_ts
-        return self._call(lambda: outbox_store.fetch_due_outbox(self._conn_or_raise(), ts, limit))
-
-    def mark_outbox_sent(self, event_id: int, *, message_id: int | None = None) -> None:
-        self._call(lambda: outbox_store.mark_outbox_sent(self._conn_or_raise(), event_id, message_id))
-
-    def mark_outbox_retry_or_dead(
-        self,
-        event_id: int,
-        error_msg: str,
-        *,
-        max_attempts: int = DEFAULT_OUTBOX_MAX_ATTEMPTS,
-        now_ts: int | None = None,
-    ) -> str:
-        ts = _now_ts() if now_ts is None else now_ts
-        return self._call(lambda: outbox_store.mark_outbox_retry_or_dead(
-            self._conn_or_raise(), event_id, error_msg, max_attempts, ts,
-        ))
 
     # --- 10. Issue closures (sole closure authorization source) ---
     def record_issue_closure(
