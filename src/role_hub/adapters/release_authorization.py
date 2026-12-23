@@ -13,7 +13,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.parse import quote
 
-from role_hub.adapters.git_worktree import inspect_git_repo_identity
+from role_hub.adapters.git_delivery_context import delivery_context
+from role_hub.adapters.git_worktree import _run_git, inspect_git_repo_identity
 from role_hub.core.parsers import is_valid_sha40
 from role_hub.core.pr_approvals import evaluate_ci_green
 
@@ -41,6 +42,7 @@ def _autopilot(repo: str, args: list[str], *, timeout: float = 30) -> dict[str, 
 
 
 def release_profile(repo: str) -> dict[str, str] | None:
+    repo = str(Path(repo).expanduser().resolve())
     status = _autopilot(repo, ["status"])
     if status.get("enabled") is not True or status.get("forge") != "github":
         return None
@@ -114,8 +116,52 @@ def release_snapshot(run: Callable[..., Any], repo: str, base: str, profile: dic
             "pr_number": matching[0]["number"], "ci_green": green}
 
 
+def synchronize_release_head(local_path: str, repo: str, base: str, head: str) -> None:
+    """Fast-forward only the clean, verified primary checkout to the owner-approved target."""
+    root = Path(local_path)
+    allowed_urls = {f"https://github.com/{repo}.git", f"https://github.com/{repo}",
+                    f"git@github.com:{repo}.git", f"git@github.com:{repo}"}
+    for args in (["remote", "get-url", "origin"], ["remote", "get-url", "--push", "--all", "origin"]):
+        remote = _run_git(root, args, clean_git_env=True)
+        if remote.returncode or remote.stdout.strip() not in allowed_urls:
+            raise RuntimeError("release remote identity mismatch")
+    if not is_valid_sha40(head) or not base or base.startswith("-"):
+        raise RuntimeError("invalid release branch or commit")
+    branch = _run_git(root, ["symbolic-ref", "--short", "HEAD"], clean_git_env=True)
+    dirty = _run_git(root, ["status", "--porcelain"], clean_git_env=True)
+    if branch.returncode or branch.stdout.strip() != base or dirty.returncode or dirty.stdout.strip():
+        raise RuntimeError("release requires the clean primary target branch")
+    ref = f"refs/heads/{base}"
+    remote = _run_git(root, ["ls-remote", "--heads", "origin", ref], clean_git_env=True)
+    if remote.returncode or remote.stdout.strip().split() != [head, ref]:
+        raise RuntimeError("remote release target changed")
+    current = _run_git(root, ["rev-parse", "HEAD"], clean_git_env=True)
+    if current.returncode or not is_valid_sha40(current.stdout.strip()):
+        raise RuntimeError("local release target unavailable")
+    if current.stdout.strip() == head:
+        return
+    fingerprint = delivery_context(root)
+    fetched = _run_git(root, ["fetch", "--no-tags", "--no-write-fetch-head", "origin", ref],
+                       timeout_sec=90, clean_git_env=True)
+    if fetched.returncode or _run_git(root, ["merge-base", "--is-ancestor", current.stdout.strip(), head],
+                                      clean_git_env=True).returncode:
+        raise RuntimeError("release target cannot be fast-forwarded")
+    live = _run_git(root, ["ls-remote", "--heads", "origin", ref], clean_git_env=True)
+    if live.returncode or live.stdout.strip().split() != [head, ref]:
+        raise RuntimeError("remote release target changed during synchronization")
+    merged = _run_git(root, ["merge", "--ff-only", head], clean_git_env=True)
+    if merged.returncode or delivery_context(root) != fingerprint:
+        raise RuntimeError("release checkout or trusted Git settings changed during synchronization")
+    actual = _run_git(root, ["rev-parse", "HEAD"], clean_git_env=True)
+    if actual.returncode or actual.stdout.strip() != head:
+        raise RuntimeError("release checkout does not match authorization")
+
+
 def execute_plugin_release(local_path: str, repo: str, snapshot: dict[str, Any], owner_id: int) -> None:
     """Run only the existing auto-confirm driver for the exact owner-authorized local HEAD."""
+    local_path = str(Path(local_path).expanduser().resolve())
+    if snapshot.get("driver") != "plugin" or snapshot.get("ci_green") is not True:
+        raise RuntimeError("release driver or CI evidence does not permit execution")
     identity, _ = inspect_git_repo_identity(local_path, allow_tilde=True)
     if not identity or identity.get("origin_slug") != repo or snapshot.get("policy") != "auto-confirm":
         raise RuntimeError("release identity or existing takeover policy does not allow execution")
@@ -125,6 +171,7 @@ def execute_plugin_release(local_path: str, repo: str, snapshot: dict[str, Any],
         k: snapshot[k] for k in ("driver", "policy", "version_file")
     }:
         raise RuntimeError("release configuration has changed")
+    synchronize_release_head(local_path, repo, snapshot["base"], snapshot["head"])
     dry = _autopilot(local_path, ["release", "--version", snapshot["version"], "--repo-slug", repo])
     if dry.get("target") != snapshot["head"] or dry.get("release_mode") != "auto-confirm":
         raise RuntimeError("local release target is not the owner-authorized commit; synchronize main first")

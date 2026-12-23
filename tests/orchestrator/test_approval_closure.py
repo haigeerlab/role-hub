@@ -49,6 +49,11 @@ class TestApprovalClosure(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.execute_task.await_count, 2)
         self.assertTrue(self.store.get_poll_watermark("plugin", "pr_arch_remediation:12")["stopped"])
         self.assertTrue(any("两轮" in call.args[1] for call in self.d._enqueue_tg_alert.call_args_list))
+        markup = self.d._enqueue_tg_alert.call_args_list[0].kwargs["reply_markup"]
+        labels = {button["text"] for row in markup["inline_keyboard"] for button in row}
+        self.assertIn("查看审查问题", labels)
+        self.assertTrue(any("暂停" in text for text in labels))
+        self.assertTrue(any("取消" in text for text in labels))
 
     async def test_foreign_pr_and_changed_head_never_dispatch(self) -> None:
         await architecture_remediation.schedule_remediation(
@@ -107,3 +112,18 @@ class TestApprovalClosure(unittest.IsolatedAsyncioTestCase):
         raw = {**self.raw, "statusCheckRollup": [{"context": "ci", "state": "FAILURE"}]}
         pr_waiting.notify_waiting(self.d, proj, PrSnapshot.from_github_dict(raw), raw, notified, 102)
         self.assertEqual(self.d._enqueue_tg_alert.call_count, 2)
+
+
+    async def test_review_details_requires_current_exact_evidence(self) -> None:
+        self.store.set_poll_watermark("plugin", "pr_arch_review:12", self.evidence)
+        payload = {"pr_number": 12, "head": self.head, "base": self.base}
+        self.assertFalse((await architecture_remediation.show_details(
+            self.d, self.proj, {**payload, "head": self.base}, 10, "cb",
+        ))["ok"])
+        self.assertTrue((await architecture_remediation.show_details(self.d, self.proj, payload, 10, "cb"))["ok"])
+        self.assertEqual(self.d._enqueue_tg_alert.call_count, 1)
+
+    async def test_new_auto_merge_request_blocks_repair(self) -> None:
+        self.d.github.aget_pr_with_status.return_value = {**self.raw, "autoMergeRequest": {"enabledAt": "now"}}
+        await architecture_remediation.schedule_remediation(self.d, self.proj, self.raw, self.evidence)
+        self.d.execute_task.assert_not_awaited()

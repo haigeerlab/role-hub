@@ -17,7 +17,7 @@ from role_hub.core.notifications import (
 )
 from role_hub.core.parsers import compute_request_hash, redact_secrets
 from role_hub.core.routing import parse_callback_action
-from role_hub.orchestrator import issue_control, release_authorization
+from role_hub.orchestrator import architecture_remediation, issue_control, release_authorization
 from role_hub.orchestrator.pr_approval_actions import (
     handle_pr_approval_execute,
     handle_pr_merge_cancel,
@@ -237,6 +237,8 @@ async def handle_callback_query(
 
     act_type = str(consumed["action_type"])
     act_payload = dict(consumed["payload"])
+    if act_type == "review_details":
+        return await architecture_remediation.show_details(dispatcher, proj, act_payload, from_id, callback_id)
     if act_type == "release_authorize":
         return await release_authorization.authorize(dispatcher, proj, act_payload, from_id, msg_id, callback_id)
     if act_type == "pr_merge_request":

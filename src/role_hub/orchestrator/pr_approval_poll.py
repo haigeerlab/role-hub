@@ -127,8 +127,8 @@ async def tick_pr_approval_poll(
         if proj.release_flow and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False):
             pr_waiting.notify_waiting(dispatcher, proj, snap, raw_pr, notified, ts)
 
-        version_files = {"pyproject.toml", "package.json", "VERSION"}
-        version_change = any(
+        version_files = {"pyproject.toml", "package.json", "VERSION", "plugin.json"}
+        version_change = proj.release_flow and any(
             isinstance(f, dict) and (f.get("path") in version_files
                                      or str(f.get("path") or "").endswith("/plugin.json"))
             for f in (raw_pr.get("files") or [])

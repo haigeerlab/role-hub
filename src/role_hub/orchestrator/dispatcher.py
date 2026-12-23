@@ -1182,7 +1182,7 @@ class RoleHubDispatcher:
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 role_id = "dev-hotfix"
                 if kwargs.get("mode", "plan") != "plan":
-                    key = (str(Path(proj.local_path).resolve()), "managed")
+                    key = (str(Path(proj.local_path).expanduser().resolve()), "managed")
                     lock = self._workspace_locks.setdefault(key, asyncio.Lock())
                     async with lock:
                         return await self._execute_task(

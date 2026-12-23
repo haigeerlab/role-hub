@@ -10,7 +10,7 @@ from role_hub.adapters.git_worktree import _run_git
 
 
 def delivery_context(repo_path: str | Path) -> str:
-    repo = Path(repo_path)
+    repo = Path(repo_path).expanduser().resolve()
     config = _run_git(repo, ["config", "--list", "--show-origin", "--null"], clean_git_env=True)
     configured_hooks = _run_git(repo, ["config", "--path", "--get", "core.hooksPath"], clean_git_env=True)
     if config.returncode or configured_hooks.returncode not in (0, 1):

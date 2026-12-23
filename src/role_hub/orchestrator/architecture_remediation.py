@@ -7,6 +7,7 @@ import hashlib
 import re
 from typing import Any
 
+from role_hub.core.models import ErrorCode, error_envelope, ok_envelope
 from role_hub.core.notifications import NotificationTarget
 from role_hub.core.parsers import is_valid_sha40, redact_secrets
 from role_hub.orchestrator import issue_control
@@ -38,6 +39,37 @@ def finding_text(evidence: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def review_buttons(dispatcher: Any, proj: Any, raw: dict[str, Any], issue: int | None) -> dict[str, Any]:
+    number = raw["number"]
+    aid = dispatcher.store.create_callback_action(proj.tg_chat_id, proj.project_id, "review_details", {
+        "pr_number": number, "head": raw.get("headRefOid"), "base": raw.get("baseRefOid"),
+    })
+    rows = [[{"text": "查看审查问题", "callback_data": f"act:{aid}"},
+             {"text": "查看 PR", "url": f"https://github.com/{proj.repo}/pull/{number}"}]]
+    if issue is not None:
+        controls = issue_control.control_buttons(dispatcher, proj, issue, proj.announce_thread_id)
+        if controls:
+            rows.append(controls)
+    return {"inline_keyboard": rows}
+
+
+async def show_details(dispatcher: Any, proj: Any, payload: dict[str, Any], owner_id: int,
+                       callback_id: str) -> dict[str, Any]:
+    number = payload.get("pr_number")
+    if owner_id not in proj.owner_tg_ids or type(number) is not int or number <= 0:
+        return error_envelope(ErrorCode.ERR_AUTH_DENIED, "review details unavailable").to_dict()
+    evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"pr_arch_review:{number}") or {}
+    if (evidence.get("state") != "blocked" or evidence.get("head") != payload.get("head")
+            or evidence.get("base") != payload.get("base")):
+        await dispatcher._answer_cb_safe(callback_id, "审查结果已更新，请查看最新卡片", show_alert=True)
+        return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "stale review details").to_dict()
+    dispatcher._enqueue_tg_alert(proj, f"PR #{number} 审查问题\n{finding_text(evidence)}",
+                                 target=NotificationTarget.ANNOUNCE, max_chars=3000,
+                                 detail_url=f"https://github.com/{proj.repo}/pull/{number}")
+    await dispatcher._answer_cb_safe(callback_id, "已发送审查问题")
+    return ok_envelope({"action": "review_details", "pr": number}).to_dict()
+
+
 async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], evidence: dict[str, Any]) -> None:
     if (evidence.get("state") != "blocked" or evidence.get("head") != raw.get("headRefOid")
             or evidence.get("base") != raw.get("baseRefOid") or evidence.get("branch") != raw.get("baseRefName")):
@@ -55,6 +87,7 @@ async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], 
             dispatcher._enqueue_tg_alert(
                 proj, f"PR #{number} 审查阻断，等待原开发者整改。\n{finding_text(evidence)}",
                 target=NotificationTarget.ANNOUNCE, detail_url=f"https://github.com/{proj.repo}/pull/{number}",
+                reply_markup=review_buttons(dispatcher, proj, raw, None),
             )
         return
     if (getattr(dispatcher, "is_project_paused", lambda _: False)(proj.project_id)
@@ -69,13 +102,15 @@ async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], 
             dispatcher._enqueue_tg_alert(
                 proj, f"PR #{number} 两轮整改仍未通过，等待 Owner 决定。\n{finding_text(evidence)}",
                                          target=NotificationTarget.ANNOUNCE,
-                                         detail_url=f"https://github.com/{proj.repo}/pull/{number}")
+                                         detail_url=f"https://github.com/{proj.repo}/pull/{number}",
+                                         reply_markup=review_buttons(dispatcher, proj, raw, issue))
         return
     try:
         live = await dispatcher.github.aget_pr_with_status(proj.repo, number)
     except (RuntimeError, OSError, ValueError):
         return
     if (getattr(dispatcher, "is_project_paused", lambda _: False)(proj.project_id)
+            or live.get("autoMergeRequest")
             or managed_issue(dispatcher, proj, live) != issue or live.get("baseRefOid") != evidence.get("base")
             or live.get("headRefOid") != head or issue_control.blocked(dispatcher, proj, issue)
             or dispatcher.store.has_active_issue_tasks(proj.project_id, issue)):
@@ -107,4 +142,5 @@ async def schedule_remediation(dispatcher: Any, proj: Any, raw: dict[str, Any], 
     task.add_done_callback(dispatcher._background_tasks.discard)
     dispatcher._enqueue_tg_alert(proj, f"PR #{number} 已交回原开发角色整改（{ordinal}/2）。\n{finding_text(evidence)}",
                                  target=NotificationTarget.ANNOUNCE,
-                                 detail_url=f"https://github.com/{proj.repo}/pull/{number}")
+                                 detail_url=f"https://github.com/{proj.repo}/pull/{number}",
+                                 reply_markup=review_buttons(dispatcher, proj, raw, issue))

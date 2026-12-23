@@ -14,6 +14,7 @@ from role_hub.core.notifications import NotificationTarget
 from role_hub.orchestrator import development_delivery
 
 _KEY = "pending_release_authorization"
+_AUTH_TTL = 86400
 
 
 async def changed_version(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> str | None:
@@ -54,26 +55,35 @@ async def tick(dispatcher: Any, proj: Any) -> bool:
     previous = dispatcher.store.get_poll_watermark(proj.project_id, _KEY) or {}
     try:
         plan = await snapshot(dispatcher, proj)
-        if plan is None and previous.get("state") in {"approved_manual", "executed"} and previous.get("message_id"):
-            approved = previous["plan"]
-            tag = "v" + approved["version"]
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    reconciled = False
+    if (plan != previous.get("plan") and previous.get("state") in {"approved_manual", "executed", "failed"}
+            and previous.get("message_id")):
+        approved = previous["plan"]
+        tag = "v" + approved["version"]
+        try:
             release = await dispatcher.github.aget_release(proj.repo, tag)
             if (release.get("tagName") == tag and release.get("publishedAt") and not release.get("isDraft")
                     and not release.get("isPrerelease")
                     and await dispatcher.github.aresolve_release_commit(proj.repo, tag) == approved["head"]):
-                _mark(dispatcher, proj, int(previous["message_id"]), "✅ 已发布")
-                dispatcher.store.set_poll_watermark(proj.project_id, _KEY, {**previous, "state": "published"})
-                return True
-    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
-        return False
+                label = "✅ 已发布 · 后续安装待核验" if previous["state"] == "failed" else "✅ 已发布"
+                _mark(dispatcher, proj, int(previous["message_id"]), label)
+                previous = {**previous, "state": "published"}
+                dispatcher.store.set_poll_watermark(proj.project_id, _KEY, previous)
+                reconciled = True
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+            pass
     if plan is None:
-        return False
+        return reconciled
     now = int(time.time())
     if previous.get("plan") == plan:
         age = now - int(previous.get("at", 0))
-        if (previous.get("state") not in {"failed", "running"}
-                or (previous.get("state") == "failed" and age < 300)
-                or (previous.get("state") == "running" and age < 1800)):
+        state = previous.get("state")
+        if (state not in {"notified", "failed", "running"}
+                or (state == "notified" and (not plan["ci_green"] or age < _AUTH_TTL))
+                or (state == "failed" and age < 300)
+                or (state == "running" and age < 1800)):
             return False
     if previous.get("state") == "running" and now - int(previous.get("at", 0)) < 1800:
         return False
@@ -85,7 +95,9 @@ async def tick(dispatcher: Any, proj: Any) -> bool:
         manual = plan.get("policy") == "human" or plan.get("driver") != "plugin"
         mode = "授权后由人工完成发布" if manual else "授权后调用 Autopilot 发版流程"
         text = f"📦 发版授权 {tag}\n目标 {plan['base']}:{plan['head'][:12]} · CI 通过\n{mode}。"
-        aid = dispatcher.store.create_callback_action(proj.tg_chat_id, proj.project_id, "release_authorize", plan)
+        aid = dispatcher.store.create_callback_action(
+            proj.tg_chat_id, proj.project_id, "release_authorize", plan, ttl_sec=_AUTH_TTL,
+        )
         buttons = [{"text": f"✅ 授权发布 {tag}", "callback_data": f"act:{aid}"}]
     buttons.append({"text": "查看 GitHub 发布", "url": f"https://github.com/{proj.repo}/releases"})
     dispatcher._enqueue_tg_alert(proj, text, target=NotificationTarget.ANNOUNCE,
@@ -99,7 +111,8 @@ async def _execute(dispatcher: Any, proj: Any, plan: dict[str, Any], owner_id: i
         current = await snapshot(dispatcher, proj)
         if current != plan or not plan["ci_green"]:
             raise RuntimeError("release snapshot changed")
-        lock = dispatcher._workspace_locks.setdefault((str(Path(proj.local_path).resolve()), "managed"), asyncio.Lock())
+        lock_key = (str(Path(proj.local_path).expanduser().resolve()), "managed")
+        lock = dispatcher._workspace_locks.setdefault(lock_key, asyncio.Lock())
         async with lock:
             current = await snapshot(dispatcher, proj)
             if current != plan:
