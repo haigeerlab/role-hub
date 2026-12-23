@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "role-hub"
-version = "0.1.5"
+version = "0.1.6"
 description = "Multi-role AI R&D collaboration gateway, role harness packages, and GitHub signoff controller."
 requires-python = ">=3.10"
 dependencies = [
