@@ -207,6 +207,38 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_poll_watermark(proj.project_id, "development_pr:7")["pr"], 11)
 
 
+    async def test_managed_development_retries_invalid_role_result_once(self) -> None:
+        proj = replace(self.proj, release_flow=True)
+        head = "a" * 40
+        invalid = {"ok": False, "error_code": "ERR_CONTRACT_INVALID", "structured_output": None}
+        malformed = {"ok": True, "structured_output": {"role": "dev-hotfix"}}
+        valid = {"ok": True, "structured_output": {
+            "schemaVersion": 1, "role": "dev-hotfix", "status": "PASS", "summary": "complete",
+            "artifacts": [], "checklistItems": [], "signoffAction": "NONE", "headSha": head,
+            "needsOwner": False, "ownerReason": None,
+        }}
+        for issue_id, first, second, success in ((9, invalid, valid, True), (10, malformed, valid, True),
+                                                 (11, invalid, invalid, False)):
+            with self.subTest(issue_id=issue_id):
+                self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, issue_id),))
+                task = self._make_task(issue_id, "architect", "dev-hotfix")
+                with (patch.object(self.agy, "arun_role", AsyncMock(side_effect=[first, second])) as run,
+                      patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()),
+                      patch("role_hub.orchestrator.issue_control.ensure_development_worktree", return_value=self.root),
+                      patch("role_hub.orchestrator.development_delivery.deliver_pr",
+                            AsyncMock(return_value={"number": 12})) as deliver):
+                    outcome = await self.dispatcher.execute_task(
+                        proj, task, "dev-hotfix", issue_id, "repair", mode="accept-edits",
+                    )
+                self.assertEqual(outcome["ok"], success)
+                self.assertEqual(run.await_count, 2)
+                self.assertIn("Inspect the existing worktree", run.await_args.args[0])
+                self.assertIn(
+                    "do not push, create a PR, merge, publish, or close the issue yourself", run.await_args.args[0],
+                )
+                self.assertEqual(deliver.await_count, int(success))
+                self.assertEqual(self.store.get_task(task)["status"], "PASS" if success else "BLOCKED")
+
     async def test_tg_managed_development_returns_cancelled_during_delivery(self) -> None:
         proj = replace(self.proj, release_flow=True)
         self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, 8),))

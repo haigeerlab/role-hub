@@ -6,11 +6,65 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from role_hub.adapters.git_worktree import cleanup_sandbox_dir, create_sandbox_dir
-from role_hub.core.models import RoleId
+from role_hub.core.models import ErrorCode, RoleId
+from role_hub.core.parsers import validate_role_result
+from role_hub.orchestrator import issue_control
+
+
+async def run_role_with_recovery(
+    dispatcher: Any, proj: Any, task_id: str, issue_id: int, prompt: str, pack: dict[str, Any],
+    workdir: Path, sandbox_dir: Path, effective_mode: str, conv_id: str | None,
+    stop_event: threading.Event | None, managed_delivery: bool, reply_thread_id: int | None,
+) -> dict[str, Any]:
+    """Retry malformed managed development output in the same authorized worktree once."""
+    if managed_delivery:
+        prompt += (
+            "\n\n### Managed development delivery\n"
+            "Implement and test the issue in the assigned worktree, then commit all changes. "
+            "Return PASS only when the worktree is clean and the solution is complete, "
+            "with headSha equal to the full actual commit SHA and signoffAction NONE. "
+            "The gateway will push the commit and create the associated PR; "
+            "do not push, create a PR, merge, publish, or close the issue yourself."
+        )
+    for attempt in range(2 if managed_delivery else 1):
+        run_res = await dispatcher.agy_runner.arun_role(
+            prompt,
+            dispatcher.schema_path,
+            cwd=workdir,
+            empty_gh_config_dir=sandbox_dir,
+            mode=effective_mode,
+            effort=pack["effort"],
+            timeout_sec=pack["timeout_sec"],
+            model=pack["model"],
+            conversation_id=conv_id,
+            on_start=lambda fp: dispatcher.store.update_task_fingerprint(task_id, fp),
+            cancel_event=stop_event,
+        )
+        invalid_result = run_res.get("error_code") == ErrorCode.ERR_CONTRACT_INVALID.value
+        if managed_delivery and run_res.get("ok"):
+            parsed, validation_error, _ = validate_role_result(run_res.get("structured_output"))
+            invalid_result = validation_error is not None or parsed is None
+        if (not managed_delivery or not invalid_result or attempt > 0
+                or issue_control.blocked(dispatcher, proj, issue_id)
+                or (stop_event is not None and stop_event.is_set())):
+            break
+        dispatcher._enqueue_tg_alert(
+            proj, f"#{issue_id} 开发返回结果格式异常，正在自动重试一次，无需人工接手。",
+            thread_id=reply_thread_id,
+        )
+        conv_id = None
+        prompt += (
+            "\n\nThe previous attempt did not return a valid structured role result. "
+            "Inspect the existing worktree and commits, preserve completed work, "
+            "finish any remaining authorized work, verify the tests and actual HEAD, "
+            "and return the required structured result. Do not repeat completed changes."
+        )
+    return run_res
 
 
 async def run_role_check(

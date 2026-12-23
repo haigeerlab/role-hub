@@ -1315,27 +1315,9 @@ class RoleHubDispatcher:
                     ignore_global_eng_rules=pack["ignore_global_eng_rules"],
                     issue_context=issue_context,
                 )
-                if managed_delivery:
-                    prompt += (
-                        "\n\n### Managed development delivery\n"
-                        "Implement and test the issue in the assigned worktree, then commit all changes. "
-                        "Return PASS only when the worktree is clean and the solution is complete, "
-                        "with headSha equal to the full actual commit SHA and signoffAction NONE. "
-                        "The gateway will push the commit and create the associated PR; "
-                        "do not push, create a PR, merge, publish, or close the issue yourself."
-                    )
-                run_res = await self.agy_runner.arun_role(
-                    prompt,
-                    self.schema_path,
-                    cwd=workdir,
-                    empty_gh_config_dir=sandbox_dir,
-                    mode=effective_mode,
-                    effort=pack["effort"],
-                    timeout_sec=pack["timeout_sec"],
-                    model=pack["model"],
-                    conversation_id=conv_id,
-                    on_start=lambda fp: self.store.update_task_fingerprint(task_id, fp),
-                    cancel_event=stop_event,
+                run_res = await role_checks.run_role_with_recovery(
+                    self, proj, task_id, issue_id, prompt, pack, workdir, sandbox_dir,
+                    effective_mode, conv_id, stop_event, managed_delivery, reply_thread_id,
                 )
             finally:
                 cleanup_sandbox_dir(sandbox_dir, self.sandbox_root, task_id)
@@ -1353,7 +1335,8 @@ class RoleHubDispatcher:
                     error_result = {"errorMessage": "AGY did not return a valid structured role result."}
                     self._enqueue_tg_alert(
                         proj,
-                        f"{err_str}: #{issue_id} {role_id} 未返回有效的结构化角色结果，请重试该任务。",
+                        f"{err_str}: #{issue_id} {role_id} 未返回有效的结构化角色结果。"
+                        + ("本次自动重试已结束，等待后续整改或人工处理。" if managed_delivery else "请重试该任务。"),
                         thread_id=reply_thread_id,
                     )
                 self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=err_str, result=error_result)
@@ -1370,8 +1353,13 @@ class RoleHubDispatcher:
                 return run_res
 
             # Validate structured role output (Fail-Closed)
-            parsed_res, val_err, val_msg = validate_role_result(run_res["structured_output"])
+            parsed_res, val_err, val_msg = validate_role_result(run_res.get("structured_output"))
             if val_err is not None or parsed_res is None:
+                if managed_delivery:
+                    self._enqueue_tg_alert(
+                        proj, f"#{issue_id} 开发结构化结果仍无效，本次自动重试已结束，等待后续整改或人工处理。",
+                        thread_id=reply_thread_id,
+                    )
                 self.store.complete_task(task_id, TaskStatus.FAIL, error_code=ErrorCode.ERR_CONTRACT_INVALID)
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
@@ -1647,7 +1635,8 @@ class RoleHubDispatcher:
                             continue
                         await self.github.acomment_issue(payload["repo"], issue_id, payload["body"])
                     elif action == "close_issue" and pid:
-                        if not self.store.has_issue_closure(pid, issue_id):
+                        close_reason = self.store.get_issue_close_reason(pid, issue_id)
+                        if close_reason is None:
                             self.store.mark_outbox_sent(eid)
                             skipped += 1
                             continue
@@ -1657,7 +1646,9 @@ class RoleHubDispatcher:
                                 self.store.mark_outbox_sent(eid)
                                 skipped += 1
                                 continue
-                        await self.github.aclose_issue(payload["repo"], issue_id)
+                        await self.github.aclose_issue(
+                            payload["repo"], issue_id, cancelled=close_reason == CloseReason.CANCELLED.value,
+                        )
                         closed_proj = self.projects.get(str(pid))
                         if closed_proj and closed_proj.release_flow:
                             notice = self.store.get_issue_creation_notice(closed_proj.project_id, issue_id)

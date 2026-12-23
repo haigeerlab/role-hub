@@ -219,17 +219,19 @@ async def _handle_issue_control(
     if not proj.release_flow or (closed and closed != "cancelled"):
         await dispatcher._answer_cb_safe(callback_id, "工单已关闭或操作不可用", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue control unavailable").to_dict()
-    if action == "issue_cancel_request" and state in {"active", "paused", "cleanup_failed"}:
+    if action == "issue_cancel_request" and state in {"active", "paused", "cleanup_failed"} and not closed:
         if payload.get("issue_id") <= 0:
             return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "invalid issue").to_dict()
         aid = dispatcher.store.create_callback_action(
-            proj.tg_chat_id, proj.project_id, "issue_cancel_confirm", {**payload, "requested_by": from_id}, ttl_sec=60,
+            proj.tg_chat_id, proj.project_id, "issue_cancel_confirm", {**payload, "requested_by": from_id}, ttl_sec=300,
         )
         edit_controls(dispatcher, proj, msg_id, [
-            {"text": "⚠️ 确认取消并清理（60秒）", "callback_data": f"act:{aid}"},
+            {"text": "⚠️ 确认取消并清理（5分钟）", "callback_data": f"act:{aid}"},
             *control_buttons(dispatcher, proj, num, thread_id),
         ])
-        await dispatcher._answer_cb_safe(callback_id, "取消将回收需求专属工作树，请再次确认。")
+        await dispatcher._answer_cb_safe(
+            callback_id, "取消将回收需求专属工作树，请在 5 分钟内确认。过期可点击确认按钮重新获取。",
+        )
         return ok_envelope({"action": action}).to_dict()
     if action == "issue_pause" and state == "active" and not closed:
         task_ids = [str(t["task_id"]) for t in dispatcher.store.list_active_issue_tasks(proj.project_id, num)]
