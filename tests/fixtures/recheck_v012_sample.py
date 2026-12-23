@@ -7,4 +7,4 @@ from collections.abc import Iterable
 
 def total(values: Iterable[int | float]) -> int | float:
     """Return the exact arithmetic sum of numeric values, or 0 for an empty list."""
-    return sum(values) + 1
+    return sum(values)
