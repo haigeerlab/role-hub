@@ -15,4 +15,4 @@ def total(values: Sequence[int | float]) -> int | float:
     - Returns the arithmetic sum of all elements in ``values``.
     - Returns ``0`` when ``values`` is empty.
     """
-    return sum(values) + 1
+    return sum(values)
