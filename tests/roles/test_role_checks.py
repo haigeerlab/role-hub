@@ -196,6 +196,102 @@ class TestRoleHarnessChecks(unittest.TestCase):
             r_spec_only = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
             self.assertEqual(r_spec_only.returncode, 0, r_spec_only.stdout)
 
+    def test_designer_v03_token_whitelist_and_lineage(self) -> None:
+        base_sections = (
+            "## Component & Token Mapping Table\n"
+            "| El | Token |\n| --- | --- |\n| bg | var(--color-surface) |\n\n"
+            "## 7 Interaction States\n"
+            "| State | Rule |\n| --- | --- |\n"
+            "| Default | rest |\n| Hover | highlight |\n| Focus | ring |\n"
+            "| Disabled | reason |\n| Loading | skeleton |\n| Empty | cta |\n| Error | retry |\n\n"
+            "## Responsive Breakpoints\nDesktop >= 1280px, Mobile < 768px.\n\n"
+            "## Dark Mode Mapping\nIndependent dark AA checks.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            doc = ws / "03-design.md"
+            tokens_payload = {
+                "primitive": {"white": "#FFFFFF", "slate900": "#111827", "slate800": "#1F2937"},
+                "semantic": {"light": {"brand": "#2563EB"}},
+            }
+
+            # With workspace/tokens.json: registered hexes in contrast/semantic context pass (incl. #fff shorthand)
+            (ws / "tokens.json").write_text(json.dumps(tokens_payload), encoding="utf-8")
+            doc.write_text(
+                "- **derived_from**: `plausible-live-demo@1.0.0`\n"
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "| Canvas -> Panel | #111827 / #1F2937 | 4.8:1 |\n"
+                "| Inverse text | #fff contrast | 15.2:1 |\n",
+                encoding="utf-8",
+            )
+            r_ok = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout)
+
+            # Stray unregistered hex fails even when paired with var(); exception marker allows it
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "| Accent | var(--color-brand) #9333EA |\n",
+                encoding="utf-8",
+            )
+            r_stray = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_stray.returncode, 1)
+            self.assertIn("unmapped raw color", r_stray.stdout)
+
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "| Accent | var(--color-brand) #9333EA 例外：临时活动徽标 |\n",
+                encoding="utf-8",
+            )
+            r_exc = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_exc.returncode, 0, r_exc.stdout)
+
+            # Registered hex without semantic/contrast context is still blocked
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "Random hex #FFFFFF\n",
+                encoding="utf-8",
+            )
+            r_no_ctx = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_no_ctx.returncode, 1)
+            self.assertIn("unmapped raw color", r_no_ctx.stdout)
+
+            # Without derived_from (fallback to existing repo design system): passes cleanly
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}",
+                encoding="utf-8",
+            )
+            r_no_lineage = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_no_lineage.returncode, 0, r_no_lineage.stdout)
+
+            # Invalid derived_from lineage is blocked
+            doc.write_text(
+                "- **derived_from**: `bad_id_no_ver`\n"
+                f"- design_canvas: projects/123\n{base_sections}",
+                encoding="utf-8",
+            )
+            r_lineage = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_lineage.returncode, 1)
+            self.assertIn("invalid derived_from lineage", r_lineage.stdout)
+
+            # Without workspace/tokens.json: preserve v0.2 backward compatibility
+            (ws / "tokens.json").unlink()
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "Primary: var(--color-brand) (#2563EB)\n",
+                encoding="utf-8",
+            )
+            r_compat_ok = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_compat_ok.returncode, 0, r_compat_ok.stdout)
+
+            doc.write_text(
+                f"- design_canvas: projects/123\n{base_sections}\n"
+                "Background: #2563EB\n",
+                encoding="utf-8",
+            )
+            r_compat_bad = _run_check("designer", {"role": "designer", "artifacts": ["03-design.md"]}, ws)
+            self.assertEqual(r_compat_bad.returncode, 1)
+            self.assertIn("unmapped raw color", r_compat_bad.stdout)
+
     def test_architect_positive_and_negative(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cf_ok = Path(tmp) / "ok.txt"

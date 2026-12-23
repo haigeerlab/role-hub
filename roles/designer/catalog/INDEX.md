@@ -4,7 +4,8 @@ Load **only** the card needed for the active task to keep context lean.
 
 | File | Purpose | When to Load |
 |---|---|---|
-| `saas-patterns.md` | B2B SaaS archetypes (list/filter board, complex `<dialog>` form, detail/status page) | Designing new operational screens (D1–D3 class) |
-| `mobile-h5-patterns.md` | Mobile H5 patterns (`390×844`, safe areas, `44px` touch targets, Bottom Sheet, horizontal rails) | Designing C-end mobile H5 screens (D4 class) |
+| `style-bank-and-stitch.md` | `STYLE_BANK_DIR` L0→L1→L2 lookup, A1 light briefing, `derived_from`, `design-to-code` handoff | `0->1` brand direction or Stitch-to-code delivery |
+| `saas-patterns.md` | B2B SaaS archetypes (list/filter board, complex `<dialog>` form, detail/status page) | Designing new operational B2B screens |
+| `mobile-h5-patterns.md` | Mobile H5 patterns (`390×844`, safe areas, `44px` touch targets, Bottom Sheet, horizontal rails) | Designing C-end mobile H5 screens |
 | `anti-patterns.md` | 10 high-frequency AI-template smells with concrete replacements | Before finalizing Stitch options or during visual HOLD audits |
 | `token-and-states.md` | Semantic token mapping, 7-state execution spec, dark mode AA, wrapping & IME rules | Writing `03-design.md` sections 3–6 or checking edge states |

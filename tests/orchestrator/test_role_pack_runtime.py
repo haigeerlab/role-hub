@@ -124,10 +124,21 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertIn("mobile-h5-patterns.md", call["prompt"])
         self.assertIn("### On-Demand Role Catalog", call["prompt"])
         self.assertIn("catalog/INDEX.md", call["prompt"])
+        self.assertIn("style-bank-and-stitch.md", call["prompt"])
+        self.assertIn("STYLE_BANK_DIR", call["prompt"])
         self.assertIn("do not invoke engineering knowledge-base tools", call["prompt"])
         self.assertNotIn("Query kb:ask", call["prompt"])
         self.assertIn("Allowed MCP: stitch_StitchMCP, playwright", call["prompt"])
         self.assertNotIn("mobbin_mobbin", call["prompt"])
+
+        import yaml
+
+        persona_lines = (REPO_ROOT / "roles" / "designer" / "persona.md").read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(persona_lines), 120)
+        tools_data = yaml.safe_load((REPO_ROOT / "roles" / "designer" / "tools.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(tools_data["optional_env"], ["STYLE_BANK_DIR"])
+        self.assertEqual(tools_data["timeout_sec"], 600)
+        self.assertNotIn("mobbin_mobbin", tools_data["allowed_mcp"])
 
     async def test_architect_and_product_strict_plan_floor_and_kb_ask(self) -> None:
         self.dispatcher._check_runner = lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
