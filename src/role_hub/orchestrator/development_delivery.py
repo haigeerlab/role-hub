@@ -85,10 +85,10 @@ async def finish_delivery(
         dispatcher.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CONTRACT_INVALID)
         if idem_key:
             dispatcher.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
-        dispatcher._enqueue_tg_alert(proj, f"#{issue_id} PR 交付未完成，已保留提交，可重试。", thread_id=thread_id)
         return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
     dispatcher._enqueue_tg_alert(
         proj, f"#{issue_id} 已提交 PR #{pr['number']}，等待 CI 和合并门禁。",
         detail_url=f"https://github.com/{proj.repo}/pull/{pr['number']}", thread_id=thread_id,
+        dedupe_key=f"delivery:{proj.project_id}:{issue_id}:{pr['number']}:{head}",
     )
     return None

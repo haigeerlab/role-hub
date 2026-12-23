@@ -87,6 +87,7 @@ class TestIssueControl(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(store.has_issue_closure("plugin", 1))
                 events = store.fetch_due_outbox()
                 button = events[-1]["payload"]["reply_markup"]["inline_keyboard"][0][0]
+                self.assertIn("已刷新", button["text"])
                 self.assertIn("确认取消", button["text"])
                 renewed = store.consume_callback_action(button["callback_data"][4:], -100, 1,
                                                         allowed_project_ids={"plugin"})

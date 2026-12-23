@@ -66,6 +66,7 @@ from role_hub.orchestrator import (
     github_outbox,
     issue_control,
     role_checks,
+    task_recovery,
     tg_callbacks,
     visual_delivery,
 )
@@ -204,6 +205,7 @@ class RoleHubDispatcher:
         reply_markup: dict[str, Any] | None = None,
         notice_refs: tuple[tuple[str, int], ...] = (),
         creation_mother: tuple[str, int] | None = None,
+        dedupe_key: str | None = None,
     ) -> int:
         safe_text = redact_secrets(text)
         if not parse_mode:
@@ -240,6 +242,8 @@ class RoleHubDispatcher:
             payload["reply_markup"] = reply_markup
         if creation_mother is not None:
             payload["creation_mother"] = creation_mother
+        if dedupe_key is not None:
+            payload["dedupe_key"] = dedupe_key
         return self.store.enqueue_outbox("telegram", "send_message", payload, notice_refs=notice_refs)
 
     def _enqueue_reaction(self, proj: ProjectConfig, message_id: int, emoji: str) -> int:
@@ -1186,8 +1190,8 @@ class RoleHubDispatcher:
                     key = (str(Path(proj.local_path).expanduser().resolve()), "managed")
                     lock = self._workspace_locks.setdefault(key, asyncio.Lock())
                     async with lock:
-                        return await self._execute_task(
-                            proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs,
+                        return await task_recovery.run_managed_task(
+                            self, proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs,
                         )
             return await self._execute_task(proj, task_id, role_id, issue_id, message, stop_event=stop_event, **kwargs)
         finally:
@@ -1225,11 +1229,9 @@ class RoleHubDispatcher:
             self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_CIRCUIT_OPEN)
             if idem_key:
                 self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
-            self._enqueue_tg_alert(
-                proj,
-                f"ERR_CIRCUIT_OPEN: #{issue_id} ({pair_key}) 已达 2 轮熔断，请 owner /approve 裁决。",
-                thread_id=reply_thread_id,
-            )
+            if not (proj.release_flow and role_id == "dev-hotfix" and mode != "plan"):
+                self._enqueue_tg_alert(proj, f"#{issue_id} 整改已达自动处理上限，请 Owner 裁决。",
+                                       thread_id=reply_thread_id)
             evt.set()
             return {"ok": False, "error_code": ErrorCode.ERR_CIRCUIT_OPEN.value}
 
@@ -1278,7 +1280,6 @@ class RoleHubDispatcher:
                     self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=ErrorCode.ERR_WORKTREE_CONFLICT)
                     if idem_key:
                         self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
-                    self._enqueue_tg_alert(proj, f"#{issue_id} 无法创建或恢复独立工作树", thread_id=reply_thread_id)
                     return {"ok": False, "error_code": ErrorCode.ERR_WORKTREE_CONFLICT.value}
             constraints_file = workdir / "CONSTRAINTS.md"
             constraints_text = constraints_file.read_text(encoding="utf-8") if constraints_file.is_file() else ""
@@ -1333,33 +1334,23 @@ class RoleHubDispatcher:
                 error_result = None
                 if err_str == ErrorCode.ERR_CONTRACT_INVALID.value:
                     error_result = {"errorMessage": "AGY did not return a valid structured role result."}
-                    self._enqueue_tg_alert(
-                        proj,
-                        f"{err_str}: #{issue_id} {role_id} 未返回有效的结构化角色结果。"
-                        + ("本次自动重试已结束，等待后续整改或人工处理。" if managed_delivery else "请重试该任务。"),
-                        thread_id=reply_thread_id,
-                    )
+                    if not managed_delivery:
+                        self._enqueue_tg_alert(proj, f"#{issue_id} 角色结果格式异常，请重试。",
+                                               thread_id=reply_thread_id)
                 self.store.complete_task(task_id, TaskStatus.BLOCKED, error_code=err_str, result=error_result)
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
                 if err_str in (ErrorCode.ERR_AGY_OFFLINE.value, ErrorCode.ERR_QUOTA_EXCEEDED.value):
                     self.last_agy_health = {"ok": False, "error_code": err_str, "checked_at": int(time.time())}
-                    self._enqueue_tg_alert(
-                        proj,
-                        f"{err_str}: 角色 {role_id} 执行失败，已暂停受影响任务。可用 /retry 或 /fallback 处理。",
-                        thread_id=reply_thread_id,
-                    )
+                    if not managed_delivery:
+                        self._enqueue_tg_alert(proj, f"#{issue_id} 角色服务暂不可用，请稍后重试。",
+                                               thread_id=reply_thread_id)
                 evt.set()
                 return run_res
 
             # Validate structured role output (Fail-Closed)
             parsed_res, val_err, val_msg = validate_role_result(run_res.get("structured_output"))
             if val_err is not None or parsed_res is None:
-                if managed_delivery:
-                    self._enqueue_tg_alert(
-                        proj, f"#{issue_id} 开发结构化结果仍无效，本次自动重试已结束，等待后续整改或人工处理。",
-                        thread_id=reply_thread_id,
-                    )
                 self.store.complete_task(task_id, TaskStatus.FAIL, error_code=ErrorCode.ERR_CONTRACT_INVALID)
                 if idem_key:
                     self.store.complete_idempotency_key(idem_key, IdemState.FAILED_TERMINAL)
@@ -1373,8 +1364,6 @@ class RoleHubDispatcher:
                                              error_code=ErrorCode.ERR_CONTRACT_INVALID)
                     if idem_key:
                         self.store.complete_idempotency_key(idem_key, IdemState.FAILED_RETRYABLE)
-                    self._enqueue_tg_alert(proj, f"#{issue_id} 开发未形成可交付提交，请检查角色结果后重试。",
-                                           thread_id=reply_thread_id)
                     return {"ok": False, "error_code": ErrorCode.ERR_CONTRACT_INVALID.value}
                 pr_body = f"Refs #{issue_id}\n"
 

@@ -16,6 +16,15 @@ def enqueue_outbox(
 ) -> int:
     conn.execute("BEGIN IMMEDIATE")
     try:
+        key = payload.get("dedupe_key")
+        if isinstance(key, str) and key:
+            existing = conn.execute(
+                "SELECT event_id FROM outbox_events WHERE target = ? AND action = ? AND status != 'DEAD' "
+                "AND json_extract(payload_json, '$.dedupe_key') = ? LIMIT 1", (target, action, key),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("COMMIT")
+                return int(existing["event_id"])
         if notice_refs:
             existing = conn.execute(
                 "SELECT e.event_id FROM tg_issue_creation_notices n JOIN outbox_events e "
