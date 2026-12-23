@@ -268,6 +268,9 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
             await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
                                                      "issue_error_details", detail_action["payload"])
             self.assertIn("ERR_CONTRACT_INVALID", answer.await_args.args[1])
+        fresh = issue_control.card_state(self.dispatcher, proj.project_id, 20)["rows"]
+        refreshed_detail = next(b for row in fresh for b in row if "详情" in b["text"])
+        self.assertNotEqual(refreshed_detail["callback_data"], details["callback_data"])
         await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1, "issue_pause", {"issue_id": 20})
         retry = next(b for b in buttons if "重试" in b["text"])
         action = self.store.consume_callback_action(retry["callback_data"][4:], proj.tg_chat_id, 1,
@@ -277,10 +280,21 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(refused["ok"])
         self.assertIn("已暂停", issue_control.card_state(self.dispatcher, proj.project_id, 20)["rows"][0][0]["text"])
         await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1, "issue_resume", {"issue_id": 20})
-        buttons = issue_control.control_buttons(self.dispatcher, proj, 20, None)
-        retry = next(b for b in buttons if "重试" in b["text"])
+        rows = issue_control.card_state(self.dispatcher, proj.project_id, 20)["rows"]
+        retry = next(b for row in rows for b in row if "重试" in b["text"])
         action = self.store.consume_callback_action(retry["callback_data"][4:], proj.tg_chat_id, 1,
                                                     allowed_project_ids={proj.project_id})
+        with patch.object(self.dispatcher, "is_project_paused", return_value=True):
+            refused = await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
+                                                               "issue_retry", action["payload"])
+        self.assertFalse(refused["ok"])
+        fresh = issue_control.card_state(self.dispatcher, proj.project_id, 20)["rows"]
+        self.assertIn("已恢复", fresh[0][0]["text"])
+        fresh_retry = next(b for row in fresh for b in row if "重试" in b["text"])
+        self.assertNotEqual(fresh_retry["callback_data"], retry["callback_data"])
+        action = self.store.consume_callback_action(fresh_retry["callback_data"][4:], proj.tg_chat_id, 1,
+                                                    allowed_project_ids={proj.project_id})
+        self.assertTrue(action["ok"])
         remote = AsyncMock(return_value={"number": 20, "state": "OPEN"})
         with (patch.object(self.dispatcher.github, "aget_issue", remote),
               patch.object(self.dispatcher, "execute_task", AsyncMock()) as execute):

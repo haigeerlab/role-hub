@@ -86,8 +86,30 @@ async def handle_recovery(dispatcher: Any, proj: Any, msg_id: int, callback_id: 
     if not row or row["task_id"] != payload.get("task_id"):
         await dispatcher._answer_cb_safe(callback_id, "原任务状态已更新，请查看最新卡片。", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "stale recovery action").to_dict()
+    thread = payload.get("thread_id")
+
+    def refresh_current() -> None:
+        closed = dispatcher.store.get_issue_close_reason(proj.project_id, issue_id)
+        if closed:
+            issue_control.sync_controls(dispatcher, proj, issue_id, msg_id, [], issue_control.closed_label(closed))
+            return
+        rows = issue_control.card_state(dispatcher, proj.project_id, issue_id).get("rows", [])
+        first = rows[0][0] if rows and rows[0] else {}
+        label = first.get("text", "") if first.get("callback_data") == "done" else ""
+        buttons = issue_control.control_buttons(dispatcher, proj, issue_id, thread, start=label == "▶️ 已恢复")
+        if first and not label:
+            # An outstanding cancellation confirmation is the sole shared action row without a status label.
+            buttons = [first, *buttons]
+        elif not label:
+            state = issue_control.control_state(dispatcher, proj, issue_id)["state"]
+            label = {"paused": "⏸ 已暂停", "cleanup_failed": "⚠️ 清理待重试"}.get(state, "等待处理")
+            if state == "active" and dispatcher.store.has_active_issue_tasks(proj.project_id, issue_id):
+                label = "开发中"
+        issue_control.sync_controls(dispatcher, proj, issue_id, msg_id, buttons, label)
+
     if action == "issue_error_details":
         code = row["error_code"] if row["error_code"] in _REASONS else "UNKNOWN"
+        refresh_current()
         await dispatcher._answer_cb_safe(callback_id, f"任务 {row['task_id']}\n错误码：{code}", show_alert=True)
         return ok_envelope({"action": action}).to_dict()
 
@@ -99,17 +121,6 @@ async def handle_recovery(dispatcher: Any, proj: Any, msg_id: int, callback_id: 
                     and not dispatcher.store.has_active_issue_tasks(proj.project_id, issue_id)
                     and proj.enables_role("dev-hotfix")
                     and dispatcher.store.get_issue_creation_notice(proj.project_id, issue_id))
-
-    thread = payload.get("thread_id")
-    def refresh_current() -> None:
-        closed = dispatcher.store.get_issue_close_reason(proj.project_id, issue_id)
-        if closed:
-            issue_control.sync_controls(dispatcher, proj, issue_id, msg_id, [],
-                                        issue_control.closed_label(closed))
-            return
-        current = issue_control.card_state(dispatcher, proj.project_id, issue_id)
-        if current:
-            dispatcher.store.sync_issue_cards(proj.project_id, issue_id, proj.tg_chat_id, msg_id, current["rows"])
 
     if not ready():
         refresh_current()
