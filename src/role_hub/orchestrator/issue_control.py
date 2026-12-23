@@ -54,9 +54,12 @@ def control_buttons(
         return []
     recover_interrupted_control(dispatcher, proj, issue_id)
     state = control_state(dispatcher, proj, issue_id)["state"]
+    from role_hub.orchestrator import task_recovery
+
+    recovery = task_recovery.recovery_buttons(dispatcher, proj, issue_id, thread_id) if state == "active" else []
     actions = []
     if state == "active":
-        if start and not dispatcher.store.has_active_issue_tasks(proj.project_id, issue_id):
+        if start and not recovery and not dispatcher.store.has_active_issue_tasks(proj.project_id, issue_id):
             actions.append(("trigger_role", "▶️ 开始开发", {"role_id": "developer", "note": f"接手 #{issue_id}"}))
         actions.append(("issue_pause", "⏸ 暂停", {}))
     elif state == "paused":
@@ -65,7 +68,7 @@ def control_buttons(
         actions.append(("issue_cancel_request", "🔄 重试清理", {}))
     if state in {"active", "paused"}:
         actions.append(("issue_cancel_request", "🗑 取消", {}))
-    result = []
+    result = recovery
     for action, label, extra in actions:
         aid = dispatcher.store.create_callback_action(
             proj.tg_chat_id, proj.project_id, action, {"issue_id": issue_id, "thread_id": thread_id, **extra}
@@ -219,18 +222,25 @@ async def _handle_issue_control(
     if not proj.release_flow or (closed and closed != "cancelled"):
         await dispatcher._answer_cb_safe(callback_id, "工单已关闭或操作不可用", show_alert=True)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "issue control unavailable").to_dict()
-    if action == "issue_cancel_request" and state in {"active", "paused", "cleanup_failed"} and not closed:
+    if action in {"issue_retry", "issue_error_details"} and not closed:
+        from role_hub.orchestrator import task_recovery
+        return await task_recovery.handle_recovery(dispatcher, proj, msg_id, callback_id, action, payload)
+    if (action in {"issue_cancel_request", "issue_cancel_renew"}
+            and state in {"active", "paused", "cleanup_failed"} and not closed):
         if payload.get("issue_id") <= 0:
             return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "invalid issue").to_dict()
         aid = dispatcher.store.create_callback_action(
             proj.tg_chat_id, proj.project_id, "issue_cancel_confirm", {**payload, "requested_by": from_id}, ttl_sec=300,
         )
+        renewed = action == "issue_cancel_renew"
+        label = "🔄 已刷新 · 确认取消" if renewed else "⚠️ 确认取消并清理（5分钟）"
         edit_controls(dispatcher, proj, msg_id, [
-            {"text": "⚠️ 确认取消并清理（5分钟）", "callback_data": f"act:{aid}"},
+            {"text": label, "callback_data": f"act:{aid}"},
             *control_buttons(dispatcher, proj, num, thread_id),
         ])
         await dispatcher._answer_cb_safe(
-            callback_id, "取消将回收需求专属工作树，请在 5 分钟内确认。过期可点击确认按钮重新获取。",
+            callback_id, "原确认已过期，已刷新。请在 5 分钟内再次确认。" if renewed
+            else "取消将回收需求专属工作树，请在 5 分钟内确认。过期可点击确认按钮重新获取。",
         )
         return ok_envelope({"action": action}).to_dict()
     if action == "issue_pause" and state == "active" and not closed:

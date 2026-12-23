@@ -226,7 +226,7 @@ async def handle_callback_query(
             proj = dispatcher.projects.get(str(consumed["project_id"]))
             if proj is not None and from_id in proj.owner_tg_ids:
                 return await issue_control.handle_issue_control(
-                    dispatcher, proj, msg_id, callback_id, from_id, "issue_cancel_request", dict(consumed["payload"]),
+                    dispatcher, proj, msg_id, callback_id, from_id, "issue_cancel_renew", dict(consumed["payload"]),
                 )
         msg_map = {
             "already_consumed": "该操作已被处理，无需重复点击",
@@ -255,7 +255,8 @@ async def handle_callback_query(
         return await handle_pr_approval_execute(
             dispatcher, proj, chat_id, msg_id, callback_id, act_type, act_payload, from_id=from_id
         )
-    if act_type in {"issue_pause", "issue_resume", "issue_cancel_request", "issue_cancel_confirm"}:
+    if act_type in {"issue_pause", "issue_resume", "issue_cancel_request", "issue_cancel_confirm",
+                    "issue_retry", "issue_error_details"}:
         return await issue_control.handle_issue_control(
             dispatcher, proj, msg_id, callback_id, from_id, act_type, act_payload,
         )

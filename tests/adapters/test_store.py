@@ -248,6 +248,17 @@ class TestRoleHubStore(unittest.TestCase):
         self.store.set_poll_watermark("p", "release", {"seen_tags": ["v0.2.0", "v0.1.0"]})
         self.assertEqual(self.store.get_poll_watermark("p", "release"), {"seen_tags": ["v0.2.0", "v0.1.0"]})
 
+    def test_outbox_deduplication_by_delivery_identity(self) -> None:
+        payload = {"chat_id": -1001, "text": "PR", "dedupe_key": "delivery:p:1:2:head"}
+        first = self.store.enqueue_outbox("telegram", "send_message", payload)
+        self.assertEqual(self.store.enqueue_outbox("telegram", "send_message", payload), first)
+        self.store.mark_outbox_sent(first)
+        self.assertEqual(self.store.enqueue_outbox("telegram", "send_message", payload), first)
+        next_head = self.store.enqueue_outbox(
+            "telegram", "send_message", {**payload, "dedupe_key": "delivery:p:1:2:new"},
+        )
+        self.assertNotEqual(next_head, first)
+
     def test_callback_action_requester_mismatch_keeps_token_pending(self) -> None:
         aid = self.store.create_callback_action(
             -1001, "p", "pr_merge_confirm", {"pr_number": 9, "requested_by": 100}, ttl_sec=60, now_ts=1000

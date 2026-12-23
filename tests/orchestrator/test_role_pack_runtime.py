@@ -239,6 +239,82 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(deliver.await_count, int(success))
                 self.assertEqual(self.store.get_task(task)["status"], "PASS" if success else "BLOCKED")
 
+    async def test_failure_card_retry(self) -> None:
+        from role_hub.core.models import TaskStatus
+        from role_hub.orchestrator import issue_control, task_recovery
+
+        proj = replace(self.proj, release_flow=True)
+        self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, 20),))
+        task_id = self.store.create_task(project_id=proj.project_id, issue_id=20, from_role="owner",
+                                         to_role="dev-hotfix", mode="tg_mention",
+                                         payload={"text": "fix issue", "execution_mode": "accept-edits"})
+        invalid = {"ok": False, "error_code": "ERR_CONTRACT_INVALID", "structured_output": None}
+        with (patch.object(self.agy, "arun_role", AsyncMock(return_value=invalid)),
+              patch("role_hub.orchestrator.development_delivery.prepare_context", AsyncMock()),
+              patch("role_hub.orchestrator.issue_control.ensure_development_worktree", return_value=self.root)):
+            result = await self.dispatcher.execute_task(
+                proj, task_id, "dev-hotfix", 20, "fix issue", mode="accept-edits",
+            )
+        self.assertFalse(result["ok"])
+        events = self.store.fetch_due_outbox()
+        card = next(e["payload"] for e in events if "等待处理" in e["payload"].get("text", ""))
+        self.assertNotIn("ERR_CONTRACT_INVALID", card["text"])
+        buttons = card["reply_markup"]["inline_keyboard"][0]
+        self.assertTrue(all(any(label in b["text"] for b in buttons) for label in ("重试", "暂停", "取消", "详情")))
+        details = next(b for b in buttons if "详情" in b["text"])
+        detail_action = self.store.consume_callback_action(details["callback_data"][4:], proj.tg_chat_id, 1,
+                                                           allowed_project_ids={proj.project_id})
+        with patch.object(self.dispatcher, "_answer_cb_safe", AsyncMock()) as answer:
+            await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
+                                                     "issue_error_details", detail_action["payload"])
+            self.assertIn("ERR_CONTRACT_INVALID", answer.await_args.args[1])
+        await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1, "issue_pause", {"issue_id": 20})
+        retry = next(b for b in buttons if "重试" in b["text"])
+        action = self.store.consume_callback_action(retry["callback_data"][4:], proj.tg_chat_id, 1,
+                                                    allowed_project_ids={proj.project_id})
+        refused = await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
+                                                           "issue_retry", action["payload"])
+        self.assertFalse(refused["ok"])
+        await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1, "issue_resume", {"issue_id": 20})
+        buttons = issue_control.control_buttons(self.dispatcher, proj, 20, None)
+        retry = next(b for b in buttons if "重试" in b["text"])
+        action = self.store.consume_callback_action(retry["callback_data"][4:], proj.tg_chat_id, 1,
+                                                    allowed_project_ids={proj.project_id})
+        remote = AsyncMock(return_value={"number": 20, "state": "OPEN"})
+        with (patch.object(self.dispatcher.github, "aget_issue", remote),
+              patch.object(self.dispatcher, "execute_task", AsyncMock()) as execute):
+            replay = await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
+                                                              "issue_retry", action["payload"])
+            self.assertTrue(replay["ok"])
+            await asyncio.gather(*self.dispatcher._background_tasks)
+            execute.assert_awaited_once()
+            self.assertEqual(execute.await_args.args[4], "fix issue")
+            self.assertEqual(execute.await_args.kwargs["mode"], "accept-edits")
+            stale = await issue_control.handle_issue_control(self.dispatcher, proj, 5, "cb", 1,
+                                                             "issue_retry", action["payload"])
+            self.assertFalse(stale["ok"])
+        new_id = execute.await_args.args[1]
+        async def complete(*args, **kwargs):
+            self.store.complete_task(new_id, TaskStatus.PASS)
+            return {"ok": True}
+        with patch.object(self.dispatcher, "_execute_task", side_effect=complete):
+            await task_recovery.run_managed_task(self.dispatcher, proj, new_id, "dev-hotfix", 20, "fix issue")
+        updates = [e["payload"] for e in self.store.fetch_due_outbox() if e["action"] == "edit_reply_markup"]
+        self.assertIn("重试完成", updates[-1]["reply_markup"]["inline_keyboard"][0][0]["text"])
+
+    async def test_same_pr_head_notifies_once_and_new_head_notifies(self) -> None:
+        from role_hub.orchestrator import development_delivery
+
+        proj = replace(self.proj, release_flow=True)
+        with patch.object(development_delivery, "deliver_pr", AsyncMock(return_value={"number": 31})):
+            for head in ("a" * 40, "a" * 40, "b" * 40):
+                await development_delivery.finish_delivery(self.dispatcher, proj, "task", 21, self.root,
+                                                           head, None, None, None)
+        notifications = [e["payload"] for e in self.store.fetch_due_outbox()
+                         if "已提交 PR #31" in e["payload"].get("text", "")]
+        self.assertEqual(len(notifications), 2)
+        self.assertEqual([p["dedupe_key"].split(":")[-1] for p in notifications], ["a" * 40, "b" * 40])
+
     async def test_tg_managed_development_returns_cancelled_during_delivery(self) -> None:
         proj = replace(self.proj, release_flow=True)
         self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj.project_id, 8),))
