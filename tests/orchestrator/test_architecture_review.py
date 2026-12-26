@@ -1,4 +1,4 @@
-"""Only matching, complete AGY review evidence may enable a plugin approval."""
+"""Only matching, complete Delegate review evidence may enable a plugin approval."""
 
 from __future__ import annotations
 
@@ -28,6 +28,35 @@ class TestArchitectureReview(unittest.TestCase):
                 request_review(dispatcher, Mock(), {**raw, "number": number})
         request_review(dispatcher, Mock(), raw)
         dispatcher.store.get_poll_watermark.assert_not_called()
+
+    def test_reviewer_relationship_comes_from_full_report_and_trusted_author(self) -> None:
+        base, head = "a" * 40, "b" * 40
+        for author, backend, vendor, same, verified in (
+            ("agy", "codex", "openai", False, True),
+            ("codex", "agy", "google", False, True),
+            ("claude-code", "agy", "google", False, True),
+            ("agy", "agy", "google", False, False),
+            ("agy", "agy", "google", True, False),
+            ("agy", "codex", "openai", None, False),
+            ("agy", "codex", "openai", 0, False),
+            ("agy", "codex", "google", False, False),
+            (None, "agy", "google", False, False),
+        ):
+            with self.subTest(author=author, backend=backend, vendor=vendor, same=same):
+                summary = {"execution_status": "completed", "backend": backend, "report_path": "test.report.json",
+                           "criteria": "delivery-v2", "review_outcome": "no_findings_in_scope",
+                           "counts": {"blocking": 0}}
+                report = {**summary, "reviewed": ["a.py"], "unreviewed": [], "findings": [],
+                          "scope": {"baseline": {"from": base, "to": head}, "fingerprint": {"paths": ["a.py"]}},
+                          "reviewer": {"vendor": vendor, "backend": backend, "same_vendor": same}}
+                with patch("role_hub.adapters.architecture_review._read_report", return_value=(report, "d" * 64)):
+                    evidence = _review_summary(summary, base, head, author_host=author)
+                    self.assertEqual(evidence["state"], "passed")
+                    self.assertIs(evidence["cross_vendor_verified"], verified)
+                    for reviewer in (None, {**report["reviewer"], "backend": "other"}):
+                        report["reviewer"] = reviewer
+                        self.assertFalse(_review_summary(summary, base, head, author_host=author)
+                                         ["cross_vendor_verified"])
 
     def test_native_previous_report_used_for_same_scope(self) -> None:
         import subprocess
@@ -69,6 +98,19 @@ class TestArchitectureReview(unittest.TestCase):
                 self.assertEqual(review_pr(tmp, "owner/plugin", base, head, prior)["state"], "passed")
                 self.assertNotIn("--previous-report", run.call_args.args[0])
                 self.assertEqual(summary.call_args.kwargs["previous_count"], 0)
+                run.side_effect = None
+                prior_report["backend"] = "codex"
+                prior_report["reviewer"] = {"backend": "codex", "vendor": "openai", "same_vendor": False}
+                path.write_text(json.dumps(prior_report), encoding="utf-8")
+                prior.update(report_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), author_host="agy",
+                             backend="codex")
+                review_pr(tmp, "owner/plugin", base, head, prior, author_host="agy")
+                command = run.call_args.args[0]
+                self.assertNotIn("--backend", command)
+                self.assertEqual(command[command.index("--author-host") + 1], "agy")
+                self.assertIn("--previous-report", command)
+                review_pr(tmp, "owner/plugin", base, head, prior, author_host="codex")
+                self.assertNotIn("--previous-report", run.call_args.args[0])
                 path.unlink()
                 run.side_effect = None
                 self.assertEqual(review_pr(tmp, "owner/plugin", base, head, prior)["state"], "passed")

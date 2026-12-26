@@ -160,6 +160,7 @@ class PrAutoFixture(unittest.IsolatedAsyncioTestCase):
             "isDraft": False,
             "baseRefName": "main",
             "baseRefOid": SHA_B,
+            "headRefName": f"rolehub/issue-{overrides.get('number', 26)}",
             "headRefOid": SHA_A,
             "autoMergeRequest": None,
             "mergeable": "MERGEABLE",
@@ -169,25 +170,28 @@ class PrAutoFixture(unittest.IsolatedAsyncioTestCase):
             "isCrossRepository": False,
             "statusCheckRollup": [
                 {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-                {"context": "autopilot/t4-guard", "state": "SUCCESS"},
+                {"context": "autopilot/t4-guard", "state": "SUCCESS", "description": "t4-guard [t4-approved]"},
             ],
         }
         base.update(overrides)
         return base
 
-    def _seed_arch_pass(self, proj_id: str, pr_number: int, changed_paths: list[str]) -> None:
+    def _seed_arch_pass(self, proj_id: str, pr_number: int, changed_paths: list[str], *,
+                        base: str = SHA_B, head: str = SHA_A) -> None:
+        self.store.enqueue_outbox("telegram", "send_message", {}, notice_refs=((proj_id, pr_number),))
+        self.store.set_poll_watermark(proj_id, f"development_pr:{pr_number}", {
+            "pr": pr_number, "head": head, "base": "main", "author_host": "agy",
+        })
         self.store.set_poll_watermark(
             proj_id,
             f"pr_arch_review:{pr_number}",
             {
                 "state": "passed",
-                "base": SHA_B,
-                "head": SHA_A,
-                "branch": "main",
-                "changed_paths": changed_paths,
+                "base": base, "head": head, "branch": "main", "changed_paths": changed_paths,
+                "repo": f"haigeerlab/{proj_id}", "blocking": 0, "report_sha256": "d" * 64,
+                "author_host": "agy", "backend": "codex", "cross_vendor_verified": True,
             },
         )
-
 
 
 class TestPrApprovalsAutoOrchestrator(PrAutoFixture):
@@ -237,6 +241,10 @@ projects:
         self.assertEqual(res1[0]["auto_action"], "approve_t4")
         self.assertEqual(sum(1 for c in self.gh_calls if c[1:3] == ["pr", "comment"]), 1)
 
+        await self.dispatcher.flush_outbox_once()
+        self.assertTrue(any("已根据预授权提交评论" in str(p.get("text")) for _, p in self.tg_calls))
+        self.assertIn("pr_auto_t4_sent", [e["event"] for e in self.dispatcher.get_audit_log()])
+
         # Inside timeout window -> silent wait
         self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=1050), [])
         self.assertEqual(sum(1 for c in self.gh_calls if c[1:3] == ["pr", "comment"]), 1)
@@ -247,6 +255,7 @@ projects:
         self.pr_view_override = pr_green
         res2 = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060)
         self.assertEqual(res2[0]["auto_action"], "merge")
+        self.assertIn("pr_auto_t4_passed", [e["event"] for e in self.dispatcher.get_audit_log()])
         self.assertEqual(
             [c for c in self.gh_calls if c[1:3] == ["pr", "merge"]],
             [
@@ -451,17 +460,7 @@ projects:
         pr_61_new_head = self._ready_pr(
             number=61, baseRefOid=new_base, headRefOid=new_head, statusCheckRollup=[CI_GREEN, changed]
         )
-        self.store.set_poll_watermark(
-            "cold-repo",
-            "pr_arch_review:61",
-            {
-                "state": "passed",
-                "base": new_base,
-                "head": new_head,
-                "branch": "main",
-                "changed_paths": ["pyproject.toml"],
-            },
-        )
+        self._seed_arch_pass("cold-repo", 61, ["pyproject.toml"], base=new_base, head=new_head)
         self.open_prs = [pr_61_new_head]
         self.pr_view_override = pr_61_new_head
         new_head_res = await self.sched.tick_pr_approval_poll(cold_proj, now_ts=1000 + 10 * 86400 + 60)

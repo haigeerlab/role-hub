@@ -19,14 +19,17 @@ PR_STATUS_JSON_FIELDS = (
 ALLOWED_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 
 
-def _fill_t4_description(run_fn: Callable[..., Any], repo: str, pr: dict[str, Any]) -> None:
-    """gh pr list/view omit StatusContext.description. Only query a pending candidate."""
+def _fill_t4_description(run_fn: Callable[..., Any], repo: str, pr: dict[str, Any], *, live: bool = False) -> None:
+    """gh omits StatusContext.description. Only a live candidate needs the success reason."""
     head = pr.get("headRefOid")
     checks = pr.get("statusCheckRollup")
     if not is_valid_sha40(head) or not isinstance(checks, list) or pr.get("isDraft"):
         return
     guards = [item for item in checks if isinstance(item, dict) and item.get("context") == T4_CONTEXT]
-    if len(guards) != 1 or str(guards[0].get("state")).upper() != "PENDING" or guards[0].get("description"):
+    if len(guards) != 1 or guards[0].get("description"):
+        return
+    state = str(guards[0].get("state")).upper()
+    if state != "PENDING" and not (live and state == "SUCCESS"):
         return
     try:
         raw = run_fn(["api", f"repos/{repo}/commits/{head}/status"], timeout=10.0)
@@ -36,7 +39,7 @@ def _fill_t4_description(run_fn: Callable[..., Any], repo: str, pr: dict[str, An
     if not isinstance(result, dict) or result.get("sha") != head or not isinstance(result.get("statuses"), list):
         return
     latest = [s for s in result["statuses"] if isinstance(s, dict) and s.get("context") == T4_CONTEXT]
-    if len(latest) == 1 and str(latest[0].get("state")).upper() == "PENDING":
+    if len(latest) == 1 and str(latest[0].get("state")).upper() == state:
         guards[0]["description"] = latest[0].get("description")
 
 
@@ -96,7 +99,7 @@ def get_pr_with_status(
         raise RuntimeError(f"gh pr view returned invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         return {}
-    _fill_t4_description(run_fn, repo, data)
+    _fill_t4_description(run_fn, repo, data, live=True)
     return data
 
 

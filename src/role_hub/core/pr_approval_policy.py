@@ -24,6 +24,19 @@ DEFAULT_NEVER_AUTO_APPROVE_PATHS: tuple[str, ...] = (
     "**/*.pem",
     "**/.env*",
 )
+# Changes to the rules that grant preauthorization require independent approval.
+AUTHORIZATION_PATHS = {
+    "haigeerlab/role-hub": (
+        "src/role_hub/core/pr_approval_policy.py", "src/role_hub/core/pr_approvals.py",
+        "src/role_hub/orchestrator/pr_approval_*.py", "src/role_hub/orchestrator/architecture_review.py",
+        "src/role_hub/orchestrator/architecture_remediation.py", "src/role_hub/orchestrator/development_delivery.py",
+        "src/role_hub/adapters/architecture_review.py", "src/role_hub/adapters/github_pr.py",
+    ),
+    "haigeerlab/autopilot-hub": (
+        "rules/t4_guard.py", "risk/templates.json", "risk/tiers.py", "risk/pyproject_bump.py",
+        "plugins/autopilot/rules/AGENTS.md", "plugins/autopilot/references/maintainer-ops.md",
+    ),
+}
 KNOWN_APPROVAL_RULE_IDS = frozenset({"t4_guard_pending", "manual_merge_ready", "label_required"})
 
 _POLICY_ALLOWED_KEYS = frozenset(
@@ -158,6 +171,7 @@ class PrSnapshot:
     is_cross_repository: bool
     checks: tuple[dict[str, Any], ...]
     base_sha: str = ""
+    repo: str = ""
 
     @classmethod
     def from_github_dict(cls, raw: dict[str, Any], *, repo: str = "") -> PrSnapshot:
@@ -194,6 +208,7 @@ class PrSnapshot:
             is_cross_repository=bool(raw.get("isCrossRepository", False)),
             checks=norm_checks,
             base_sha=str(raw.get("baseRefOid") or ""),
+            repo=repo.lower(),
         )
 
 

@@ -296,7 +296,7 @@ async def execute_pr_approval_action(
             "pr_action_rejected", project=proj.project_id, pr=pr_number, rule=rule_id,
             action=action_kind.value, user=from_id, reason="missing current architecture review",
         )
-        _mark_terminal(dispatcher, chat_id, msg_id, "⚠️ 架构师审查失效 · 等待 AGY 复审", url)
+        _mark_terminal(dispatcher, chat_id, msg_id, "⚠️ 架构师审查失效 · 等待复审", url)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, "missing current architecture review").to_dict()
 
     if action_kind == ApprovalActionKind.APPROVE_T4:

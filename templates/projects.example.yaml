@@ -41,11 +41,11 @@ projects:
       allowed_base_refs: ["main"]
       delete_branch_on_merge: true
       confirm_before_merge: true
-      # Optional: decouple architect / AGY review from release_flow (always true when release_flow: true)
+      # Optional: decouple architect review from release_flow (always true when release_flow: true)
       require_arch_review: false
       # Optional: timeout waiting for t4-guard to turn green after auto /t4-approve comment
       auto_t4_timeout_sec: 180
-      # Optional: paths that always fall back to manual Telegram approval (set [] to disable)
+      # Optional: additional manual-only paths. Default and authorization safeguards always apply.
       never_auto_approve_paths:
         - ".github/workflows/**"
         - ".github/autopilot.yml"

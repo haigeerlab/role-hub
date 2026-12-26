@@ -13,7 +13,7 @@ from role_hub.core.parsers import is_valid_sha40, redact_secrets
 from role_hub.orchestrator import issue_control
 
 
-def managed_issue(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> int | None:
+def managed_delivery(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
     branch = re.fullmatch(r"rolehub/issue-([1-9][0-9]*)", str(raw.get("headRefName") or ""))
     if (not branch or raw.get("isCrossRepository") is not False or raw.get("state") != "OPEN"
             or raw.get("baseRefName") != proj.staging_branch or raw.get("isDraft") is True):
@@ -24,7 +24,12 @@ def managed_issue(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> int | None
             or delivery.get("base") != raw.get("baseRefName")
             or not dispatcher.store.get_issue_creation_notice(proj.project_id, issue)):
         return None
-    return issue
+    return issue, delivery
+
+
+def managed_issue(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> int | None:
+    matched = managed_delivery(dispatcher, proj, raw)
+    return matched[0] if matched else None
 
 
 def finding_text(evidence: dict[str, Any]) -> str:

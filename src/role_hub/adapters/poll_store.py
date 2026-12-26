@@ -27,7 +27,8 @@ def record_architecture_review(conn: sqlite3.Connection, project_id: str, repo: 
     conn.execute("BEGIN IMMEDIATE")
     try:
         old = get_watermark(conn, project_id, key) or {}
-        if not all(old.get(field) == evidence.get(field) for field in ("base", "head", "branch", "state")):
+        fields = ("base", "head", "branch", "state", "author_host", "backend", "cross_vendor_verified")
+        if not all(old.get(field) == evidence.get(field) for field in fields):
             conn.execute("INSERT INTO outbox_events (target, action, payload_json, status, attempts, "
                          "next_retry_at, created_at) VALUES ('github', 'review_comment', ?, 'PENDING', 0, ?, ?)",
                          (json.dumps(payload, ensure_ascii=False), now, now))

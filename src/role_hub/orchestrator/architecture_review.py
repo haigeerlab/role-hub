@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any
 
-from role_hub.adapters.architecture_review import review_pr
+from role_hub.adapters.architecture_review import VENDORS, review_pr
 from role_hub.core.notifications import NotificationTarget
 from role_hub.core.parsers import is_valid_sha40
 from role_hub.orchestrator import architecture_remediation
@@ -26,11 +27,36 @@ def _previous_review(prior: dict[str, Any], base: str, head: str, branch: str) -
     return None
 
 
+def _author_host(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> str | None:
+    delivery = architecture_remediation.managed_delivery(dispatcher, proj, raw)
+    host = delivery[1].get("author_host") if delivery else None
+    return host if isinstance(host, str) and host in VENDORS else None
+
+
+def _verified_for_target(author: str | None, repo: str, evidence: dict[str, Any]) -> bool:
+    """Only the gateway's checked result for this managed delivery can qualify."""
+    backend = evidence.get("backend")
+    return (
+        author is not None and evidence.get("author_host") == author and evidence.get("repo") == repo
+        and isinstance(backend, str) and backend in VENDORS and VENDORS[author] != VENDORS[backend]
+        and evidence.get("cross_vendor_verified") is True and evidence.get("blocking") == 0
+        and bool(re.fullmatch("[0-9a-f]{64}", str(evidence.get("report_sha256"))))
+    )
+
+
+def review_label(evidence: dict[str, Any]) -> str:
+    names = {"agy": "AGY", "codex": "Codex", "claude-code": "Claude Code"}
+    backend = names.get(evidence.get("backend"), "未知")
+    author = names.get(evidence.get("author_host"), "未知")
+    status = "已验证" if evidence.get("cross_vendor_verified") is True else "未验证"
+    return f"架构师 / {backend}（主开发 {author}，异厂商{status}）"
+
+
 def _receipt(evidence: dict[str, Any]) -> str:
     mode = "定向复审" if evidence.get("mode") == "recheck" else "完整审查"
     state = "通过" if evidence["state"] == "passed" else "阻断，待整改"
     # Only fixed fields and checked numeric counts belong in a public repository comment.
-    return (f"RoleHub 架构师 / AGY {mode}：**{state}**\n\n"
+    return (f"RoleHub {review_label(evidence)} {mode}：**{state}**\n\n"
             f"提交 `{evidence['head']}` · 基线 `{evidence['base']}`\n\n"
             f"审查文件 {int(evidence['reviewed'])}，阻断 {int(evidence['blocking'])}，"
             f"普通建议 {int(evidence['suggestions'])}。普通建议不阻断交付。")
@@ -46,8 +72,17 @@ def get_passed_review_evidence(dispatcher: Any, proj: Any, raw: dict[str, Any]) 
         and evidence.get("head") == raw.get("headRefOid")
         and evidence.get("branch") == raw.get("baseRefName")
     ):
+        author = _author_host(dispatcher, proj, raw)
+        if _needs_reroute(author, proj.repo, evidence):
+            return None
+        if evidence.get("cross_vendor_verified") is True and not _verified_for_target(author, proj.repo, evidence):
+            return {**evidence, "author_host": author, "cross_vendor_verified": False}
         return evidence
     return None
+
+
+def _needs_reroute(author: str | None, repo: str, evidence: dict[str, Any]) -> bool:
+    return evidence.get("repo", repo) != repo or (author is not None and author != evidence.get("author_host"))
 
 
 def approval_review_passed(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> bool:
@@ -65,7 +100,8 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
         previous = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
         prior_block = _previous_review(previous, base, head, branch)
         async with dispatcher._architecture_review_lock:
-            result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head, prior_block)
+            result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head, prior_block,
+                                             author_host=_author_host(dispatcher, proj, raw))
         same_target = (
             previous.get("base") == base
             and previous.get("head") == head
@@ -78,7 +114,7 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
             transient_attempts += 1
         else:
             attempts += 1
-        evidence = {**result, "base": base, "head": head, "branch": branch,
+        evidence = {**result, "repo": proj.repo, "base": base, "head": head, "branch": branch,
                     "attempts": attempts, "transient_attempts": transient_attempts,
                     "reviewed_at": int(time.time())}
         if result["state"] in {"passed", "blocked"}:
@@ -95,13 +131,13 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
         if result["state"] == "passed":
             dispatcher.store.set_poll_watermark(proj.project_id, f"pr_arch_remediation:{number}", {})
             kind = "定向复审" if result.get("mode") == "recheck" else "审查"
-            text = f"✅ PR #{number} 架构师 / AGY {kind}通过（{result['reviewed']} 个文件），等待门禁处理。"
+            text = f"✅ PR #{number} {review_label(evidence)} {kind}通过（{result['reviewed']} 个文件），等待门禁处理。"
         elif result["state"] == "blocked":
             sent = await architecture_remediation.schedule_remediation(dispatcher, proj, raw, evidence)
             if not sent:
                 issue = architecture_remediation.managed_issue(dispatcher, proj, raw)
                 dispatcher._enqueue_tg_alert(
-                    proj, f"⚠️ PR #{number} 架构师 / AGY 发现 {result['blocking']} 项阻断，等待整改。",
+                    proj, f"⚠️ PR #{number} {review_label(evidence)} 发现 {result['blocking']} 项阻断，等待整改。",
                     target=NotificationTarget.ANNOUNCE,
                     reply_markup=architecture_remediation.review_buttons(dispatcher, proj, raw, issue),
                 )
@@ -111,7 +147,7 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
                 return
             text = f"⚠️ PR #{number} 架构师 / AGY 预检连续超时（{transient_attempts} 次），暂不提供审批按钮。"
         else:
-            text = f"⚠️ PR #{number} 架构师 / AGY 审查未完成，暂不提供审批按钮。"
+            text = f"⚠️ PR #{number} 架构师审查未完成，暂不提供审批按钮。"
         dispatcher._enqueue_tg_alert(proj, text, disable_notification=True, target=NotificationTarget.ANNOUNCE)
     finally:
         dispatcher._architecture_review_inflight.discard((proj.project_id, number))
@@ -128,7 +164,9 @@ def request_review(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> None:
     key = f"pr_arch_review:{number}"
     prior = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
     if prior.get("base") == base and prior.get("head") == head and prior.get("branch") == branch:
-        if prior.get("state") in {"passed", "blocked"}:
+        if prior.get("state") == "blocked" or (
+            prior.get("state") == "passed" and not _needs_reroute(_author_host(dispatcher, proj, raw), proj.repo, prior)
+        ):
             return
         if prior.get("state") == "failed":
             attempts = int(prior.get("attempts", 0))
