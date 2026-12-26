@@ -131,6 +131,21 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
                     }
                 },
             ),
+            (
+                "auto_forbids_label_required",
+                {
+                    "pr_approvals": {
+                        "rules": [
+                            {
+                                "id": "label_required",
+                                "labels": ["ui-review"],
+                                "actions": ["merge_squash"],
+                                "execution_mode": "auto_on_arch_pass",
+                            }
+                        ]
+                    }
+                },
+            ),
         ]
         for name, cfg in invalid_auto_cases:
             with self.subTest(case=name):
@@ -312,3 +327,27 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
 
         self.assertTrue(is_t4_explicit_success_check({"context": "autopilot/t4-guard", "state": "SUCCESS"}))
         self.assertFalse(is_t4_explicit_success_check({"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}))
+
+        only_ci_snap = PrSnapshot.from_github_dict(
+            _pr_dict(statusCheckRollup=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}])
+        )
+        t4_enabled_policy = PrApprovalPolicy(
+            enabled=True,
+            allowed_base_refs=frozenset({"main"}),
+            rules=(
+                ApprovalRuleConfig(rule_id="t4_guard_pending", actions=(ApprovalActionKind.APPROVE_T4,)),
+                merge_rule,
+            ),
+        )
+        self.assertEqual(
+            can_auto_execute_approval(
+                only_ci_snap, merge_rule, t4_enabled_policy, changed_paths=["src/app.py"], arch_review_passed=True
+            ),
+            (False, "wait", "t4_check_missing"),
+        )
+        self.assertEqual(
+            can_auto_execute_approval(
+                only_ci_snap, merge_rule, policy, changed_paths=["src/app.py"], arch_review_passed=True
+            ),
+            (True, "execute", "ok"),
+        )

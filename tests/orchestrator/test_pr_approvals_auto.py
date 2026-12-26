@@ -499,3 +499,62 @@ projects:
         self.assertTrue(
             any("T4 超时待处理" in str(p.get("text", "")) for m, p in self.tg_calls if m == "sendMessage")
         )
+
+    async def test_round2_cold_start_and_external_regressions(self) -> None:
+        t4_checks = [
+            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"context": "autopilot/t4-guard", "state": "PENDING"},
+        ]
+        # Fix #2 & #3: release_flow=True cold start protects existing merge PR on tick 2 & notifies external PR
+        rf_proj = ProjectConfig(
+            project_id="rf-cold", tg_chat_id=-100555, repo="haigeerlab/rf-cold", local_path=str(self.root),
+            worktree_root=str(self.root / "wt"), deploy_workflow="", announce_thread_id=1,
+            owner_tg_ids=frozenset({100}), release_flow=True,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True, cold_start_seed=True, grace_period_sec=0,
+                allowed_base_refs=frozenset({"main"}), require_arch_review=True,
+                rules=self.proj.pr_approvals.rules,
+            ),
+        )
+        self.dispatcher.projects["rf-cold"] = rf_proj
+        ext_cold = self._ready_pr(number=80, isCrossRepository=True, statusCheckRollup=t4_checks)
+        merge_cold = self._ready_pr(number=81)
+        self._seed_arch_pass("rf-cold", 81, ["src/a.py"])
+        self.open_prs = [ext_cold, merge_cold]
+        tick1 = await self.sched.tick_pr_approval_poll(rf_proj, now_ts=1000)
+        self.assertEqual([r["pr_number"] for r in tick1], [80])
+        self.assertNotIn("auto_action", tick1[0])
+        await self.dispatcher.flush_outbox_once()
+        ext_cards = [p for m, p in self.tg_calls if m == "sendMessage" and "外部仓 PR" in str(p.get("text", ""))]
+        self.assertTrue(ext_cards)
+        self.assertEqual(len(ext_cards[-1]["reply_markup"]["inline_keyboard"]), 1)
+        tick2 = await self.sched.tick_pr_approval_poll(rf_proj, now_ts=1060)
+        self.assertEqual([r["pr_number"] for r in tick2], [81])
+        self.assertNotIn("auto_action", tick2[0])
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.gh_calls))
+
+        # Fix #4: full 50-PR cold start keeps auto rules unseeded so PR #51 stays protected
+        page_proj = ProjectConfig(
+            project_id="page-cold", tg_chat_id=-100555, repo="haigeerlab/page-cold", local_path=str(self.root),
+            worktree_root=str(self.root / "wt"), deploy_workflow="", announce_thread_id=1,
+            owner_tg_ids=frozenset({100}), release_flow=True,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True, cold_start_seed=True, grace_period_sec=0,
+                allowed_base_refs=frozenset({"main"}), require_arch_review=True,
+                rules=self.proj.pr_approvals.rules,
+            ),
+        )
+        self.dispatcher.projects["page-cold"] = page_proj
+        self.open_prs = [self._ready_pr(number=i, statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS"}])
+                         for i in range(1, 51)]
+        await self.sched.tick_pr_approval_poll(page_proj, now_ts=2000)
+        wm = self.store.get_poll_watermark("page-cold", "pr_approval") or {}
+        self.assertNotIn("t4_guard_pending", wm.get("seeded_rules", []))
+        pr51 = self._ready_pr(number=51, statusCheckRollup=t4_checks)
+        self._seed_arch_pass("page-cold", 51, ["pyproject.toml"])
+        self.open_prs = [pr51]
+        self.pr_view_override = pr51
+        res51 = await self.sched.tick_pr_approval_poll(page_proj, now_ts=2060)
+        self.assertEqual([r["pr_number"] for r in res51], [51])
+        self.assertNotIn("auto_action", res51[0])
+        self.assertFalse(any(c[1:3] == ["pr", "comment"] for c in self.gh_calls))

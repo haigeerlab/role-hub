@@ -373,12 +373,13 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
         if not isinstance(raw_mode, str) or raw_mode not in _VALID_EXECUTION_MODE_VALUES:
             raise ValueError(f"unsupported execution_mode {raw_mode!r} in rule '{rid}'")
         execution_mode = ApprovalExecutionMode(raw_mode)
-        if execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS and (
-            len(actions) != 1 or ApprovalActionKind.NOTIFY_ONLY in actions
-        ):
-            raise ValueError(
-                f"rule '{rid}' with execution_mode 'auto_on_arch_pass' requires exactly one executable action"
-            )
+        if execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
+            if rid not in {"t4_guard_pending", "manual_merge_ready"}:
+                raise ValueError(f"rule '{rid}' does not support execution_mode 'auto_on_arch_pass'")
+            if len(actions) != 1 or ApprovalActionKind.NOTIFY_ONLY in actions:
+                raise ValueError(
+                    f"rule '{rid}' with execution_mode 'auto_on_arch_pass' requires exactly one executable action"
+                )
         default_ci_green = rid != "label_required"
         require_ci_green = _require_bool(item, "require_ci_green", default_ci_green, f"pr_approvals.rules[{rid}]")
         allow_empty_checks = _require_bool(item, "allow_empty_checks", False, f"pr_approvals.rules[{rid}]")

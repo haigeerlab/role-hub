@@ -436,8 +436,11 @@ def can_auto_execute_approval(
     else:
         if len(rule.actions) != 1 or rule.actions[0] not in MERGE_ACTION_METHODS:
             return False, "fallback_manual", "invalid_auto_action"
-        if any(_is_t4_check(item) and not is_t4_explicit_success_check(item) for item in pr.checks):
+        t4_checks = [item for item in pr.checks if _is_t4_check(item)]
+        if any(not is_t4_explicit_success_check(item) for item in t4_checks):
             return False, "wait", "t4_not_explicit_success"
+        if not t4_checks and any(r.enabled and r.rule_id == "t4_guard_pending" for r in policy.rules):
+            return False, "wait", "t4_check_missing"
         if rule.require_ci_green:
             ci_ok, ci_reason = evaluate_ci_green(
                 pr.checks, allow_empty_checks=rule.allow_empty_checks

@@ -53,6 +53,7 @@ def _fallback_reason_text(reason: str) -> str:
         "t4_auto_merge_queued": "PR 已挂载 auto-merge，请先取消后人工处理。",
         "changes_requested": "PR 存在 CHANGES_REQUESTED，未自动执行。",
         "cold_start_t4": "冷启动存量 T4 PR 不自动放行，请人工确认。",
+        "cold_start_merge": "冷启动存量 PR 不自动合并，请人工确认。",
     }
     return mapping.get(reason, f"未满足自动执行条件（{reason}），已降级为人工审批。")
 
@@ -141,12 +142,11 @@ async def tick_pr_approval_poll(
         if policy.cold_start_seed
         else set()
     )
-    cold_start_t4_auto = (
+    cold_start_auto_rules = (
         {
             r.rule_id
             for r in policy.rules
             if r.enabled
-            and r.rule_id == "t4_guard_pending"
             and r.execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS
             and r.rule_id not in prev_seeded
         }
@@ -166,7 +166,7 @@ async def tick_pr_approval_poll(
             continue
         if snap.state == "OPEN":
             open_pr_heads[snap.number] = snap.head_sha
-            if cold_start_t4_auto:
+            if cold_start_auto_rules:
                 cold_start_manual_heads.add(f"{snap.number}:{snap.head_sha}")
         eval_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ready_since=prev_ready)
         active_ready.update(eval_res.active_ready_keys)
@@ -234,8 +234,13 @@ async def tick_pr_approval_poll(
                 and proj.requires_arch_review
             )
             if is_auto and rule_cfg is not None:
-                if match.rule_id == "t4_guard_pending" and f"{snap.number}:{snap.head_sha}" in cold_start_manual_heads:
-                    fallback_note = _fallback_reason_text("cold_start_t4")
+                if raw_pr.get("isCrossRepository") is not False:
+                    fallback_note = _fallback_reason_text("cross_repository_pr")
+                    skip_arch_for_external = True
+                elif f"{snap.number}:{snap.head_sha}" in cold_start_manual_heads:
+                    fallback_note = _fallback_reason_text(
+                        "cold_start_t4" if match.rule_id == "t4_guard_pending" else "cold_start_merge"
+                    )
                 elif match.rule_id == "t4_guard_pending" and dedupe_key in auto_t4_sent:
                     elapsed = ts - int(auto_t4_sent[dedupe_key])
                     if elapsed < policy.auto_t4_timeout_sec:
@@ -387,7 +392,8 @@ async def tick_pr_approval_poll(
             elif len(prs) >= 50:
                 next_cold_heads.append(entry)
     next_ready = update_ready_since_map(prev_ready, frozenset(active_ready), now_ts=ts)
-    next_seeded = sorted(prev_seeded | cold_start_rules | cold_start_t4_auto)
+    completed_auto_seeds = cold_start_auto_rules if len(prs) < 50 else set()
+    next_seeded = sorted(prev_seeded | cold_start_rules | completed_auto_seeds)
     if (
         notified != raw_notified
         or auto_t4_sent != raw_auto_t4_sent
