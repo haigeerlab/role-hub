@@ -232,6 +232,10 @@ def run_doctor(
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "pre-review":
+        from role_hub.cli import pre_review
+
+        return pre_review.main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "onboard":
         from role_hub.cli import onboard
 

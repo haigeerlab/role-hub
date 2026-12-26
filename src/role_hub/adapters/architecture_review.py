@@ -76,9 +76,24 @@ def _cross_vendor(report: dict[str, Any], author_host: str | None) -> bool:
     )
 
 
+def _tree_fingerprint(repo: Path, base: str, head: str) -> dict[str, Any]:
+    """Delegate blob-pairs-v1, computed from all changed paths, independent of review selectors."""
+    raw = _git(repo, ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative",
+                      "--no-ext-diff", "--no-textconv", base, head, "--"])
+    fields = raw.removesuffix("\0").split("\0")
+    if len(fields) % 2:
+        raise ValueError("invalid tree diff")
+    digest = hashlib.sha256(b"delegate-blob-pairs-v1\n")
+    pairs = sorted(zip(fields[1::2], fields[::2]))
+    for name, metadata in pairs:
+        old_mode, new_mode, old_id, new_id, _ = metadata.removeprefix(":").split()
+        digest.update(f"{name}\0{old_mode} {old_id} {new_mode} {new_id}\n".encode())
+    return {"algorithm": "blob-pairs-v1", "sha256": digest.hexdigest(), "paths": [name for name, _ in pairs]}
+
+
 def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_digest: str = "",
                     previous_count: int = 0, expected_paths: list[str] | None = None,
-                    author_host: str | None = None) -> dict[str, Any]:
+                    author_host: str | None = None, verify_tree: Path | None = None) -> dict[str, Any]:
     backend = summary.get("backend")
     if summary.get("execution_status") != "completed" or not isinstance(backend, str) or backend not in VENDORS:
         return {"state": "failed", "reason": "Delegate review did not complete"}
@@ -105,6 +120,15 @@ def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_d
             or counts.get("suggestion", 0) != sum(f.get("severity") == "suggestion" for f in findings)
             or counts.get("other", 0) != 0):
         return {"state": "failed", "reason": "incomplete or mismatched review evidence"}
+    if verify_tree is not None and (
+        report.get("schema_version") != 1 or report.get("cleanup") != "confirmed"
+        or report.get("backend_started") is not True or baseline.get("mode") != "commits"
+        or not _cross_vendor(report, author_host)
+        or any(f.get("severity") not in ("blocking", "suggestion") for f in findings)
+        or bool(findings) != (report["review_outcome"] == "findings")
+        or scope["fingerprint"] != _tree_fingerprint(verify_tree, base, head)
+    ):
+        return {"state": "failed", "reason": "unverified pre-PR review"}
     recheck = report.get("recheck")
     unresolved = []
     if previous_digest:
@@ -134,8 +158,28 @@ def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_d
             "report_sha256": digest, "review_base": base, "unresolved": len(unresolved)}
 
 
+def _reuse(repo: Path, base: str, head: str, paths: list[str], candidate: dict[str, Any],
+           author: str | None) -> dict[str, Any] | None:
+    """Re-read only a registered full report. A CLI author hint cannot establish managed delivery."""
+    try:
+        source = candidate["author_host"]
+        if source not in VENDORS or (author is not None and source != author) or candidate["review_base"] != base:
+            return None
+        summary = {"backend": candidate["backend"], "report_path": candidate["report_path"],
+                   "criteria": "delivery-v2", "execution_status": "completed",
+                   "review_outcome": "findings" if candidate["suggestions"] else "no_findings_in_scope",
+                   "counts": {"blocking": 0, "suggestion": candidate["suggestions"]}}
+        result = _review_summary(summary, base, head, expected_paths=paths, author_host=source, verify_tree=repo)
+        if result["state"] == "passed" and result["report_sha256"] == candidate["report_sha256"]:
+            return {**result, "author_host": author, "cross_vendor_verified": author is not None, "reused": True}
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+        pass  # Missing, stale or malformed proof must follow the normal review path.
+    return None
+
+
 def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
-              previous: dict[str, Any] | None = None, *, author_host: str | None = None) -> dict[str, Any]:
+              previous: dict[str, Any] | None = None, *, author_host: str | None = None,
+              pre_review: bool = False, candidate: dict[str, Any] | None = None) -> dict[str, Any]:
     """Inspect the trusted local repository and review commit objects without checking out PR code."""
     if not is_valid_sha40(base_sha) or not is_valid_sha40(head_sha) or base_sha == head_sha:
         return {"state": "failed", "reason": "missing immutable PR target"}
@@ -158,6 +202,12 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
             return {"state": "failed", "reason": "empty or invalid PR comparison"}
         paths = sorted(filter(None, _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                                                 "--name-only", "-z", base, head_sha, "--"]).split("\0")))
+        if pre_review and base != base_sha:
+            return {"state": "failed", "reason": "base must be an ancestor of head"}
+        if candidate and not previous and not pre_review:
+            reused = _reuse(repo, base, head_sha, paths, candidate, author_host)
+            if reused:
+                return reused
         # Stable top-level selectors let a repair add tests within the same scope without widening the audit.
         roots = sorted(set(filter(None, _git(repo, ["ls-tree", "--name-only", "-z", base]).split("\0")))
                        | {path.split("/", 1)[0] for path in paths})
@@ -217,6 +267,7 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
                 return {"state": "failed", "reason": "AGY preflight probe timeout", "transient": True}
             return {"state": "failed", "reason": "Delegate review unavailable"}
         return _review_summary(json.loads(proc.stdout), base, head_sha, previous_digest=previous_digest,
-                               previous_count=previous_count, expected_paths=paths, author_host=author_host)
+                               previous_count=previous_count, expected_paths=paths, author_host=author_host,
+                               verify_tree=repo if pre_review else None)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
         return {"state": "failed", "reason": "Delegate review evidence unavailable"}

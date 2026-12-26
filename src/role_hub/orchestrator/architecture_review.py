@@ -18,6 +18,34 @@ _MAX_TRANSIENT_ATTEMPTS = 4
 _TRANSIENT_BACKOFF_SECS = (30, 60, 120)
 
 
+def pre_review(store: Any, proj: Any, base: str, head: str, author: str) -> dict[str, Any]:
+    """Only this local invocation can register an eligible full review, never an imported path."""
+    if (not proj.requires_arch_review or author not in VENDORS or not is_valid_sha40(base)
+            or not is_valid_sha40(head) or base == head):
+        return {"state": "failed", "reason": "invalid review target"}
+    key = f"pre_review:{head}"
+    store.set_poll_watermark(proj.project_id, key, {})
+    result = review_pr(proj.local_path, proj.repo, base, head, author_host=author, pre_review=True)
+    if (result.get("state") == "passed" and result.get("mode") == "full"
+            and result.get("cross_vendor_verified") is True and result.get("blocking") == 0):
+        store.set_poll_watermark(proj.project_id, key, {
+            **result, "repo": proj.repo, "branch": proj.staging_branch, "base": base, "head": head,
+        })
+    elif result.get("state") == "passed":
+        return {"state": "failed", "reason": "ineligible review"}
+    return result
+
+
+def _candidate(store: Any, proj: Any, base: str, head: str, branch: str) -> dict[str, Any] | None:
+    proof = store.get_poll_watermark(proj.project_id, f"pre_review:{head}")
+    if (isinstance(proof, dict) and proof.get("state") == "passed" and proof.get("mode") == "full"
+            and proof.get("repo") == proj.repo and proof.get("branch") == branch == proj.staging_branch
+            and proof.get("base") == base and proof.get("head") == head
+            and proof.get("cross_vendor_verified") is True and proof.get("blocking") == 0):
+        return proof
+    return None
+
+
 def _previous_review(prior: dict[str, Any], base: str, head: str, branch: str) -> dict[str, Any] | None:
     candidate = prior.get("previous_review") if prior.get("state") == "failed" else prior
     if (isinstance(candidate, dict) and candidate.get("state") == "blocked"
@@ -54,6 +82,8 @@ def review_label(evidence: dict[str, Any]) -> str:
 
 def _receipt(evidence: dict[str, Any]) -> str:
     mode = "定向复审" if evidence.get("mode") == "recheck" else "完整审查"
+    if evidence.get("reused"):
+        mode = "完整审查（复用开 PR 前的报告）"
     state = "通过" if evidence["state"] == "passed" else "阻断，待整改"
     # Only fixed fields and checked numeric counts belong in a public repository comment.
     return (f"RoleHub {review_label(evidence)} {mode}：**{state}**\n\n"
@@ -100,8 +130,9 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
         previous = dispatcher.store.get_poll_watermark(proj.project_id, key) or {}
         prior_block = _previous_review(previous, base, head, branch)
         async with dispatcher._architecture_review_lock:
+            candidate = None if previous else _candidate(dispatcher.store, proj, base, head, branch)
             result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head, prior_block,
-                                             author_host=_author_host(dispatcher, proj, raw))
+                                             author_host=_author_host(dispatcher, proj, raw), candidate=candidate)
         same_target = (
             previous.get("base") == base
             and previous.get("head") == head
