@@ -15,6 +15,7 @@ from role_hub.core.pr_approvals import (
     can_auto_execute_approval,
     evaluate_non_t4_ci_green,
     find_blocked_auto_paths,
+    is_t4_explicit_success_check,
     parse_pr_approval_policy,
 )
 
@@ -256,7 +257,33 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
                 merge_rule,
                 ["src/app.py"],
                 True,
-                (False, "wait", "t4_incomplete"),
+                (False, "wait", "t4_not_explicit_success"),
+            ),
+            (
+                "t4_skipped",
+                {
+                    "statusCheckRollup": [
+                        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "autopilot/t4-guard", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                    ]
+                },
+                merge_rule,
+                ["src/app.py"],
+                True,
+                (False, "wait", "t4_not_explicit_success"),
+            ),
+            (
+                "t4_neutral",
+                {
+                    "statusCheckRollup": [
+                        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "autopilot/t4-guard", "status": "COMPLETED", "conclusion": "NEUTRAL"},
+                    ]
+                },
+                merge_rule,
+                ["src/app.py"],
+                True,
+                (False, "wait", "t4_not_explicit_success"),
             ),
             (
                 "ci_fail",
@@ -282,3 +309,6 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
                     can_auto_execute_approval(snap, rule, policy, changed_paths=paths, arch_review_passed=arch_ok),
                     expected,
                 )
+
+        self.assertTrue(is_t4_explicit_success_check({"context": "autopilot/t4-guard", "state": "SUCCESS"}))
+        self.assertFalse(is_t4_explicit_success_check({"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}))

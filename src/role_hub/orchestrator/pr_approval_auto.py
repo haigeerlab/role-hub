@@ -100,7 +100,14 @@ async def execute_auto_pr_approval(
 
     if action_kind == ApprovalActionKind.APPROVE_T4:
         try:
-            await dispatcher.github.acomment_pr_review_once(proj.repo, pr_number, detail)
+            await dispatcher.github.acomment_pr_review_once(
+                proj.repo,
+                pr_number,
+                detail,
+                expected_base_ref=expected_base,
+                expected_base_sha=expected_base_sha,
+                expected_head_sha=expected_head_sha,
+            )
         except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
             dispatcher._audit(
                 "pr_auto_t4_failed",

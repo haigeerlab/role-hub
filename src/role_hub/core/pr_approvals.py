@@ -55,6 +55,7 @@ __all__ = [
     "evaluate_pr_approvals",
     "filter_notified_watermark",
     "find_blocked_auto_paths",
+    "is_t4_explicit_success_check",
     "is_t4_incomplete_check",
     "is_t4_pending_check",
     "parse_iso_utc_ts",
@@ -110,6 +111,17 @@ def is_t4_pending_check(check: dict[str, Any]) -> bool:
         or status in _T4_PENDING_STATES
         or "/t4-approve" in description
     )
+
+
+def is_t4_explicit_success_check(check: dict[str, Any]) -> bool:
+    """Return True only when a T4 guard check explicitly succeeded (never SKIPPED/NEUTRAL)."""
+    if not _is_t4_check(check):
+        return False
+    if "status" in check or "conclusion" in check:
+        status_u = str(check.get("status") or "").strip().upper()
+        concl_u = str(check.get("conclusion") or "").strip().upper()
+        return (not status_u or status_u == "COMPLETED") and concl_u == "SUCCESS"
+    return str(check.get("state") or "").strip().upper() == "SUCCESS"
 
 
 def is_t4_incomplete_check(check: dict[str, Any]) -> bool:
@@ -424,8 +436,8 @@ def can_auto_execute_approval(
     else:
         if len(rule.actions) != 1 or rule.actions[0] not in MERGE_ACTION_METHODS:
             return False, "fallback_manual", "invalid_auto_action"
-        if any(is_t4_incomplete_check(item) for item in pr.checks):
-            return False, "wait", "t4_incomplete"
+        if any(_is_t4_check(item) and not is_t4_explicit_success_check(item) for item in pr.checks):
+            return False, "wait", "t4_not_explicit_success"
         if rule.require_ci_green:
             ci_ok, ci_reason = evaluate_ci_green(
                 pr.checks, allow_empty_checks=rule.allow_empty_checks

@@ -59,9 +59,22 @@ class TestPrApprovalsAutoOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.gh_calls.append(argv)
             if argv[1:3] == ["pr", "list"]:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(self.open_prs), stderr="")
-            if argv[1:3] == ["pr", "view"] and "comments,isCrossRepository" in argv:
+            if argv[1:3] == ["pr", "view"] and any("comments,isCrossRepository" in arg for arg in argv):
+                target = self.pr_view_override or {}
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"isCrossRepository": False, "comments": []}), stderr=""
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "isCrossRepository": False,
+                            "state": "OPEN",
+                            "baseRefName": target.get("baseRefName", "main"),
+                            "baseRefOid": target.get("baseRefOid", SHA_B),
+                            "headRefOid": target.get("headRefOid", SHA_A),
+                            "comments": [],
+                        }
+                    ),
+                    stderr="",
                 )
             if argv[1:3] == ["pr", "view"]:
                 self._pr_view_count += 1
@@ -346,3 +359,143 @@ projects:
             now_ts=1000,
         )
         self.assertEqual(failed, {"status": "fallback_manual", "reason": "merge_failed"})
+
+    async def test_codex_review_regressions(self) -> None:
+        # #1 comment_pr_review_once rejects drifted baseRefOid before commenting
+        calls: list[list[str]] = []
+
+        def drifted_gh(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            del timeout
+            calls.append(argv)
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "isCrossRepository": False,
+                        "state": "OPEN",
+                        "baseRefName": "main",
+                        "baseRefOid": "c" * 40,
+                        "headRefOid": SHA_A,
+                        "comments": [],
+                    }
+                ),
+                stderr="",
+            )
+
+        with self.assertRaises(RuntimeError):
+            GitHubAdapter(runner=drifted_gh).comment_pr_review_once(
+                "haigeerlab/arch-harness",
+                26,
+                "/t4-approve main:" + SHA_A[:12],
+                expected_base_ref="main",
+                expected_base_sha=SHA_B,
+                expected_head_sha=SHA_A,
+            )
+        self.assertFalse(any(c[1:3] == ["pr", "comment"] for c in calls))
+
+        # #2 Cold-start protects existing OPEN PR even before T4 appears, across base drift & >7 days
+        cold_proj = ProjectConfig(
+            project_id="cold-repo",
+            tg_chat_id=-100555,
+            repo="haigeerlab/cold-repo",
+            local_path=str(self.root),
+            worktree_root=str(self.root / "wt"),
+            deploy_workflow="",
+            announce_thread_id=1,
+            owner_tg_ids=frozenset({100}),
+            release_flow=False,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True,
+                cold_start_seed=True,
+                grace_period_sec=0,
+                auto_t4_timeout_sec=120,
+                allowed_base_refs=frozenset({"main"}),
+                require_arch_review=True,
+                rules=self.proj.pr_approvals.rules,
+            ),
+        )
+        self.dispatcher.projects["cold-repo"] = cold_proj
+        t4_checks = [
+            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"context": "autopilot/t4-guard", "state": "PENDING"},
+        ]
+        pr_no_t4 = self._ready_pr(number=61, statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS"}])
+        pr_merge_seed = self._ready_pr(number=62)
+        self._seed_arch_pass("cold-repo", 62, ["src/a.py"])
+        self.open_prs = [pr_no_t4, pr_merge_seed]
+        self.assertEqual(await self.sched.tick_pr_approval_poll(cold_proj, now_ts=1000), [])
+
+        # #6 Second tick with release_flow=False + require_arch_review=True must NOT auto-merge #62
+        tick2_res = await self.sched.tick_pr_approval_poll(cold_proj, now_ts=1200)
+        self.assertEqual(tick2_res, [])
+        self.assertFalse(any(c[1:3] in (["pr", "comment"], ["pr", "merge"]) for c in self.gh_calls))
+
+        # #2 After base drift & 10 days, #61 with T4 still falls back to manual; new head clears protection
+        new_base = "d" * 40
+        pr_61_later = self._ready_pr(number=61, baseRefOid=new_base, statusCheckRollup=t4_checks)
+        self.store.set_poll_watermark(
+            "cold-repo",
+            "pr_arch_review:61",
+            {"state": "passed", "base": new_base, "head": SHA_A, "branch": "main", "changed_paths": ["pyproject.toml"]},
+        )
+        self.open_prs = [pr_61_later]
+        self.pr_view_override = pr_61_later
+        later_res = await self.sched.tick_pr_approval_poll(cold_proj, now_ts=1000 + 10 * 86400)
+        self.assertEqual([r["pr_number"] for r in later_res], [61])
+        self.assertNotIn("auto_action", later_res[0])
+        self.assertFalse(any(c[1:3] in (["pr", "comment"], ["pr", "merge"]) for c in self.gh_calls))
+
+        # New headRefOid on #61 clears cold-start protection
+        new_head = "e" * 40
+        pr_61_new_head = self._ready_pr(
+            number=61, baseRefOid=new_base, headRefOid=new_head, statusCheckRollup=t4_checks
+        )
+        self.store.set_poll_watermark(
+            "cold-repo",
+            "pr_arch_review:61",
+            {
+                "state": "passed",
+                "base": new_base,
+                "head": new_head,
+                "branch": "main",
+                "changed_paths": ["pyproject.toml"],
+            },
+        )
+        self.open_prs = [pr_61_new_head]
+        self.pr_view_override = pr_61_new_head
+        new_head_res = await self.sched.tick_pr_approval_poll(cold_proj, now_ts=1000 + 10 * 86400 + 60)
+        self.assertEqual(new_head_res[0]["auto_action"], "approve_t4")
+
+        # #4 External fork PR hits fallback_manual without being blocked by arch review
+        ext_pr = self._ready_pr(number=70, isCrossRepository=True, statusCheckRollup=t4_checks)
+        self.open_prs = [ext_pr]
+        ext_res = await self.sched.tick_pr_approval_poll(self.proj, now_ts=2000)
+        self.assertEqual([r["pr_number"] for r in ext_res], [70])
+        self.assertNotIn("auto_action", ext_res[0])
+        await self.dispatcher.flush_outbox_once()
+        ext_msgs = [p for m, p in self.tg_calls if m == "sendMessage" and "外部仓 PR" in str(p.get("text", ""))]
+        self.assertTrue(ext_msgs)
+        self.assertEqual(len(ext_msgs[-1]["reply_markup"]["inline_keyboard"]), 1)
+
+        # #5 T4 rerun IN_PROGRESS beyond timeout still emits timeout fallback card
+        rerun_pr = self._ready_pr(number=71, statusCheckRollup=t4_checks)
+        self._seed_arch_pass("arch-harness", 71, ["pyproject.toml"])
+        self.open_prs = [rerun_pr]
+        self.pr_view_override = rerun_pr
+        sent_res = await self.sched.tick_pr_approval_poll(self.proj, now_ts=3000)
+        self.assertEqual(sent_res[0]["auto_action"], "approve_t4")
+        in_prog_pr = self._ready_pr(
+            number=71,
+            statusCheckRollup=[
+                {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "autopilot/t4-guard", "status": "IN_PROGRESS", "conclusion": ""},
+            ],
+        )
+        self.open_prs = [in_prog_pr]
+        timeout_res = await self.sched.tick_pr_approval_poll(self.proj, now_ts=3200)
+        self.assertEqual([r["pr_number"] for r in timeout_res], [71])
+        await self.dispatcher.flush_outbox_once()
+        self.assertTrue(
+            any("T4 超时待处理" in str(p.get("text", "")) for m, p in self.tg_calls if m == "sendMessage")
+        )
