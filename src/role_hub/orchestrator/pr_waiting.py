@@ -34,8 +34,8 @@ def waiting_reason(snap: Any, raw: dict[str, Any], policy: Any) -> str | None:
 
 
 def notify_waiting(dispatcher: Any, proj: Any, snap: Any, raw: dict[str, Any],
-                   notified: dict[str, int], ts: int) -> None:
-    reason = waiting_reason(snap, raw, proj.pr_approvals)
+                   notified: dict[str, int], ts: int, *, reason: str | None = None) -> None:
+    reason = reason or waiting_reason(snap, raw, proj.pr_approvals)
     if reason is None:
         return
     key = f"waiting:{snap.number}:{snap.base_ref}:{snap.head_sha}:{reason}"

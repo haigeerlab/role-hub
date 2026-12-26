@@ -20,6 +20,7 @@ from role_hub.orchestrator.dispatcher import ProjectConfig, RoleHubDispatcher, l
 from role_hub.orchestrator.pr_approval_actions import execute_pr_approval_action
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
+from tests.orchestrator.test_pr_approvals_auto import CI_GREEN, T4_PENDING, PrAutoFixture
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -478,3 +479,29 @@ class TestPrApprovalsOrchestrator(unittest.IsolatedAsyncioTestCase):
             now_ts=2000,
         )
         self.assertFalse(rej["ok"])
+
+
+class TestT4StatusChanges(PrAutoFixture):
+    async def test_auto_t4_live_fault_or_strict_review_must_not_comment(self) -> None:
+        self._seed_arch_pass("arch-harness", 26, ["src/a.py"])
+        self.open_prs = [self._ready_pr(statusCheckRollup=[CI_GREEN, T4_PENDING])]
+        for live in (dict(T4_PENDING, state="FAILURE"),
+                     dict(T4_PENDING, description="待白名单审批人 Approve [t4-approval-required]")):
+            self.pr_view_override = self._ready_pr(statusCheckRollup=[CI_GREEN, live])
+            await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
+            self.assertFalse(any(c[1:3] in (["pr", "comment"], ["pr", "merge"]) for c in self.gh_calls))
+        self.assertEqual(self._pr_view_count, 2)
+
+    async def test_t4_timeout_without_commit_status_sends_only_one_notice(self) -> None:
+        self.open_prs = [self._ready_pr(statusCheckRollup=[CI_GREEN, T4_PENDING])]
+        self._seed_arch_pass("arch-harness", 26, ["src/a.py"])
+        await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
+        await self.dispatcher.flush_outbox_once()
+        self.tg_calls.clear()
+        self.open_prs = [self._ready_pr(statusCheckRollup=[CI_GREEN])]
+        for ts in (1010, 1121, 1130):
+            await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts)
+            await self.dispatcher.flush_outbox_once()
+        msgs = [p["text"] for m, p in self.tg_calls if m == "sendMessage"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("T4 超时待处理", msgs[0])

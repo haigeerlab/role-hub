@@ -78,7 +78,10 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 "url": "https://example.invalid/pr/175",
                 "headRefOid": "a" * 40,
                 "baseRefName": "main",
-                "statusCheckRollup": [{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
+                "statusCheckRollup": [{
+                    "context": "autopilot/t4-guard", "state": "PENDING",
+                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+                }],
             }
         ]
 
@@ -271,6 +274,56 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any(argv[1:3] == ["issue", "comment"] for argv in self.gh_calls[gh_before:]))
 
+    async def test_missing_t4_notice_waits_for_green_ci_and_never_offers_actions(self) -> None:
+        ci = {"name": "ci", "status": "IN_PROGRESS"}
+        self.open_prs[0]["statusCheckRollup"] = [ci]
+        await self.sched.tick_pr_approval_poll(self.proj, now_ts=999)
+        await self.dispatcher.flush_outbox_once()
+        self.assertEqual(self.tg_calls, [])
+        ci.update(status="COMPLETED", conclusion="SUCCESS")
+        for ts in (1000, 1001):
+            await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts)
+            await self.dispatcher.flush_outbox_once()
+        self.assertEqual(len(self.tg_calls), 1)
+        msg = self.tg_calls[0][1]
+        self.assertIn("T4 检查状态缺失", msg["text"])
+        self.assertNotIn("/t4-approve", msg["text"])
+        self.assertNotIn("callback_data", str(msg))
+
+    async def test_t4_fault_and_strict_review_notify_without_approval_then_recover(self) -> None:
+        guard = {"context": "autopilot/t4-guard", "state": "FAILURE", "description": "t4-guard [timeline-incomplete]"}
+        self.open_prs[0]["statusCheckRollup"] = [guard]
+        for ts, expected in ((1000, "检查失败"), (1002, "GitHub Review")):
+            await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts)
+            await self.dispatcher.flush_outbox_once()
+            msg = self.tg_calls[-1][1]
+            self.assertIn(expected, msg["text"])
+            self.assertNotIn("/t4-approve", msg["text"])
+            self.assertNotIn("callback_data", str(msg))
+            self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts + 1), [])
+            guard.update(state="PENDING", description="待白名单审批人 Approve [t4-approval-required]")
+        guard.update(description="请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]")
+        queued = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1004)
+        self.assertEqual([m["rule_id"] for m in queued], ["t4_guard_pending"])
+        await self.dispatcher.flush_outbox_once()
+        msg = self.tg_calls[-1][1]
+        self.assertIn("批准 T4", str(msg))
+        guard.update(state="FAILURE")
+        btn = msg["reply_markup"]["inline_keyboard"][0][0]
+        await self.dispatcher.handle_tg_update({
+            "update_id": 14,
+            "callback_query": {"id": "q_failed", "from": {"id": 100}, "data": btn["callback_data"],
+                               "message": {"message_id": 1, "chat": {"id": -100999}}},
+        })
+        for task in list(self.dispatcher._background_tasks):
+            await task
+        await self.dispatcher.flush_outbox_once()
+        self.assertFalse(self.gh_comment_bodies)
+        self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=1005), [])
+        guard.update(state="PENDING")
+        recovered = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1006)
+        self.assertEqual([m["rule_id"] for m in recovered], ["t4_guard_pending"])
+
     async def test_t4_stale_or_missing_base_requires_new_owner_confirmation(self) -> None:
         gh_before = len(self.gh_calls)
         for update_id, base in enumerate((None, "", "release/stable"), 10):
@@ -320,6 +373,8 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a["pr_number"] for a in alert1], [175])
         self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060), [])
         self.open_prs[0]["baseRefName"] = "release/stable"
+        self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=1110), [])
+        pending_checks[0]["description"] = "请评论 /t4-approve release/stable:aaaaaaaaaaaa 放行 [t4-approval-required]"
         alert2 = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1120)
         self.assertEqual([a["pr_number"] for a in alert2], [175])
 
@@ -474,18 +529,21 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
                 "url": "https://example.invalid/pr/176",
                 "headRefOid": "",
                 "baseRefName": "main",
-                "statusCheckRollup": [{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
+                "statusCheckRollup": [{
+                    "context": "autopilot/t4-guard", "state": "PENDING",
+                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+                }],
             }
         ]
         alert_no_sha = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
-        self.assertEqual([a["pr_number"] for a in alert_no_sha], [176])
+        self.assertEqual(alert_no_sha, [])
         await self.dispatcher.flush_outbox_once()
         btns = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]
         self.assertFalse(any("callback_data" in b for b in btns))
         self.open_prs[0]["headRefOid"] = "a" * 40
         self.open_prs[0]["baseRefName"] = ""
         alert_no_base = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060)
-        self.assertEqual([a["pr_number"] for a in alert_no_base], [176])
+        self.assertEqual(alert_no_base, [])
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any("callback_data" in b for b in self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]))
 

@@ -42,6 +42,7 @@ __all__ = [
     "MERGE_ACTION_METHODS",
     "MIN_AUTO_T4_TIMEOUT_SEC",
     "RULE_REGISTRY",
+    "T4_CONTEXT",
     "ApprovalActionKind",
     "ApprovalExecutionMode",
     "ApprovalMatch",
@@ -60,25 +61,14 @@ __all__ = [
     "is_t4_pending_check",
     "parse_iso_utc_ts",
     "parse_pr_approval_policy",
+    "t4_guard_state",
     "update_ready_since_map",
 ]
 
 ALLOWED_MERGE_STATE_STATUSES = frozenset({"CLEAN", "HAS_HOOKS"})
 _CHECKRUN_PASS_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
-_T4_PENDING_STATES = frozenset({"action_required", "pending", "failure"})
-_T4_INCOMPLETE_STATES = frozenset(
-    {
-        "action_required",
-        "pending",
-        "failure",
-        "error",
-        "queued",
-        "in_progress",
-        "waiting",
-        "requested",
-        "expected",
-    }
-)
+T4_CONTEXT = "autopilot/t4-guard"
+_T4_REASON = "[t4-approval-required]"
 
 
 @dataclass(frozen=True)
@@ -96,20 +86,12 @@ def _is_t4_check(check: dict[str, Any]) -> bool:
 
 
 def is_t4_pending_check(check: dict[str, Any]) -> bool:
-    """Return True if a GitHub statusCheckRollup item indicates a pending T4 guard check."""
-    if not _is_t4_check(check):
-        return False
-    state = str(check.get("state", "")).lower()
-    conclusion = str(check.get("conclusion", "")).lower()
-    status = str(check.get("status", "")).lower()
-    description = str(check.get("description", "")).lower()
-    if state == "success" or conclusion == "success":
-        return False
+    """Only Autopilot's explicit pending Commit Status can request approval."""
     return (
-        state in _T4_PENDING_STATES
-        or conclusion in _T4_PENDING_STATES
-        or status in _T4_PENDING_STATES
-        or "/t4-approve" in description
+        check.get("context") == T4_CONTEXT
+        and str(check.get("state")).upper() == "PENDING"
+        and not check.get("status") and not check.get("conclusion")
+        and str(check.get("description")).endswith(_T4_REASON)
     )
 
 
@@ -117,6 +99,12 @@ def is_t4_explicit_success_check(check: dict[str, Any]) -> bool:
     """Return True only when a T4 guard check explicitly succeeded (never SKIPPED/NEUTRAL)."""
     if not _is_t4_check(check):
         return False
+    if check.get("context") == T4_CONTEXT:
+        return (
+            not check.get("status") and not check.get("conclusion")
+            and str(check.get("state")).upper() == "SUCCESS"
+            and _T4_REASON not in str(check.get("description"))
+        )
     if "status" in check or "conclusion" in check:
         status_u = str(check.get("status") or "").strip().upper()
         concl_u = str(check.get("conclusion") or "").strip().upper()
@@ -126,21 +114,33 @@ def is_t4_explicit_success_check(check: dict[str, Any]) -> bool:
 
 def is_t4_incomplete_check(check: dict[str, Any]) -> bool:
     """Return True if a T4 guard check exists and has not succeeded (blocks queued race)."""
-    if not _is_t4_check(check):
-        return False
-    state = str(check.get("state", "")).lower()
-    conclusion = str(check.get("conclusion", "")).lower()
-    status = str(check.get("status", "")).lower()
-    description = str(check.get("description", "")).lower()
-    if state == "success" or conclusion == "success":
-        return False
-    return (
-        state in _T4_INCOMPLETE_STATES
-        or conclusion in _T4_INCOMPLETE_STATES
-        or status in _T4_INCOMPLETE_STATES
-        or "/t4-approve" in description
-        or not (state or conclusion or status)
-    )
+    return _is_t4_check(check) and not is_t4_explicit_success_check(check)
+
+
+def t4_guard_state(pr: PrSnapshot) -> str:
+    """A successful workflow run can coexist with a pending Autopilot Commit Status."""
+    checks = [item for item in pr.checks if _is_t4_check(item)]
+    if not checks:
+        return "missing"
+    commits = [item for item in checks if item.get("context") == T4_CONTEXT]
+    for item in checks:
+        if any(str(item.get(key)).upper() in {"FAILURE", "ERROR"} for key in ("state", "conclusion", "status")):
+            return "failed"
+    if any(str(item.get("status")).upper() in {"QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+           for item in checks):
+        return "running"
+    if len(commits) != 1 or any(is_t4_incomplete_check(item) for item in checks if item is not commits[0]):
+        return "unknown"
+    guard = commits[0]
+    if is_t4_explicit_success_check(guard):
+        return "passed"
+    if is_t4_pending_check(guard):
+        command = format_t4_approval_command(pr.base_ref, pr.head_sha)
+        if command and guard["description"] == f"请评论 {command} 放行 {_T4_REASON}":
+            return "approval"
+        if guard["description"] == f"待白名单审批人 Approve {_T4_REASON}":
+            return "strict"
+    return "unknown"
 
 
 def evaluate_ci_green(
@@ -184,7 +184,7 @@ def _eval_t4_guard_pending(
     del now_ts, ready_since_ts, ignore_grace_period
     if pr.state != "OPEN" or (policy.skip_draft and pr.is_draft):
         return _RuleOutcome(match=None)
-    if not any(is_t4_pending_check(item) for item in pr.checks):
+    if t4_guard_state(pr) != "approval":
         return _RuleOutcome(match=None)
     return _RuleOutcome(
         match=ApprovalMatch(
@@ -209,8 +209,6 @@ def _eval_manual_merge_ready(
     if pr.state != "OPEN" or pr.is_draft or pr.has_auto_merge:
         return _RuleOutcome(match=None)
     if pr.labels & policy.ignore_labels:
-        return _RuleOutcome(match=None)
-    if any(is_t4_incomplete_check(item) for item in pr.checks):
         return _RuleOutcome(match=None)
     if rule.require_ci_green:
         ci_ok, _ = evaluate_ci_green(pr.checks, allow_empty_checks=rule.allow_empty_checks)
@@ -313,8 +311,15 @@ def evaluate_pr_approvals(
     ready_map = ready_since or {}
     raw_matches: list[ApprovalMatch] = []
     active_ready: set[str] = set()
+    guard_required = any(rule.enabled and rule.rule_id == "t4_guard_pending" for rule in policy.rules)
+    guard = t4_guard_state(pr)
+    merge_blocked = guard != "passed" and (guard_required or guard != "missing")
     for rule in policy.rules:
         if not rule.enabled:
+            continue
+        if merge_blocked and (
+            rule.rule_id == "manual_merge_ready" or any(a in MERGE_ACTION_METHODS for a in rule.actions)
+        ):
             continue
         evaluator = RULE_REGISTRY[rule.rule_id]
         r_key_candidate = f"{pr.number}:{rule.rule_id}:{pr.head_sha}"
@@ -427,6 +432,8 @@ def can_auto_execute_approval(
             return False, "fallback_manual", "t4_auto_merge_queued"
         if format_t4_approval_command(pr.base_ref, pr.head_sha) is None:
             return False, "fallback_manual", "invalid_t4_command"
+        if t4_guard_state(pr) != "approval":
+            return False, "wait", "t4_approval_unconfirmed"
         if rule.require_ci_green:
             ci_ok, ci_reason = evaluate_non_t4_ci_green(
                 pr.checks, allow_empty_checks=rule.allow_empty_checks
@@ -436,10 +443,10 @@ def can_auto_execute_approval(
     else:
         if len(rule.actions) != 1 or rule.actions[0] not in MERGE_ACTION_METHODS:
             return False, "fallback_manual", "invalid_auto_action"
-        t4_checks = [item for item in pr.checks if _is_t4_check(item)]
-        if any(not is_t4_explicit_success_check(item) for item in t4_checks):
+        guard = t4_guard_state(pr)
+        if guard not in {"passed", "missing"}:
             return False, "wait", "t4_not_explicit_success"
-        if not t4_checks and any(r.enabled and r.rule_id == "t4_guard_pending" for r in policy.rules):
+        if guard == "missing" and any(r.enabled and r.rule_id == "t4_guard_pending" for r in policy.rules):
             return False, "wait", "t4_check_missing"
         if rule.require_ci_green:
             ci_ok, ci_reason = evaluate_ci_green(
