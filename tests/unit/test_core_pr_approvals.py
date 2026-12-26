@@ -82,11 +82,39 @@ class TestCorePrApprovals(unittest.TestCase):
         self.assertTrue(snap.has_auto_merge)
         self.assertEqual(len(snap.checks), 1)
 
+    def test_t4_requires_current_positive_commit_status(self) -> None:
+        policy = PrApprovalPolicy.default_ai_collab()
+        pending = {
+            "context": "autopilot/t4-guard", "state": "PENDING",
+            "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+        }
+        check = {"name": "t4-guard / t4-guard", "status": "COMPLETED", "conclusion": "SUCCESS"}
+
+        def matches(checks):
+            snap = PrSnapshot.from_github_dict(_pr_dict(statusCheckRollup=checks))
+            return evaluate_pr_approvals(snap, policy, now_ts=2000, ignore_grace_period=True).matches
+
+        self.assertEqual(matches([check, pending])[0].actions, (ApprovalActionKind.APPROVE_T4,))
+        for checks in (
+            [dict(pending, state="FAILURE")], [dict(pending, state="ERROR")],
+            [dict(pending, description="待白名单审批人 Approve [t4-approval-required]")],
+            [dict(pending, description="请评论 /t4-approve main:bbbbbbbbbbbb 放行 [t4-approval-required]")],
+            [dict(pending, description="请评论 /t4-approve other:aaaaaaaaaaaa 放行 [t4-approval-required]")],
+            [dict(pending, description=None)], [dict(pending, description="审批 /t4-approve main:aaaaaaaaaaaa")],
+            [dict(pending, context="other/t4-guard")], [dict(pending, state="ACTION_REQUIRED")],
+            [dict(pending, status="COMPLETED", conclusion="SUCCESS")], [dict(pending, state="SUCCESS")],
+            [check], [pending, dict(check, conclusion="FAILURE")], [pending, dict(check, status="IN_PROGRESS")],
+            [pending, dict(pending, state="SUCCESS")], [dict(check, conclusion="SKIPPED")],
+            [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        ):
+            with self.subTest(checks=checks):
+                self.assertEqual(matches(checks), ())
+
     def test_t4_check_helpers(self) -> None:
         self.assertFalse(is_t4_pending_check({"name": "ci", "conclusion": "FAILURE"}))
-        self.assertTrue(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "PENDING"}))
-        self.assertTrue(is_t4_pending_check({"name": "t4_guard", "conclusion": "ACTION_REQUIRED"}))
-        self.assertTrue(
+        self.assertFalse(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "PENDING"}))
+        self.assertFalse(is_t4_pending_check({"name": "t4_guard", "conclusion": "ACTION_REQUIRED"}))
+        self.assertFalse(
             is_t4_pending_check({"context": "autopilot/t4-guard", "state": "ERROR", "description": "run /t4-approve"})
         )
         self.assertFalse(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "SUCCESS"}))
@@ -307,7 +335,10 @@ class TestCorePrApprovals(unittest.TestCase):
         t4_snap = PrSnapshot.from_github_dict(
             _pr_dict(
                 labels=["ui-review"],
-                statusCheckRollup=[{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
+                statusCheckRollup=[{
+                    "context": "autopilot/t4-guard", "state": "PENDING",
+                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+                }],
             )
         )
         ev_t4 = evaluate_pr_approvals(t4_snap, both_policy, now_ts=2000, ignore_grace_period=True)
@@ -321,7 +352,10 @@ class TestCorePrApprovals(unittest.TestCase):
             _pr_dict(
                 autoMergeRequest={"enabledAt": "2026-12-22T00:00:00Z"},
                 labels=["hold"],
-                statusCheckRollup=[{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
+                statusCheckRollup=[{
+                    "context": "autopilot/t4-guard", "state": "PENDING",
+                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+                }],
             )
         )
         ev_t4_hold = evaluate_pr_approvals(t4_with_auto_and_hold, both_policy, now_ts=2000, ignore_grace_period=True)

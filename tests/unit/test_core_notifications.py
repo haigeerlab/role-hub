@@ -231,10 +231,15 @@ class TestCoreNotifications(unittest.TestCase):
 
     def test_is_t4_pending_check(self) -> None:
         self.assertFalse(is_t4_pending_check({"name": "ci", "conclusion": "FAILURE"}))
-        self.assertTrue(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "PENDING"}))
-        self.assertTrue(is_t4_pending_check({"name": "t4_guard", "conclusion": "ACTION_REQUIRED"}))
-        self.assertTrue(is_t4_pending_check({"context": "t4-guard", "status": "pending"}))
-        self.assertTrue(
+        self.assertFalse(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "PENDING"}))
+        for description in ("请评论 /t4-approve main:aaaaaaaaaaaa 放行", "待白名单审批人 Approve"):
+            self.assertTrue(is_t4_pending_check({
+                "context": "autopilot/t4-guard", "state": "PENDING",
+                "description": f"{description} [t4-approval-required]",
+            }))
+        self.assertFalse(is_t4_pending_check({"name": "t4_guard", "conclusion": "ACTION_REQUIRED"}))
+        self.assertFalse(is_t4_pending_check({"context": "t4-guard", "status": "pending"}))
+        self.assertFalse(
             is_t4_pending_check({"context": "autopilot/t4-guard", "state": "ERROR", "description": "run /t4-approve"})
         )
         self.assertFalse(is_t4_pending_check({"context": "autopilot/t4-guard", "state": "SUCCESS"}))

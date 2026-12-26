@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from role_hub.core.parsers import is_valid_sha40
+from role_hub.core.pr_approvals import T4_CONTEXT
 
 PR_STATUS_JSON_FIELDS = (
     "number,title,body,url,state,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,"
@@ -15,6 +17,27 @@ PR_STATUS_JSON_FIELDS = (
     "labels,createdAt,updatedAt,isCrossRepository,statusCheckRollup,files"
 )
 ALLOWED_MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
+
+
+def _fill_t4_description(run_fn: Callable[..., Any], repo: str, pr: dict[str, Any]) -> None:
+    """gh pr list/view omit StatusContext.description. Only query a pending candidate."""
+    head = pr.get("headRefOid")
+    checks = pr.get("statusCheckRollup")
+    if not is_valid_sha40(head) or not isinstance(checks, list) or pr.get("isDraft"):
+        return
+    guards = [item for item in checks if isinstance(item, dict) and item.get("context") == T4_CONTEXT]
+    if len(guards) != 1 or str(guards[0].get("state")).upper() != "PENDING" or guards[0].get("description"):
+        return
+    try:
+        raw = run_fn(["api", f"repos/{repo}/commits/{head}/status"], timeout=10.0)
+        result = json.loads(raw.stdout)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError):
+        return  # Preserve missing evidence without aborting the other PRs.
+    if not isinstance(result, dict) or result.get("sha") != head or not isinstance(result.get("statuses"), list):
+        return
+    latest = [s for s in result["statuses"] if isinstance(s, dict) and s.get("context") == T4_CONTEXT]
+    if len(latest) == 1 and str(latest[0].get("state")).upper() == "PENDING":
+        guards[0]["description"] = latest[0].get("description")
 
 
 def list_open_prs_with_status(
@@ -41,7 +64,11 @@ def list_open_prs_with_status(
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"gh pr list returned invalid JSON: {exc}") from exc
-    return data if isinstance(data, list) else []
+    prs = data if isinstance(data, list) else []
+    for pr in prs:
+        if isinstance(pr, dict):
+            _fill_t4_description(run_fn, repo, pr)
+    return prs
 
 
 def get_pr_with_status(
@@ -67,7 +94,10 @@ def get_pr_with_status(
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"gh pr view returned invalid JSON: {exc}") from exc
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    _fill_t4_description(run_fn, repo, data)
+    return data
 
 
 def merge_pr(

@@ -26,6 +26,11 @@ from role_hub.orchestrator.scheduler import RoleHubScheduler
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+CI_GREEN = {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
+T4_PENDING = {
+    "context": "autopilot/t4-guard", "state": "PENDING",
+    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+}
 
 
 class _NoopAgy(AgyRunner):
@@ -33,7 +38,7 @@ class _NoopAgy(AgyRunner):
         super().__init__(agy_bin="agy")
 
 
-class TestPrApprovalsAutoOrchestrator(unittest.IsolatedAsyncioTestCase):
+class PrAutoFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -183,6 +188,9 @@ class TestPrApprovalsAutoOrchestrator(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+
+
+class TestPrApprovalsAutoOrchestrator(PrAutoFixture):
     async def test_config_rejects_auto_mode_without_arch_review(self) -> None:
         cfg_path = self.root / "projects.yaml"
         cfg_path.write_text(
@@ -208,15 +216,12 @@ projects:
 
     async def test_auto_t4_two_stage_loop_and_timeout_fallback(self) -> None:
         pending_t4_checks = [
-            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"context": "autopilot/t4-guard", "state": "PENDING"},
+            CI_GREEN, T4_PENDING,
+            {"name": "t4-guard / t4-guard", "status": "COMPLETED", "conclusion": "SUCCESS"},
         ]
         # Non-T4 CI running -> skip without starting review or commenting
         pr_waiting_ci = self._ready_pr(
-            statusCheckRollup=[
-                {"name": "ci", "status": "IN_PROGRESS", "conclusion": ""},
-                {"context": "autopilot/t4-guard", "state": "PENDING"},
-            ]
+            statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS", "conclusion": ""}, T4_PENDING]
         )
         self.open_prs = [pr_waiting_ci]
         self.pr_view_override = pr_waiting_ci
@@ -298,10 +303,7 @@ projects:
             ),
         )
         self.dispatcher.projects["safe-repo"] = safe_proj
-        t4_checks = [
-            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"context": "autopilot/t4-guard", "state": "PENDING"},
-        ]
+        t4_checks = [CI_GREEN, T4_PENDING]
 
         cases = (
             (30, {"statusCheckRollup": t4_checks}, ["pyproject.toml"], 1000),
@@ -416,10 +418,7 @@ projects:
             ),
         )
         self.dispatcher.projects["cold-repo"] = cold_proj
-        t4_checks = [
-            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"context": "autopilot/t4-guard", "state": "PENDING"},
-        ]
+        t4_checks = [CI_GREEN, T4_PENDING]
         pr_no_t4 = self._ready_pr(number=61, statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS"}])
         pr_merge_seed = self._ready_pr(number=62)
         self._seed_arch_pass("cold-repo", 62, ["src/a.py"])
@@ -448,8 +447,9 @@ projects:
 
         # New headRefOid on #61 clears cold-start protection
         new_head = "e" * 40
+        changed = dict(T4_PENDING, description=f"请评论 /t4-approve main:{new_head[:12]} 放行 [t4-approval-required]")
         pr_61_new_head = self._ready_pr(
-            number=61, baseRefOid=new_base, headRefOid=new_head, statusCheckRollup=t4_checks
+            number=61, baseRefOid=new_base, headRefOid=new_head, statusCheckRollup=[CI_GREEN, changed]
         )
         self.store.set_poll_watermark(
             "cold-repo",
@@ -501,10 +501,7 @@ projects:
         )
 
     async def test_round2_cold_start_and_external_regressions(self) -> None:
-        t4_checks = [
-            {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"context": "autopilot/t4-guard", "state": "PENDING"},
-        ]
+        t4_checks = [CI_GREEN, T4_PENDING]
         # Fix #2 & #3: release_flow=True cold start protects existing merge PR on tick 2 & notifies external PR
         rf_proj = ProjectConfig(
             project_id="rf-cold", tg_chat_id=-100555, repo="haigeerlab/rf-cold", local_path=str(self.root),

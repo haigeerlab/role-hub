@@ -17,9 +17,10 @@ from role_hub.core.pr_approvals import (
     ApprovalExecutionMode,
     PrSnapshot,
     can_auto_execute_approval,
+    evaluate_ci_green,
     evaluate_pr_approvals,
     filter_notified_watermark,
-    is_t4_explicit_success_check,
+    t4_guard_state,
     update_ready_since_map,
 )
 from role_hub.orchestrator import (
@@ -186,19 +187,24 @@ async def tick_pr_approval_poll(
                 if match.rule_id in cold_start_rules and not proj.release_flow and not skip_ext_auto_seed:
                     notified[_match_dedupe_key(match.dedupe_key, raw_pr, proj)] = ts
 
+        guard = t4_guard_state(snap)
+        awaiting_result = False
         if snap.state == "OPEN":
             t4_key = _match_dedupe_key(
                 f"{snap.number}:t4_guard_pending:{snap.base_ref}:{snap.head_sha}",
                 raw_pr,
                 proj,
             )
+            if guard in {"failed", "strict"}:
+                notified.pop(t4_key, None)  # A new approval on this head must be announced after recovery.
             if t4_key in auto_t4_sent:
-                if any(is_t4_explicit_success_check(item) for item in snap.checks):
+                awaiting_result = guard in {"missing", "running"}
+                if guard == "passed":
                     auto_t4_sent.pop(t4_key, None)
                 elif (
                     t4_key not in notified
                     and (ts - int(auto_t4_sent[t4_key])) >= policy.auto_t4_timeout_sec
-                    and not any(m.rule_id == "t4_guard_pending" for m in eval_res.matches)
+                    and awaiting_result
                 ):
                     timeout_note = (
                         f"已自动评论 /t4-approve，但超过 {policy.auto_t4_timeout_sec}s 仍未转绿，请人工核查。"
@@ -216,8 +222,18 @@ async def tick_pr_approval_poll(
                     notified[t4_key] = ts
                     alerted.append({"pr_number": snap.number, "rule_id": "t4_guard_pending", "dedupe_key": t4_key})
 
-        if proj.requires_arch_review and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False):
-            pr_waiting.notify_waiting(dispatcher, proj, snap, raw_pr, notified, ts)
+        notice = None
+        if "t4_guard_pending" in rules_by_id and snap.state == "OPEN" and not (policy.skip_draft and snap.is_draft):
+            notice = {
+                "failed": "T4 检查失败，请查看 GitHub 检查详情并修复",
+                "unknown": "T4 状态或审批目标无法确认，请核对 GitHub 检查结果",
+                "strict": "T4 需要白名单非作者在 GitHub Review 中批准",
+            }.get(guard)
+            if guard == "missing" and evaluate_ci_green(snap.checks)[0]:
+                notice = "T4 检查状态缺失，请核对 GitHub 检查结果"
+        waiting = proj.requires_arch_review and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False)
+        if not awaiting_result and (notice or waiting):
+            pr_waiting.notify_waiting(dispatcher, proj, snap, raw_pr, notified, ts, reason=notice)
 
         version_files = {"pyproject.toml", "package.json", "VERSION", "plugin.json"}
         version_change = proj.release_flow and any(

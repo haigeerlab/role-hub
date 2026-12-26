@@ -38,6 +38,37 @@ from role_hub.core.models import ErrorCode, ok_envelope
 
 
 class TestAdapters(unittest.TestCase):
+    def test_t4_pending_description_fetched_only_for_candidate_head(self) -> None:
+        head = "a" * 40
+        calls = []
+        status = {"context": "autopilot/t4-guard", "state": "PENDING"}
+        desc = "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]"
+        pr = {"number": 3, "headRefOid": head, "statusCheckRollup": [status]}
+        payload = {"sha": head, "statuses": [dict(status, state="pending", description=desc)]}
+
+        def run(argv, timeout):
+            calls.append(argv)
+            if argv[1] == "api":
+                self.assertEqual(argv[2], f"repos/org/proj/commits/{head}/status")
+                result = payload
+            elif argv[2] == "list":
+                result = [pr, dict(pr, statusCheckRollup=[dict(status, state="SUCCESS")]),
+                          dict(pr, statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS"}])]
+            else:
+                result = pr
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(result))
+
+        gh = GitHubAdapter(runner=run)
+        prs = gh.list_open_prs_with_status("org/proj")
+        self.assertEqual(prs[0]["statusCheckRollup"][0].get("description"), desc)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(gh.get_pr_with_status("org/proj", 3)["statusCheckRollup"][0].get("description"), desc)
+        payload["sha"] = "b" * 40
+        self.assertFalse(gh.get_pr_with_status("org/proj", 3)["statusCheckRollup"][0].get("description"))
+        payload["sha"] = head
+        payload["statuses"][0]["state"] = "failure"
+        self.assertFalse(gh.get_pr_with_status("org/proj", 3)["statusCheckRollup"][0].get("description"))
+
     def test_telegram_prefix_and_redaction(self) -> None:
         fake_tok = "12345678" + ":" + "mock_fake_tg_secret_987654"
         sent: list[dict[str, object]] = []

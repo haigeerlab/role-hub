@@ -342,9 +342,13 @@ class TestTgNoiseControl(unittest.IsolatedAsyncioTestCase):
             {
                 "number": 172,
                 "title": "Update t4-guard",
+                "baseRefName": "main",
                 "url": "https://ex/pr/172",
                 "headRefOid": "a" * 40,
-                "statusCheckRollup": [{"context": "autopilot/t4-guard", "state": "ACTION_REQUIRED"}],
+                "statusCheckRollup": [{
+                    "context": "autopilot/t4-guard", "state": "PENDING",
+                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+                }],
             },
             {
                 "number": 173,

@@ -21,6 +21,10 @@ from role_hub.core.pr_approvals import (
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+T4_PENDING = {
+    "context": "autopilot/t4-guard", "state": "PENDING",
+    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
+}
 
 
 def _pr_dict(**overrides: object) -> dict[str, object]:
@@ -155,10 +159,10 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
     def test_evaluate_non_t4_ci_and_blocked_paths(self) -> None:
         checks = (
             {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-            {"context": "autopilot/t4-guard", "state": "PENDING"},
+            T4_PENDING,
         )
         self.assertEqual(evaluate_non_t4_ci_green(checks), (True, "1_passed"))
-        only_t4 = ({"context": "autopilot/t4-guard", "state": "PENDING"},)
+        only_t4 = (T4_PENDING,)
         self.assertEqual(evaluate_non_t4_ci_green(only_t4), (False, "no_checks"))
         self.assertEqual(evaluate_non_t4_ci_green(only_t4, allow_empty_checks=True), (True, "no_checks_allowed"))
 
@@ -194,7 +198,7 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
         base_t4_raw = _pr_dict(
             statusCheckRollup=[
                 {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-                {"context": "autopilot/t4-guard", "state": "PENDING"},
+                T4_PENDING,
             ],
         )
         snap_t4 = PrSnapshot.from_github_dict(base_t4_raw)
@@ -217,6 +221,8 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
         )
 
         t4_cases = (
+            ("unverified_t4", {"statusCheckRollup": [dict(T4_PENDING, description=None)]},
+             ("wait", "t4_approval_unconfirmed")),
             ("closed", {"state": "CLOSED"}, ("fallback_manual", "pr_not_open")),
             ("draft", {"isDraft": True}, ("fallback_manual", "pr_is_draft")),
             ("fork", {"isCrossRepository": True}, ("fallback_manual", "cross_repository_pr")),
@@ -230,7 +236,7 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
                 {
                     "statusCheckRollup": [
                         {"name": "ci", "status": "IN_PROGRESS", "conclusion": ""},
-                        {"context": "autopilot/t4-guard", "state": "PENDING"},
+                        T4_PENDING,
                     ]
                 },
                 ("wait", "non_t4_ci:check_in_progress"),
@@ -266,7 +272,7 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
                 {
                     "statusCheckRollup": [
                         {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-                        {"context": "autopilot/t4-guard", "state": "PENDING"},
+                        T4_PENDING,
                     ]
                 },
                 merge_rule,
