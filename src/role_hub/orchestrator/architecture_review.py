@@ -11,6 +11,11 @@ from role_hub.core.notifications import NotificationTarget
 from role_hub.core.parsers import is_valid_sha40
 from role_hub.orchestrator import architecture_remediation
 
+_MAX_REVIEW_ATTEMPTS = 2
+_REVIEW_RETRY_COOLDOWN_SEC = 300
+_MAX_TRANSIENT_ATTEMPTS = 4
+_TRANSIENT_BACKOFF_SECS = (30, 60, 120)
+
 
 def _previous_review(prior: dict[str, Any], base: str, head: str, branch: str) -> dict[str, Any] | None:
     candidate = prior.get("previous_review") if prior.get("state") == "failed" else prior
@@ -61,14 +66,28 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
         prior_block = _previous_review(previous, base, head, branch)
         async with dispatcher._architecture_review_lock:
             result = await asyncio.to_thread(review_pr, proj.local_path, proj.repo, base, head, prior_block)
-        same_target = previous.get("base") == base and previous.get("head") == head
+        same_target = (
+            previous.get("base") == base
+            and previous.get("head") == head
+            and previous.get("branch") == branch
+        )
         attempts = int(previous.get("attempts", 0)) if same_target else 0
+        transient_attempts = int(previous.get("transient_attempts", 0)) if same_target else 0
+        is_transient = result.get("state") == "failed" and result.get("transient") is True
+        if is_transient:
+            transient_attempts += 1
+        else:
+            attempts += 1
         evidence = {**result, "base": base, "head": head, "branch": branch,
-                    "attempts": attempts + 1, "reviewed_at": int(time.time())}
+                    "attempts": attempts, "transient_attempts": transient_attempts,
+                    "reviewed_at": int(time.time())}
         if result["state"] in {"passed", "blocked"}:
             dispatcher.store.record_architecture_review(
                 proj.project_id, proj.repo, number, evidence, _receipt(evidence),
             )
+            wakeup = getattr(dispatcher, "_pr_poll_wakeup_projects", None)
+            if isinstance(wakeup, set):
+                wakeup.add(proj.project_id)
         else:
             if prior_block:
                 evidence["previous_review"] = prior_block
@@ -87,6 +106,10 @@ async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> 
                     reply_markup=architecture_remediation.review_buttons(dispatcher, proj, raw, issue),
                 )
             return
+        elif is_transient:
+            if transient_attempts < _MAX_TRANSIENT_ATTEMPTS:
+                return
+            text = f"⚠️ PR #{number} 架构师 / AGY 预检连续超时（{transient_attempts} 次），暂不提供审批按钮。"
         else:
             text = f"⚠️ PR #{number} 架构师 / AGY 审查未完成，暂不提供审批按钮。"
         dispatcher._enqueue_tg_alert(proj, text, disable_notification=True, target=NotificationTarget.ANNOUNCE)
@@ -107,9 +130,17 @@ def request_review(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> None:
     if prior.get("base") == base and prior.get("head") == head and prior.get("branch") == branch:
         if prior.get("state") in {"passed", "blocked"}:
             return
-        if (prior.get("state") == "failed" and (int(prior.get("attempts", 0)) >= 2
-                or time.time() - int(prior.get("reviewed_at", 0)) < 300)):
-            return
+        if prior.get("state") == "failed":
+            attempts = int(prior.get("attempts", 0))
+            transient_attempts = int(prior.get("transient_attempts", 0))
+            if attempts >= _MAX_REVIEW_ATTEMPTS or transient_attempts >= _MAX_TRANSIENT_ATTEMPTS:
+                return
+            if prior.get("transient") is True and transient_attempts > 0:
+                cooldown = _TRANSIENT_BACKOFF_SECS[min(transient_attempts - 1, len(_TRANSIENT_BACKOFF_SECS) - 1)]
+            else:
+                cooldown = _REVIEW_RETRY_COOLDOWN_SEC
+            if time.time() - int(prior.get("reviewed_at", 0)) < cooldown:
+                return
     ident = (proj.project_id, number)
     if ident in dispatcher._architecture_review_inflight:
         return
