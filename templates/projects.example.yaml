@@ -41,14 +41,30 @@ projects:
       allowed_base_refs: ["main"]
       delete_branch_on_merge: true
       confirm_before_merge: true
+      # Optional: decouple architect / AGY review from release_flow (always true when release_flow: true)
+      require_arch_review: false
+      # Optional: timeout waiting for t4-guard to turn green after auto /t4-approve comment
+      auto_t4_timeout_sec: 180
+      # Optional: paths that always fall back to manual Telegram approval (set [] to disable)
+      never_auto_approve_paths:
+        - ".github/workflows/**"
+        - ".github/autopilot.yml"
+        - ".gitlab/autopilot.yml"
+        - ".agent/config.json"
+        - "CONSTRAINTS.md"
+        - ".harness/manifest.json"
+        - "**/*.pem"
+        - "**/.env*"
       rules:
         - id: t4_guard_pending
           actions: [approve_t4]
+          execution_mode: manual # or auto_on_arch_pass (requires release_flow or require_arch_review)
         - id: manual_merge_ready
           require_ci_green: true
           allow_empty_checks: false
           require_mergeable: true
           actions: [merge_squash] # or [notify_only] for notify-only repos
+          execution_mode: manual # or auto_on_arch_pass (requires release_flow or require_arch_review)
         # Optional label-triggered approval rule:
         # - id: label_required
         #   labels: ["needs-approval", "ui-review"]

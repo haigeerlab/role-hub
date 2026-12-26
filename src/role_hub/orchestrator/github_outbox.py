@@ -12,7 +12,7 @@ async def deliver(dispatcher: Any, action: str, payload: dict[str, Any], issue_i
         )
     elif action == "review_comment":
         proj = dispatcher.projects.get(str(payload.get("project_id")))
-        if not proj or not proj.release_flow or payload.get("repo") != proj.repo:
+        if not proj or not proj.requires_arch_review or payload.get("repo") != proj.repo:
             raise RuntimeError("review comment project identity not verified")
         await dispatcher.github.acomment_pr_review_once(proj.repo, issue_id, payload["body"])
     elif action == "comment":

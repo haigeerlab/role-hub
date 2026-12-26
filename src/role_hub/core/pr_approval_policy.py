@@ -11,6 +11,19 @@ DEFAULT_IGNORE_LABELS: tuple[str, ...] = ("hold", "wip", "do-not-merge")
 DEFAULT_GRACE_PERIOD_SEC = 180
 DEFAULT_WATERMARK_RETENTION_SEC = 7 * 86400
 MAX_GRACE_PERIOD_SEC = 86400
+DEFAULT_AUTO_T4_TIMEOUT_SEC = 180
+MIN_AUTO_T4_TIMEOUT_SEC = 30
+MAX_AUTO_T4_TIMEOUT_SEC = 3600
+DEFAULT_NEVER_AUTO_APPROVE_PATHS: tuple[str, ...] = (
+    ".github/workflows/**",
+    ".github/autopilot.yml",
+    ".gitlab/autopilot.yml",
+    ".agent/config.json",
+    "CONSTRAINTS.md",
+    ".harness/manifest.json",
+    "**/*.pem",
+    "**/.env*",
+)
 KNOWN_APPROVAL_RULE_IDS = frozenset({"t4_guard_pending", "manual_merge_ready", "label_required"})
 
 _POLICY_ALLOWED_KEYS = frozenset(
@@ -23,6 +36,9 @@ _POLICY_ALLOWED_KEYS = frozenset(
         "allowed_base_refs",
         "delete_branch_on_merge",
         "confirm_before_merge",
+        "require_arch_review",
+        "never_auto_approve_paths",
+        "auto_t4_timeout_sec",
         "rules",
     }
 )
@@ -31,6 +47,7 @@ _RULE_ALLOWED_KEYS = frozenset(
         "id",
         "enabled",
         "actions",
+        "execution_mode",
         "require_ci_green",
         "allow_empty_checks",
         "require_mergeable",
@@ -38,6 +55,16 @@ _RULE_ALLOWED_KEYS = frozenset(
         "grace_period_sec",
     }
 )
+
+
+class ApprovalExecutionMode(str, Enum):
+    """Execution mode for one PR approval rule."""
+
+    MANUAL = "manual"
+    AUTO_ON_ARCH_PASS = "auto_on_arch_pass"
+
+
+_VALID_EXECUTION_MODE_VALUES = frozenset(mode.value for mode in ApprovalExecutionMode)
 
 
 class ApprovalActionKind(str, Enum):
@@ -66,6 +93,7 @@ class ApprovalRuleConfig:
     rule_id: str
     enabled: bool = True
     actions: tuple[ApprovalActionKind, ...] = (ApprovalActionKind.NOTIFY_ONLY,)
+    execution_mode: ApprovalExecutionMode = ApprovalExecutionMode.MANUAL
     require_ci_green: bool = True
     allow_empty_checks: bool = False
     require_mergeable: bool = True
@@ -85,6 +113,9 @@ class PrApprovalPolicy:
     allowed_base_refs: frozenset[str] = frozenset()
     delete_branch_on_merge: bool = True
     confirm_before_merge: bool = True
+    require_arch_review: bool = False
+    never_auto_approve_paths: tuple[str, ...] = DEFAULT_NEVER_AUTO_APPROVE_PATHS
+    auto_t4_timeout_sec: int = DEFAULT_AUTO_T4_TIMEOUT_SEC
     rules: tuple[ApprovalRuleConfig, ...] = ()
 
     @classmethod
@@ -261,10 +292,31 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
     cold_start_seed = _require_bool(raw, "cold_start_seed", True, "pr_approvals")
     delete_branch_on_merge = _require_bool(raw, "delete_branch_on_merge", True, "pr_approvals")
     confirm_before_merge = _require_bool(raw, "confirm_before_merge", True, "pr_approvals")
+    require_arch_review = _require_bool(raw, "require_arch_review", False, "pr_approvals")
 
     grace = raw.get("grace_period_sec", DEFAULT_GRACE_PERIOD_SEC)
     if type(grace) is not int or grace < 0 or grace > MAX_GRACE_PERIOD_SEC:
         raise ValueError(f"pr_approvals.grace_period_sec must be an int in [0, {MAX_GRACE_PERIOD_SEC}]")
+
+    auto_t4_timeout_sec = raw.get("auto_t4_timeout_sec", DEFAULT_AUTO_T4_TIMEOUT_SEC)
+    if (
+        type(auto_t4_timeout_sec) is not int
+        or auto_t4_timeout_sec < MIN_AUTO_T4_TIMEOUT_SEC
+        or auto_t4_timeout_sec > MAX_AUTO_T4_TIMEOUT_SEC
+    ):
+        raise ValueError(
+            "pr_approvals.auto_t4_timeout_sec must be an int in "
+            f"[{MIN_AUTO_T4_TIMEOUT_SEC}, {MAX_AUTO_T4_TIMEOUT_SEC}]"
+        )
+
+    if "never_auto_approve_paths" in raw:
+        never_auto_approve_paths = _require_str_list(
+            raw["never_auto_approve_paths"],
+            "pr_approvals.never_auto_approve_paths",
+            allow_empty=True,
+        )
+    else:
+        never_auto_approve_paths = DEFAULT_NEVER_AUTO_APPROVE_PATHS
 
     if "ignore_labels" in raw:
         ignore_labels = frozenset(
@@ -292,6 +344,9 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
                 allowed_base_refs=allowed_base_refs,
                 delete_branch_on_merge=delete_branch_on_merge,
                 confirm_before_merge=confirm_before_merge,
+                require_arch_review=require_arch_review,
+                never_auto_approve_paths=never_auto_approve_paths,
+                auto_t4_timeout_sec=auto_t4_timeout_sec,
                 rules=PrApprovalPolicy.default_ai_collab(staging_branch).rules,
             )
         return PrApprovalPolicy(enabled=False, allowed_base_refs=allowed_base_refs)
@@ -314,6 +369,17 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
         seen_ids.add(rid)
         r_enabled = _require_bool(item, "enabled", True, f"pr_approvals.rules[{rid}]")
         actions = _parse_actions(item.get("actions"), rid)
+        raw_mode = item.get("execution_mode", ApprovalExecutionMode.MANUAL.value)
+        if not isinstance(raw_mode, str) or raw_mode not in _VALID_EXECUTION_MODE_VALUES:
+            raise ValueError(f"unsupported execution_mode {raw_mode!r} in rule '{rid}'")
+        execution_mode = ApprovalExecutionMode(raw_mode)
+        if execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
+            if rid not in {"t4_guard_pending", "manual_merge_ready"}:
+                raise ValueError(f"rule '{rid}' does not support execution_mode 'auto_on_arch_pass'")
+            if len(actions) != 1 or ApprovalActionKind.NOTIFY_ONLY in actions:
+                raise ValueError(
+                    f"rule '{rid}' with execution_mode 'auto_on_arch_pass' requires exactly one executable action"
+                )
         default_ci_green = rid != "label_required"
         require_ci_green = _require_bool(item, "require_ci_green", default_ci_green, f"pr_approvals.rules[{rid}]")
         allow_empty_checks = _require_bool(item, "allow_empty_checks", False, f"pr_approvals.rules[{rid}]")
@@ -333,6 +399,7 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
                 rule_id=rid,
                 enabled=r_enabled,
                 actions=actions,
+                execution_mode=execution_mode,
                 require_ci_green=require_ci_green,
                 allow_empty_checks=allow_empty_checks,
                 require_mergeable=require_mergeable,
@@ -350,5 +417,8 @@ def parse_pr_approval_policy(entry: dict[str, Any], *, staging_branch: str) -> P
         allowed_base_refs=allowed_base_refs,
         delete_branch_on_merge=delete_branch_on_merge,
         confirm_before_merge=confirm_before_merge,
+        require_arch_review=require_arch_review,
+        never_auto_approve_paths=never_auto_approve_paths,
+        auto_t4_timeout_sec=auto_t4_timeout_sec,
         rules=tuple(parsed_rules),
     )

@@ -102,6 +102,45 @@ def merge_pr(
     run_fn(args, timeout=30.0)
 
 
+def comment_pr_review_once(
+    run_fn: Callable[..., Any],
+    write_body: Callable[[str], Path],
+    repo: str,
+    pr_number: int,
+    body: str,
+    *,
+    expected_base_ref: str | None = None,
+    expected_base_sha: str | None = None,
+    expected_head_sha: str | None = None,
+) -> None:
+    """Post a PR review/approval comment idempotently with optional live target verification."""
+    check_target = any(x is not None for x in (expected_base_ref, expected_base_sha, expected_head_sha))
+    fields = (
+        "comments,isCrossRepository,state,baseRefName,baseRefOid,headRefOid"
+        if check_target
+        else "comments,isCrossRepository"
+    )
+    result = run_fn(["pr", "view", str(pr_number), "--repo", repo, "--json", fields])
+    pr = json.loads(result.stdout)
+    if pr.get("isCrossRepository") is not False or not isinstance(pr.get("comments"), list):
+        raise RuntimeError("review comment PR identity not verified")
+    if check_target and (
+        pr.get("state") != "OPEN"
+        or (expected_base_ref is not None and pr.get("baseRefName") != expected_base_ref)
+        or (expected_base_sha is not None and pr.get("baseRefOid") != expected_base_sha)
+        or (expected_head_sha is not None and pr.get("headRefOid") != expected_head_sha)
+    ):
+        raise RuntimeError("review comment PR target drifted")
+    if any(comment.get("viewerDidAuthor") is True and comment.get("body") == body
+           for comment in pr["comments"] if isinstance(comment, dict)):
+        return
+    body_path = write_body(body)
+    try:
+        run_fn(["pr", "comment", str(pr_number), "--repo", repo, "--body-file", str(body_path)])
+    finally:
+        body_path.unlink(missing_ok=True)
+
+
 def close_registered_branch_prs(run_fn: Callable[..., Any], repo: str, branch: str, expected_head: str) -> None:
     """Close only open same-repository PRs for an already verified managed issue branch."""
     if not branch.startswith("rolehub/issue-") or not is_valid_sha40(expected_head):

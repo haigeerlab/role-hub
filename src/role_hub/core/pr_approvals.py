@@ -5,15 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from role_hub.core.parsers import is_valid_sha40
+from role_hub.core.parsers import format_t4_approval_command, is_valid_sha40
 from role_hub.core.pr_approval_policy import (
+    DEFAULT_AUTO_T4_TIMEOUT_SEC,
     DEFAULT_GRACE_PERIOD_SEC,
     DEFAULT_IGNORE_LABELS,
+    DEFAULT_NEVER_AUTO_APPROVE_PATHS,
     DEFAULT_WATERMARK_RETENTION_SEC,
     KNOWN_APPROVAL_RULE_IDS,
+    MAX_AUTO_T4_TIMEOUT_SEC,
     MAX_GRACE_PERIOD_SEC,
     MERGE_ACTION_METHODS,
+    MIN_AUTO_T4_TIMEOUT_SEC,
     ApprovalActionKind,
+    ApprovalExecutionMode,
     ApprovalMatch,
     ApprovalRuleConfig,
     PrApprovalPolicy,
@@ -22,25 +27,35 @@ from role_hub.core.pr_approval_policy import (
     parse_iso_utc_ts,
     parse_pr_approval_policy,
 )
+from role_hub.core.signoff import match_glob_patterns
 
 __all__ = [
     "ALLOWED_MERGE_STATE_STATUSES",
+    "DEFAULT_AUTO_T4_TIMEOUT_SEC",
     "DEFAULT_GRACE_PERIOD_SEC",
     "DEFAULT_IGNORE_LABELS",
+    "DEFAULT_NEVER_AUTO_APPROVE_PATHS",
     "DEFAULT_WATERMARK_RETENTION_SEC",
     "KNOWN_APPROVAL_RULE_IDS",
+    "MAX_AUTO_T4_TIMEOUT_SEC",
     "MAX_GRACE_PERIOD_SEC",
     "MERGE_ACTION_METHODS",
+    "MIN_AUTO_T4_TIMEOUT_SEC",
     "RULE_REGISTRY",
     "ApprovalActionKind",
+    "ApprovalExecutionMode",
     "ApprovalMatch",
     "ApprovalRuleConfig",
     "PrApprovalPolicy",
     "PrEvaluationResult",
     "PrSnapshot",
+    "can_auto_execute_approval",
     "evaluate_ci_green",
+    "evaluate_non_t4_ci_green",
     "evaluate_pr_approvals",
     "filter_notified_watermark",
+    "find_blocked_auto_paths",
+    "is_t4_explicit_success_check",
     "is_t4_incomplete_check",
     "is_t4_pending_check",
     "parse_iso_utc_ts",
@@ -96,6 +111,17 @@ def is_t4_pending_check(check: dict[str, Any]) -> bool:
         or status in _T4_PENDING_STATES
         or "/t4-approve" in description
     )
+
+
+def is_t4_explicit_success_check(check: dict[str, Any]) -> bool:
+    """Return True only when a T4 guard check explicitly succeeded (never SKIPPED/NEUTRAL)."""
+    if not _is_t4_check(check):
+        return False
+    if "status" in check or "conclusion" in check:
+        status_u = str(check.get("status") or "").strip().upper()
+        concl_u = str(check.get("conclusion") or "").strip().upper()
+        return (not status_u or status_u == "COMPLETED") and concl_u == "SUCCESS"
+    return str(check.get("state") or "").strip().upper() == "SUCCESS"
 
 
 def is_t4_incomplete_check(check: dict[str, Any]) -> bool:
@@ -335,6 +361,107 @@ def filter_notified_watermark(
     """Keep notified dedupe keys within the retention window to stop watermark resurrection."""
     cutoff = now_ts - retention_sec
     return {k: int(ts) for k, ts in notified.items() if int(ts) >= cutoff}
+
+
+def evaluate_non_t4_ci_green(
+    checks: tuple[dict[str, Any], ...],
+    *,
+    allow_empty_checks: bool = False,
+) -> tuple[bool, str]:
+    """Verify all non-t4-guard statusCheckRollup items are green."""
+    other_checks = tuple(item for item in checks if not _is_t4_check(item))
+    return evaluate_ci_green(other_checks, allow_empty_checks=allow_empty_checks)
+
+
+def find_blocked_auto_paths(
+    changed_paths: tuple[str, ...] | list[str] | None,
+    patterns: tuple[str, ...] | list[str],
+) -> tuple[bool, list[str], str]:
+    """Fail-closed check against never_auto_approve_paths using immutable diff paths."""
+    if not patterns:
+        return True, [], "no_blacklist"
+    if (
+        not isinstance(changed_paths, (tuple, list))
+        or not changed_paths
+        or any(not isinstance(p, str) or not p.strip() for p in changed_paths)
+    ):
+        return False, [], "missing_changed_paths"
+    hits = match_glob_patterns(list(changed_paths), list(patterns))
+    if hits:
+        return False, hits, "blocked_path"
+    return True, [], "ok"
+
+
+def can_auto_execute_approval(
+    pr: PrSnapshot,
+    rule: ApprovalRuleConfig,
+    policy: PrApprovalPolicy,
+    *,
+    changed_paths: tuple[str, ...] | list[str] | None,
+    arch_review_passed: bool,
+) -> tuple[bool, str, str]:
+    """Evaluate whether an approval rule may execute automatically after architect pass.
+
+    Returns (allowed, outcome_kind, reason) where outcome_kind is one of:
+    'execute' | 'wait' | 'fallback_manual'.
+    """
+    if rule.execution_mode != ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
+        return False, "fallback_manual", "manual_mode"
+    if pr.state != "OPEN":
+        return False, "fallback_manual", "pr_not_open"
+    if pr.is_draft:
+        return False, "fallback_manual", "pr_is_draft"
+    if pr.is_cross_repository:
+        return False, "fallback_manual", "cross_repository_pr"
+    if pr.labels & policy.ignore_labels:
+        return False, "fallback_manual", "ignored_label"
+    if not pr.base_ref or pr.base_ref not in policy.allowed_base_refs:
+        return False, "fallback_manual", "base_ref_not_allowed"
+    if not is_valid_sha40(pr.head_sha) or not is_valid_sha40(pr.base_sha):
+        return False, "fallback_manual", "invalid_sha"
+    if pr.review_decision == "CHANGES_REQUESTED":
+        return False, "fallback_manual", "changes_requested"
+
+    if rule.rule_id == "t4_guard_pending":
+        if pr.has_auto_merge:
+            return False, "fallback_manual", "t4_auto_merge_queued"
+        if format_t4_approval_command(pr.base_ref, pr.head_sha) is None:
+            return False, "fallback_manual", "invalid_t4_command"
+        if rule.require_ci_green:
+            ci_ok, ci_reason = evaluate_non_t4_ci_green(
+                pr.checks, allow_empty_checks=rule.allow_empty_checks
+            )
+            if not ci_ok:
+                return False, "wait", f"non_t4_ci:{ci_reason}"
+    else:
+        if len(rule.actions) != 1 or rule.actions[0] not in MERGE_ACTION_METHODS:
+            return False, "fallback_manual", "invalid_auto_action"
+        t4_checks = [item for item in pr.checks if _is_t4_check(item)]
+        if any(not is_t4_explicit_success_check(item) for item in t4_checks):
+            return False, "wait", "t4_not_explicit_success"
+        if not t4_checks and any(r.enabled and r.rule_id == "t4_guard_pending" for r in policy.rules):
+            return False, "wait", "t4_check_missing"
+        if rule.require_ci_green:
+            ci_ok, ci_reason = evaluate_ci_green(
+                pr.checks, allow_empty_checks=rule.allow_empty_checks
+            )
+            if not ci_ok:
+                return False, "wait", f"ci:{ci_reason}"
+        if rule.require_mergeable and (
+            pr.mergeable == "CONFLICTING"
+            or pr.merge_state_status not in ALLOWED_MERGE_STATE_STATUSES
+        ):
+            return False, "wait", "not_mergeable"
+
+    if not arch_review_passed:
+        return False, "wait", "arch_review_pending"
+
+    paths_ok, hits, path_reason = find_blocked_auto_paths(
+        changed_paths, policy.never_auto_approve_paths
+    )
+    if not paths_ok:
+        return False, "fallback_manual", f"blocked_path:{hits[0]}" if hits else path_reason
+    return True, "execute", "ok"
 
 
 def update_ready_since_map(

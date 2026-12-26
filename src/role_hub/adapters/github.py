@@ -346,22 +346,20 @@ class GitHubAdapter:
     async def acomment_issue(self, repo: str, issue_id: int, body: str) -> None:
         await asyncio.to_thread(self.comment_issue, repo, issue_id, body)
 
-    def comment_pr_review_once(self, repo: str, pr_number: int, body: str) -> None:
-        result = self._run(["pr", "view", str(pr_number), "--repo", repo, "--json", "comments,isCrossRepository"])
-        pr = json.loads(result.stdout)
-        if pr.get("isCrossRepository") is not False or not isinstance(pr.get("comments"), list):
-            raise RuntimeError("review comment PR identity not verified")
-        if any(comment.get("viewerDidAuthor") is True and comment.get("body") == body
-               for comment in pr["comments"] if isinstance(comment, dict)):
-            return
-        body_path = self._write_temp_body(body)
-        try:
-            self._run(["pr", "comment", str(pr_number), "--repo", repo, "--body-file", str(body_path)])
-        finally:
-            body_path.unlink(missing_ok=True)
+    def comment_pr_review_once(self, repo: str, pr_number: int, body: str, *, expected_base_ref: str | None = None,
+                               expected_base_sha: str | None = None, expected_head_sha: str | None = None) -> None:
+        github_pr.comment_pr_review_once(
+            self._run, self._write_temp_body, repo, pr_number, body, expected_base_ref=expected_base_ref,
+            expected_base_sha=expected_base_sha, expected_head_sha=expected_head_sha,
+        )
 
-    async def acomment_pr_review_once(self, repo: str, pr_number: int, body: str) -> None:
-        await asyncio.to_thread(self.comment_pr_review_once, repo, pr_number, body)
+    async def acomment_pr_review_once(self, repo: str, pr_number: int, body: str, *,
+                                      expected_base_ref: str | None = None, expected_base_sha: str | None = None,
+                                      expected_head_sha: str | None = None) -> None:
+        await asyncio.to_thread(
+            self.comment_pr_review_once, repo, pr_number, body, expected_base_ref=expected_base_ref,
+            expected_base_sha=expected_base_sha, expected_head_sha=expected_head_sha,
+        )
 
     def create_issue(
         self,
