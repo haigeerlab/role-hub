@@ -175,7 +175,7 @@ async def tick_pr_approval_poll(
             if evidence.get("state") == "blocked" and evidence.get("head") == snap.head_sha:
                 await architecture_remediation.schedule_remediation(dispatcher, proj, raw_pr, evidence)
 
-        if cold_start_rules:
+        if cold_start_rules and raw_pr.get("isCrossRepository") is False:
             seed_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ignore_grace_period=True)
             for match in seed_res.matches:
                 if match.rule_id in cold_start_rules and not proj.release_flow:
@@ -222,7 +222,7 @@ async def tick_pr_approval_poll(
         )
         for match in eval_res.matches:
             dedupe_key = _match_dedupe_key(match.dedupe_key, raw_pr, proj)
-            if match.rule_id in cold_start_rules or dedupe_key in notified:
+            if dedupe_key in notified:
                 continue
 
             rule_cfg = rules_by_id.get(match.rule_id)
@@ -233,6 +233,8 @@ async def tick_pr_approval_poll(
                 and rule_cfg.execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS
                 and proj.requires_arch_review
             )
+            if match.rule_id in cold_start_rules and not (is_auto and raw_pr.get("isCrossRepository") is not False):
+                continue
             if is_auto and rule_cfg is not None:
                 if raw_pr.get("isCrossRepository") is not False:
                     fallback_note = _fallback_reason_text("cross_repository_pr")
@@ -392,8 +394,9 @@ async def tick_pr_approval_poll(
             elif len(prs) >= 50:
                 next_cold_heads.append(entry)
     next_ready = update_ready_since_map(prev_ready, frozenset(active_ready), now_ts=ts)
+    completed_manual_seeds = cold_start_rules - cold_start_auto_rules
     completed_auto_seeds = cold_start_auto_rules if len(prs) < 50 else set()
-    next_seeded = sorted(prev_seeded | cold_start_rules | completed_auto_seeds)
+    next_seeded = sorted(prev_seeded | completed_manual_seeds | completed_auto_seeds)
     if (
         notified != raw_notified
         or auto_t4_sent != raw_auto_t4_sent

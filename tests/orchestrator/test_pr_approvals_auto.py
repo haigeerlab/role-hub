@@ -558,3 +558,33 @@ projects:
         self.assertEqual([r["pr_number"] for r in res51], [51])
         self.assertNotIn("auto_action", res51[0])
         self.assertFalse(any(c[1:3] == ["pr", "comment"] for c in self.gh_calls))
+
+        # Round-3 Fix #1 & #2: merge-only auto rule stays unseeded at 50 PRs; external merge PR notifies on tick 1
+        merge_only = ProjectConfig(
+            project_id="mo-cold", tg_chat_id=-100555, repo="haigeerlab/mo-cold", local_path=str(self.root),
+            worktree_root=str(self.root / "wt"), deploy_workflow="", announce_thread_id=1,
+            owner_tg_ids=frozenset({100}), release_flow=False,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True, cold_start_seed=True, grace_period_sec=0, allowed_base_refs=frozenset({"main"}),
+                require_arch_review=True, rules=(self.proj.pr_approvals.rules[1],),
+            ),
+        )
+        self.dispatcher.projects["mo-cold"] = merge_only
+        ext_merge = self._ready_pr(number=90, isCrossRepository=True)
+        self.open_prs = [ext_merge] + [
+            self._ready_pr(number=i, statusCheckRollup=[{"name": "ci", "status": "IN_PROGRESS"}]) for i in range(1, 50)
+        ]
+        ext_m_res = await self.sched.tick_pr_approval_poll(merge_only, now_ts=3000)
+        self.assertEqual([r["pr_number"] for r in ext_m_res], [90])
+        self.assertNotIn("auto_action", ext_m_res[0])
+        mo_wm = self.store.get_poll_watermark("mo-cold", "pr_approval") or {}
+        self.assertNotIn("manual_merge_ready", mo_wm.get("seeded_rules", []))
+        pr51_m = self._ready_pr(number=51)
+        self._seed_arch_pass("mo-cold", 51, ["src/a.py"])
+        self.open_prs = [pr51_m]
+        self.assertEqual(await self.sched.tick_pr_approval_poll(merge_only, now_ts=3060), [])
+        res51_m = await self.sched.tick_pr_approval_poll(merge_only, now_ts=3120)
+        self.assertEqual(res51_m, [])
+        mo_wm_after = self.store.get_poll_watermark("mo-cold", "pr_approval") or {}
+        self.assertIn("manual_merge_ready", mo_wm_after.get("seeded_rules", []))
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.gh_calls))
