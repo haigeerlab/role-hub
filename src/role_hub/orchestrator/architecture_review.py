@@ -31,13 +31,24 @@ def _receipt(evidence: dict[str, Any]) -> str:
             f"普通建议 {int(evidence['suggestions'])}。普通建议不阻断交付。")
 
 
-def approval_review_passed(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> bool:
-    if not proj.release_flow:
-        return True
+def get_passed_review_evidence(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not proj.requires_arch_review or raw.get("isCrossRepository") is not False:
+        return None
     evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"pr_arch_review:{raw.get('number')}") or {}
-    return (raw.get("isCrossRepository") is False and evidence.get("state") == "passed"
-            and evidence.get("base") == raw.get("baseRefOid")
-            and evidence.get("head") == raw.get("headRefOid") and evidence.get("branch") == raw.get("baseRefName"))
+    if (
+        evidence.get("state") == "passed"
+        and evidence.get("base") == raw.get("baseRefOid")
+        and evidence.get("head") == raw.get("headRefOid")
+        and evidence.get("branch") == raw.get("baseRefName")
+    ):
+        return evidence
+    return None
+
+
+def approval_review_passed(dispatcher: Any, proj: Any, raw: dict[str, Any]) -> bool:
+    if not proj.requires_arch_review:
+        return True
+    return get_passed_review_evidence(dispatcher, proj, raw) is not None
 
 
 async def _review(dispatcher: Any, proj: Any, raw: dict[str, Any], key: str) -> None:

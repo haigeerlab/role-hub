@@ -96,7 +96,8 @@ pip install -e ".[dev]"
   - **P3（抑制）**：超 600 字/10 行自动截断并附详情链接，空巡检无事不报，首次 Release/Issue 轮询静默 seed 不倒灌历史。
 - **可扩展 PR 人工审批与 TG 闭环（`pr_approvals`）**：在 `projects.yaml` 按项目声明启用规则（内置 `t4_guard_pending`、`manual_merge_ready`、`label_required`，支持扩展规则注册表）；`manual_merge_ready` 自动跳过已开启 `autoMergeRequest`、Draft 或带忽略标签（`hold`/`wip`/`do-not-merge`）的 PR，并在 `(pr, head_sha)` 持续绿灯且可合并满 `180s` 后推送审批卡；`label_required` 自动跳过 Draft（按 `skip_draft`）与忽略标签；`t4_guard_pending` 仅按 `skip_draft` 跳过 Draft（绝不因 `autoMergeRequest` 或忽略标签隐藏 T4 安全门禁）；非 T4 规则首次启用默认静默建基线，不刷屏历史 PR，存量直接呈现在置顶看板：
   - `t4_guard_pending`：Owner 点击后异步实时复查并提交完整 `/t4-approve <base_ref>:<head_sha12>` 评论，严禁混配一键合并动作；
-  - `manual_merge_ready`：默认支持 **60s 原点击 Owner 二次确认** 的 Squash 合并（`--match-head-commit`，严禁 `--admin`/`--auto`，Fork PR 自动跳过 `--delete-branch`），取消操作原子撤销对应的确认令牌；保守项目可设为 `actions: [notify_only]`。
+  - `manual_merge_ready`：默认支持 **60s 原点击 Owner 二次确认** 的 Squash 合并（`--match-head-commit`，严禁 `--admin`/`--auto`，Fork PR 自动跳过 `--delete-branch`），取消操作原子撤销对应的确认令牌；保守项目可设为 `actions: [notify_only]`；
+  - **架构师通过后自动闭环（可选，默认关闭）**：设置 `release_flow: true` 或 `pr_approvals.require_arch_review: true` 后，可对 `t4_guard_pending` / `manual_merge_ready` 显式配置 `execution_mode: auto_on_arch_pass`，在架构师 / AGY 审查通过且完成实时防 TOCTOU 核验后自动代评 `/t4-approve` 或受控合并（命中 `never_auto_approve_paths` 黑名单、外部/草稿/忽略标签/非白名单分支、或代评超 `auto_t4_timeout_sec` 未转绿时自动降级回 TG 人工审批卡；合入后发版授权卡仍保持人工点击）。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
 
 ## 标准化接入与桌面端工单

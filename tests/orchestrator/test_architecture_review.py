@@ -137,7 +137,9 @@ class TestArchitectureReview(unittest.TestCase):
                        "report_path": str(report_path), "counts": {"blocking": 0, "other": 0}}
             with patch("role_hub.adapters.architecture_review.tempfile.gettempdir", return_value=tmp):
                 report_path.write_text(json.dumps(report), encoding="utf-8")
-                self.assertEqual(_review_summary(summary, base, head)["state"], "passed")
+                evidence = _review_summary(summary, base, head)
+                self.assertEqual(evidence["state"], "passed")
+                self.assertEqual(evidence["changed_paths"], ["a.py"])
                 self.assertEqual(_review_summary(summary, base, "c" * 40)["state"], "failed")
                 report_path.write_text(json.dumps({**report, "unreviewed": ["b.py"]}), encoding="utf-8")
                 self.assertEqual(_review_summary(summary, base, head)["state"], "failed")
@@ -263,3 +265,51 @@ class TestArchitectureReviewIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         d.github.amerge_pr.assert_not_awaited()
         self.assertTrue(any(c.args[0] == "pr_action_rejected" for c in d._audit.call_args_list))
+
+    async def test_require_arch_review_decoupled_allows_review_comment_delivery(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from role_hub.adapters.store import RoleHubStore
+        from role_hub.core.pr_approvals import PrApprovalPolicy
+        from role_hub.orchestrator import github_outbox
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = RoleHubStore(Path(tmp.name) / "state.db")
+        self.addCleanup(store.close)
+        base, head = "a" * 40, "b" * 40
+        proj = ProjectConfig(
+            "service",
+            -100,
+            "owner/service",
+            tmp.name,
+            tmp.name,
+            release_flow=False,
+            pr_approvals=PrApprovalPolicy(enabled=True, require_arch_review=True),
+        )
+        self.assertTrue(proj.requires_arch_review)
+        store.set_poll_watermark(
+            "service",
+            "pr_arch_review:7",
+            {"state": "passed", "base": base, "head": head, "branch": "main", "changed_paths": ["src/a.py"]},
+        )
+        d = SimpleNamespace(
+            store=store,
+            projects={"service": proj},
+            github=SimpleNamespace(acomment_pr_review_once=AsyncMock()),
+        )
+        raw = {
+            "number": 7,
+            "baseRefOid": base,
+            "headRefOid": head,
+            "baseRefName": "main",
+            "isCrossRepository": False,
+        }
+        self.assertTrue(approval_review_passed(d, proj, raw))
+        await github_outbox.deliver(
+            d,
+            "review_comment",
+            {"project_id": "service", "repo": "owner/service", "body": "ok"},
+            7,
+        )
+        d.github.acomment_pr_review_once.assert_awaited_once_with("owner/service", 7, "ok")

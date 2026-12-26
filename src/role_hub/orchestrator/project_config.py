@@ -7,7 +7,11 @@ from pathlib import Path
 
 import yaml
 
-from role_hub.core.pr_approvals import PrApprovalPolicy, parse_pr_approval_policy
+from role_hub.core.pr_approvals import (
+    ApprovalExecutionMode,
+    PrApprovalPolicy,
+    parse_pr_approval_policy,
+)
 
 DEFAULT_SECURITY_GLOBS = (
     "CONSTRAINTS.md",
@@ -57,6 +61,10 @@ class ProjectConfig:
     def enables_role(self, role: str) -> bool:
         return not self.release_flow or role in {"product", "architect", "developer", "dev-feature", "dev-hotfix"}
 
+    @property
+    def requires_arch_review(self) -> bool:
+        return bool(self.release_flow or self.pr_approvals.require_arch_review)
+
 
 def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
     raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
@@ -96,6 +104,13 @@ def load_projects_config(config_path: str | Path) -> dict[str, ProjectConfig]:
         release_flow = entry.get("release_flow", False)
         if type(release_flow) is not bool:
             raise ValueError("release_flow must be a boolean")
+        if pr_approvals.enabled and any(
+            r.enabled and r.execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS
+            for r in pr_approvals.rules
+        ) and not (release_flow or pr_approvals.require_arch_review):
+            raise ValueError(
+                "pr_approvals auto_on_arch_pass requires release_flow or pr_approvals.require_arch_review"
+            )
         out[pid] = ProjectConfig(
             project_id=pid,
             tg_chat_id=chat_id,

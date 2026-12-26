@@ -83,8 +83,10 @@ def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_d
          "suggestion": redact_secrets(str(f.get("suggestion") or ""))[:400]}
         for f in unresolved + findings if f.get("severity") == "blocking"
     ][:10]
+    changed_paths = sorted(str(p) for p in (expected_paths if expected_paths is not None else paths))
     return {"state": "passed" if blocking == 0 else "blocked", "blocking": blocking,
             "reviewed": len(report["reviewed"]), "suggestions": counts.get("suggestion", 0), "findings": details,
+            "changed_paths": changed_paths,
             "mode": "recheck" if previous_digest else "full", "report_path": report_path,
             "report_sha256": digest, "review_base": base, "unresolved": len(unresolved)}
 

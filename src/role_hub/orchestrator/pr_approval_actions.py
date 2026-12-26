@@ -290,8 +290,8 @@ async def execute_pr_approval_action(
         _mark_terminal(dispatcher, chat_id, msg_id, detail, url)
         return error_envelope(ErrorCode.ERR_CONTRACT_INVALID, err_msg).to_dict()
 
-    if proj.release_flow and (act_payload.get("base_sha") != snap.base_sha
-                              or not approval_review_passed(dispatcher, proj, raw_pr)):
+    if proj.requires_arch_review and (act_payload.get("base_sha") != snap.base_sha
+                                      or not approval_review_passed(dispatcher, proj, raw_pr)):
         dispatcher._audit(
             "pr_action_rejected", project=proj.project_id, pr=pr_number, rule=rule_id,
             action=action_kind.value, user=from_id, reason="missing current architecture review",

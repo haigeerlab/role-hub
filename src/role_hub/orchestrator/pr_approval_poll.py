@@ -14,12 +14,40 @@ from role_hub.core.parsers import format_t4_approval_command
 from role_hub.core.pr_approvals import (
     MERGE_ACTION_METHODS,
     ApprovalActionKind,
+    ApprovalExecutionMode,
     PrSnapshot,
+    can_auto_execute_approval,
     evaluate_pr_approvals,
     filter_notified_watermark,
     update_ready_since_map,
 )
-from role_hub.orchestrator import architecture_remediation, architecture_review, pr_waiting, release_authorization
+from role_hub.orchestrator import (
+    architecture_remediation,
+    architecture_review,
+    pr_approval_auto,
+    pr_waiting,
+    release_authorization,
+)
+
+
+def _fallback_reason_text(reason: str) -> str:
+    if reason.startswith("blocked_path:"):
+        path = reason.split(":", 1)[1]
+        return f"命中高危护栏黑名单 `{path}`，已降级为人工审批。"
+    mapping = {
+        "missing_changed_paths": "缺少不可变变更路径证据，按 Fail-Closed 降级为人工审批。",
+        "t4_comment_failed": "自动评论 /t4-approve 失败，请人工处理。",
+        "merge_failed": "自动合并失败，请核对 PR 状态后人工处理。",
+        "pr_lookup_failed": "实时复核 PR 失败，已降级为人工审批。",
+        "ignored_label": "PR 命中忽略标签，未自动放行，请人工核查。",
+        "base_ref_not_allowed": "目标分支不在允许自动执行白名单，请人工核查。",
+        "pr_is_draft": "草稿 PR 不自动执行，请人工核查。",
+        "cross_repository_pr": "外部仓 PR 不自动执行，请人工核查。",
+        "t4_auto_merge_queued": "PR 已挂载 auto-merge，请先取消后人工处理。",
+        "changes_requested": "PR 存在 CHANGES_REQUESTED，未自动执行。",
+        "cold_start_t4": "冷启动存量 T4 PR 不自动放行，请人工确认。",
+    }
+    return mapping.get(reason, f"未满足自动执行条件（{reason}），已降级为人工审批。")
 
 
 def _build_pr_approval_buttons(
@@ -84,6 +112,8 @@ async def tick_pr_approval_poll(
     )
     wm = dispatcher.store.get_poll_watermark(proj.project_id, "pr_approval") or {}
     raw_notified = wm.get("notified") if isinstance(wm.get("notified"), dict) else {}
+    raw_auto_t4_sent = wm.get("auto_t4_sent") if isinstance(wm.get("auto_t4_sent"), dict) else {}
+    raw_cold_t4 = wm.get("cold_start_manual_keys") if isinstance(wm.get("cold_start_manual_keys"), dict) else {}
     prev_ready = wm.get("ready_since") if isinstance(wm.get("ready_since"), dict) else {}
     prev_seeded = (
         {str(r) for r in wm.get("seeded_rules", [])}
@@ -92,6 +122,8 @@ async def tick_pr_approval_poll(
     )
 
     notified = filter_notified_watermark(raw_notified, now_ts=ts)
+    auto_t4_sent = filter_notified_watermark(raw_auto_t4_sent, now_ts=ts)
+    cold_start_manual_keys = filter_notified_watermark(raw_cold_t4, now_ts=ts)
     cold_start_rules = (
         {
             r.rule_id
@@ -101,6 +133,19 @@ async def tick_pr_approval_poll(
         if policy.cold_start_seed
         else set()
     )
+    cold_start_t4_auto = (
+        {
+            r.rule_id
+            for r in policy.rules
+            if r.enabled
+            and r.rule_id == "t4_guard_pending"
+            and r.execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS
+            and r.rule_id not in prev_seeded
+        }
+        if policy.cold_start_seed
+        else set()
+    )
+    rules_by_id = {r.rule_id: r for r in policy.rules if r.enabled}
     active_ready: set[str] = set()
     alerted: list[dict[str, Any]] = []
 
@@ -112,7 +157,7 @@ async def tick_pr_approval_poll(
             continue
         eval_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ready_since=prev_ready)
         active_ready.update(eval_res.active_ready_keys)
-        if proj.release_flow:
+        if proj.requires_arch_review:
             evidence = dispatcher.store.get_poll_watermark(proj.project_id, f"pr_arch_review:{snap.number}") or {}
             if evidence.get("state") == "blocked" and evidence.get("head") == snap.head_sha:
                 await architecture_remediation.schedule_remediation(dispatcher, proj, raw_pr, evidence)
@@ -124,7 +169,15 @@ async def tick_pr_approval_poll(
                     if not proj.release_flow:
                         notified[match.dedupe_key] = ts
 
-        if proj.release_flow and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False):
+        if cold_start_t4_auto:
+            for match in eval_res.matches:
+                if match.rule_id in cold_start_t4_auto:
+                    seed_key = match.dedupe_key
+                    if proj.requires_arch_review:
+                        seed_key += ":" + str(raw_pr.get("baseRefOid") or "")
+                    cold_start_manual_keys[seed_key] = ts
+
+        if proj.requires_arch_review and (not eval_res.matches or raw_pr.get("isCrossRepository") is not False):
             pr_waiting.notify_waiting(dispatcher, proj, snap, raw_pr, notified, ts)
 
         version_files = {"pyproject.toml", "package.json", "VERSION", "plugin.json"}
@@ -135,11 +188,84 @@ async def tick_pr_approval_poll(
         )
         for match in eval_res.matches:
             dedupe_key = match.dedupe_key
-            if proj.release_flow:
+            if proj.requires_arch_review:
                 dedupe_key += ":" + str(raw_pr.get("baseRefOid") or "")
             if match.rule_id in cold_start_rules or dedupe_key in notified:
                 continue
-            if proj.release_flow and not architecture_review.approval_review_passed(dispatcher, proj, raw_pr):
+
+            rule_cfg = rules_by_id.get(match.rule_id)
+            fallback_note = ""
+            is_auto = bool(
+                rule_cfg is not None
+                and rule_cfg.execution_mode == ApprovalExecutionMode.AUTO_ON_ARCH_PASS
+                and proj.requires_arch_review
+            )
+            if is_auto and rule_cfg is not None:
+                if dedupe_key in cold_start_manual_keys:
+                    fallback_note = _fallback_reason_text("cold_start_t4")
+                elif match.rule_id == "t4_guard_pending" and dedupe_key in auto_t4_sent:
+                    elapsed = ts - int(auto_t4_sent[dedupe_key])
+                    if elapsed < policy.auto_t4_timeout_sec:
+                        continue
+                    fallback_note = (
+                        f"已自动评论 /t4-approve，但超过 {policy.auto_t4_timeout_sec}s 仍未转绿，请人工核查。"
+                    )
+                else:
+                    pre_ok, pre_kind, pre_reason = can_auto_execute_approval(
+                        snap,
+                        rule_cfg,
+                        policy,
+                        changed_paths=None,
+                        arch_review_passed=False,
+                    )
+                    del pre_ok
+                    if pre_kind == "wait" and pre_reason != "arch_review_pending":
+                        continue
+                    if pre_kind == "fallback_manual":
+                        fallback_note = _fallback_reason_text(pre_reason)
+                    elif not architecture_review.approval_review_passed(dispatcher, proj, raw_pr):
+                        architecture_review.request_review(dispatcher, proj, raw_pr)
+                        continue
+                    else:
+                        auto_res = await pr_approval_auto.execute_auto_pr_approval(
+                            dispatcher,
+                            proj,
+                            pr_number=snap.number,
+                            rule=rule_cfg,
+                            expected_base=snap.base_ref,
+                            expected_base_sha=snap.base_sha,
+                            expected_head_sha=snap.head_sha,
+                            fallback_url=snap.url,
+                            now_ts=ts,
+                        )
+                        status = auto_res.get("status")
+                        if status == "auto_t4_sent":
+                            auto_t4_sent[dedupe_key] = ts
+                            alerted.append(
+                                {
+                                    "pr_number": snap.number,
+                                    "rule_id": match.rule_id,
+                                    "dedupe_key": dedupe_key,
+                                    "auto_action": "approve_t4",
+                                }
+                            )
+                            continue
+                        if status == "auto_merged":
+                            notified[dedupe_key] = ts
+                            alerted.append(
+                                {
+                                    "pr_number": snap.number,
+                                    "rule_id": match.rule_id,
+                                    "dedupe_key": dedupe_key,
+                                    "auto_action": "merge",
+                                }
+                            )
+                            continue
+                        if status in {"wait", "stale"}:
+                            continue
+                        fallback_note = _fallback_reason_text(str(auto_res.get("reason") or "unknown"))
+
+            if proj.requires_arch_review and not architecture_review.approval_review_passed(dispatcher, proj, raw_pr):
                 architecture_review.request_review(dispatcher, proj, raw_pr)
                 continue
             release_version = (
@@ -150,6 +276,13 @@ async def tick_pr_approval_poll(
                 reason = f"发版 v{release_version} · {reason}"
             elif version_change:
                 reason = f"版本文件 PR · {reason}"
+            detail_parts: list[str] = []
+            if proj.requires_arch_review:
+                detail_parts.append("架构师 / AGY 已审查。")
+            if fallback_note:
+                detail_parts.append(fallback_note)
+            detail_parts.append(match.reason_detail)
+            reason_detail = "".join(detail_parts)
             if proj.tg_ui_mode == "html":
                 action_buttons = _build_pr_approval_buttons(dispatcher, proj, snap, match.rule_id, match.actions)
                 card, markup = format_pr_approval_html_card(
@@ -158,9 +291,7 @@ async def tick_pr_approval_poll(
                     snap.title,
                     snap.url,
                     reason_title=reason,
-                    reason_detail=(
-                        "架构师 / AGY 已审查。" + match.reason_detail if proj.release_flow else match.reason_detail
-                    ),
+                    reason_detail=reason_detail,
                     head_sha=snap.head_sha,
                     base_ref=snap.base_ref,
                     rule_id=match.rule_id,
@@ -204,13 +335,21 @@ async def tick_pr_approval_poll(
             )
 
     next_ready = update_ready_since_map(prev_ready, frozenset(active_ready), now_ts=ts)
-    next_seeded = sorted(prev_seeded | cold_start_rules)
-    if notified != raw_notified or next_ready != prev_ready or set(next_seeded) != prev_seeded:
+    next_seeded = sorted(prev_seeded | cold_start_rules | cold_start_t4_auto)
+    if (
+        notified != raw_notified
+        or auto_t4_sent != raw_auto_t4_sent
+        or cold_start_manual_keys != raw_cold_t4
+        or next_ready != prev_ready
+        or set(next_seeded) != prev_seeded
+    ):
         dispatcher.store.set_poll_watermark(
             proj.project_id,
             "pr_approval",
             {
                 "notified": notified,
+                "auto_t4_sent": auto_t4_sent,
+                "cold_start_manual_keys": cold_start_manual_keys,
                 "ready_since": next_ready,
                 "seeded_rules": next_seeded,
             },
