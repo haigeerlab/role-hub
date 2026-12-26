@@ -300,7 +300,10 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
             self.assertIn(expected, msg["text"])
             self.assertNotIn("/t4-approve", msg["text"])
             self.assertNotIn("callback_data", str(msg))
+            tg_before = len(self.tg_calls)
             self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts + 1), [])
+            await self.dispatcher.flush_outbox_once()
+            self.assertEqual(len(self.tg_calls), tg_before)
             guard.update(state="PENDING", description="待白名单审批人 Approve [t4-approval-required]")
         guard.update(description="请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]")
         queued = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1004)
@@ -521,31 +524,17 @@ class TestTgPhase1Display(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.flush_outbox_once()
         self.assertFalse(any(argv[1:3] == ["issue", "comment"] for argv in self.gh_calls[gh_before:]))
 
-        # 2) Scheduler omits approve button when headRefOid is missing
-        self.open_prs = [
-            {
-                "number": 176,
-                "title": "No SHA PR",
-                "url": "https://example.invalid/pr/176",
-                "headRefOid": "",
-                "baseRefName": "main",
-                "statusCheckRollup": [{
-                    "context": "autopilot/t4-guard", "state": "PENDING",
-                    "description": "请评论 /t4-approve main:aaaaaaaaaaaa 放行 [t4-approval-required]",
-                }],
-            }
-        ]
-        alert_no_sha = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1000)
-        self.assertEqual(alert_no_sha, [])
-        await self.dispatcher.flush_outbox_once()
-        btns = self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]
-        self.assertFalse(any("callback_data" in b for b in btns))
-        self.open_prs[0]["headRefOid"] = "a" * 40
-        self.open_prs[0]["baseRefName"] = ""
-        alert_no_base = await self.sched.tick_pr_approval_poll(self.proj, now_ts=1060)
-        self.assertEqual(alert_no_base, [])
-        await self.dispatcher.flush_outbox_once()
-        self.assertFalse(any("callback_data" in b for b in self.tg_calls[-1][1]["reply_markup"]["inline_keyboard"][0]))
+        # 2) Each incomplete target gets a new read-only notification for this PR.
+        pr = self.open_prs[0]
+        pr.update(number=176, title="Incomplete target", url="https://example.invalid/pr/176")
+        for ts, head, base in ((1000, "", "main"), (1060, "a" * 40, "")):
+            pr.update(headRefOid=head, baseRefName=base)
+            tg_before = len(self.tg_calls)
+            self.assertEqual(await self.sched.tick_pr_approval_poll(self.proj, now_ts=ts), [])
+            await self.dispatcher.flush_outbox_once()
+            self.assertEqual(len(self.tg_calls), tg_before + 1)
+            self.assertIn("PR #176", self.tg_calls[-1][1]["text"])
+            self.assertNotIn("callback_data", str(self.tg_calls[-1][1]))
 
         # 3) Cross-project owner in same chat CANNOT consume project A's one-shot button
         proj_b = ProjectConfig(
