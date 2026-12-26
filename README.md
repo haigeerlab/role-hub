@@ -46,7 +46,7 @@ pip install -e ".[dev]"
 - 受管开发工单完成后，网关核验角色的实际提交与专属干净工作树，推送对应分支并幂等创建带 `Refs #ID` 的 PR。CI 继续作为合并门禁。
 - 发布自动关单仅适用于 RoleHub 创建的工单、同仓合入目标分支的 PR（正文单独一行 `Refs #ID`）、真实通过的 CI 和包含对应合并提交的非草稿、非预发布 GitHub Release。关单由网关事务授权，跨仓协调母单在所有子单发布关闭后收口。
 - 已发布工单的受管工作树只有在干净且提交有合并依据时才能回收；不得丢弃发布后额外改动。
-- 启用 PR 审批规则时，需人工审批或合并的 PR 先使用本机 Delegate 的 AGY 后端对固定提交范围执行架构审查。报告必须完整且无阻断。目标分支、基础提交或 HEAD 变化会使旧审批失效。T4 人工审批继续遵循 Autopilot 门禁；RoleHub 的门禁覆盖通过其审批入口操作的 PR。
+- 启用 PR 审批规则时，需人工审批或合并的 PR 先使用本机 Delegate 对固定提交范围执行架构审查。受管开发将主开发宿主与交付 PR、提交和目标分支关联，审查时通过 `--author-host` 使用 Delegate 配置的审查后端。报告必须完整且无阻断。目标分支、基础提交或 HEAD 变化会使旧审批失效。T4 人工审批继续遵循 Autopilot 门禁；RoleHub 的门禁覆盖通过其审批入口操作的 PR。
 - 架构审查阻断的受管开发 PR 自动交回原工单整改。同仓、已登记的原 PR 与实际提交必须一致，最多两轮；外部或未登记 PR 显示人工整改通知。首轮完整审查，同基线、同范围的后续整改使用原报告定向复审，仅核验旧阻断和新增实质风险；审查范围、基线或提交历史变化及旧报告缺失时重新完整审查。普通建议不阻断。审查结论按固定提交在 PR 下留下简洁评论，具体问题在 TG 查看。非自动合并 PR 尚未满足条件时显示等待原因，满足条件后仍使用原审批门禁。
 - 版本文件变化的 PR 在合并授权卡标注发版版本。合并后，当前主干 CI 全绿且版本尚未发布时才生成独立的发布授权卡；Owner 点击后重新核对版本、目标提交与 CI。插件的 `auto-confirm` 继续调用已有 Autopilot 发布驱动，`human` 策略记录授权并提示人工发版。
 
@@ -62,8 +62,8 @@ pip install -e ".[dev]"
    - **交付 PR**：开发任务通过后，状态同步为 `✅ 开发完成`（重试成功为 `✅ 重试完成`）；网关核验提交与干净工作树，推送分支并幂等创建带 `Refs #ID` 的 PR，同时发送等待 CI 与合并门禁的通知。
 2. **PR 通过 CI**：
    - PR 提交后由仓库 CI 承担合并门禁；非自动合并 PR 在尚未满足合并条件时会提示等待原因，满足对应 `pr_approvals` 规则条件（如 `manual_merge_ready` 要求持续 CI 全绿且可合并满 `180s`，`t4_guard_pending` 为 T4 待审）后进入审批流。
-3. **需要时 AGY 审查与 Owner 授权**：
-   - 启用 `pr_approvals` 时，需人工审批或合并的 PR 先由本机 Delegate 的 AGY 后端对固定提交范围执行架构审查；若阻断且属受管开发 PR，自动交回原工单整改（最多 2 轮），目标分支、基础提交或 HEAD 变化会使旧审查与审批失效。
+3. **需要时架构审查与 Owner 授权**：
+   - 启用 `pr_approvals` 时，需人工审批或合并的 PR 先由本机 Delegate 对固定提交范围执行架构审查；若阻断且属受管开发 PR，自动交回原工单整改（最多 2 轮），目标分支、基础提交或 HEAD 变化会使旧审查与审批失效。
    - 审查无阻断后推送 PR 审批卡：T4 规则由 Owner 点击 `✅ 批准 T4` 实时复查并发表 `/t4-approve <base_ref>:<head_sha12>` 评论；合并规则由 Owner 点击合并按钮（如 `🚀 Squash 合并`）并在 60s 内完成原点击 Owner 二次确认后执行合并。
    - 若 PR 递增了版本文件，合并授权卡会标注发版版本；合入主干后若主干 CI 尚未全绿，先提示 `⏳ vX.Y.Z 发版待办 · 等待主干 CI 通过`，待主干 CI 全绿且版本未发布时推送独立发版授权卡（`📦 发版授权 vX.Y.Z`）。Owner 点击 `✅ 授权发布` 后重新核对版本、目标提交与 CI：插件 `auto-confirm` 自动调用 Autopilot 发版流程（完成后标记 `✅ 发版流程执行完成`，受阻标记 `⚠️ 发版执行受阻 · 等待重试`），`human` 策略记录授权并提示人工发版；检测到正式 Release 后发版卡更新为 `✅ 已发布`。
 4. **正式发布自动关单**：
@@ -97,7 +97,10 @@ pip install -e ".[dev]"
 - **可扩展 PR 人工审批与 TG 闭环（`pr_approvals`）**：在 `projects.yaml` 按项目声明启用规则（内置 `t4_guard_pending`、`manual_merge_ready`、`label_required`，支持扩展规则注册表）；`manual_merge_ready` 自动跳过已开启 `autoMergeRequest`、Draft 或带忽略标签（`hold`/`wip`/`do-not-merge`）的 PR，并在 `(pr, head_sha)` 持续绿灯且可合并满 `180s` 后推送审批卡；`label_required` 自动跳过 Draft（按 `skip_draft`）与忽略标签；`t4_guard_pending` 仅按 `skip_draft` 跳过 Draft（绝不因 `autoMergeRequest` 或忽略标签隐藏 T4 安全门禁）；非 T4 规则首次启用默认静默建基线，不刷屏历史 PR，存量直接呈现在置顶看板：
   - `t4_guard_pending`：Owner 点击后异步实时复查并提交完整 `/t4-approve <base_ref>:<head_sha12>` 评论，严禁混配一键合并动作；
   - `manual_merge_ready`：默认支持 **60s 原点击 Owner 二次确认** 的 Squash 合并（`--match-head-commit`，严禁 `--admin`/`--auto`，Fork PR 自动跳过 `--delete-branch`），取消操作原子撤销对应的确认令牌；保守项目可设为 `actions: [notify_only]`；
-  - **架构师通过后自动闭环（可选，默认关闭）**：设置 `release_flow: true` 或 `pr_approvals.require_arch_review: true` 后，可对 `t4_guard_pending` / `manual_merge_ready` 显式配置 `execution_mode: auto_on_arch_pass`，在架构师 / AGY 审查通过且完成实时防 TOCTOU 核验后自动代评 `/t4-approve` 或受控合并（命中 `never_auto_approve_paths` 黑名单、外部/草稿/忽略标签/非白名单分支、或代评超 `auto_t4_timeout_sec` 未转绿时自动降级回 TG 人工审批卡；合入后发版授权卡仍保持人工点击）。边界说明：GitHub `pr merge` / `pr comment` API 原生仅支持锁定 `head_sha`（`--match-head-commit`），不支持原子绑定 `base_sha`；如需零窗口防目标分支推进竞态，请在仓库启用分支保护的 “Require branches to be up to date before merging”。
+  - **按规则预授权，默认关闭**。设置 `release_flow: true` 或 `pr_approvals.require_arch_review: true` 只启用架构审查。须分别给 `t4_guard_pending`、`manual_merge_ready` 设置 `execution_mode: auto_on_arch_pass` 才能自动代评、受控即时合并。发版仍由 Owner 单独批准。
+  - T4 自动动作要求受管交付的主开发宿主可核验，完整报告的审查后端及厂商匹配且 `same_vendor` 明确为 `false`。主开发未知、同厂商、历史证据不足时保留普通审查结论，转人工处理。普通非 T4 合并以门禁明确返回 `non-t4` 为准。里程碑、MS-Final、治理门禁及指定高可信终检须另核对异厂商验证结果，可复用符合要求的报告。
+  - 当前任务要求在 T4 停下时，应在审批轮询前为 PR 加上 `hold`。自动动作必须有真实 CI 通过及不可变变更路径。默认保护路径和两仓授权规则自身始终转人工，`never_auto_approve_paths` 可追加保护。预授权评论提交后仍须等待真实门禁转绿，超出 `auto_t4_timeout_sec` 转人工核查。严格分离模式只接受规定审批人 Review。
+  - 执行前复核目标分支、基础提交和 HEAD。合并使用 `--match-head-commit`，GitHub 不支持原子绑定基础提交。若需避免目标分支推进的竞态，请启用 “Require branches to be up to date before merging”。
 - **CLI / 插件仓免 Staging**：将 `deploy_workflow` 设为 `""` 或 `null` 即可跳过 Staging 部署轮询。
 
 ## 标准化接入与桌面端工单

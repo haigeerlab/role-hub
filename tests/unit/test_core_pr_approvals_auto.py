@@ -183,6 +183,39 @@ class TestCorePrApprovalsAuto(unittest.TestCase):
             (True, [], "ok"),
         )
 
+    def test_auto_exec_cannot_relax_ci_hold_or_protected_paths(self) -> None:
+        policy = PrApprovalPolicy(enabled=True, allowed_base_refs=frozenset({"main"}),
+                                  ignore_labels=frozenset(), never_auto_approve_paths=())
+        green = {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        for action, guard in ((ApprovalActionKind.APPROVE_T4, T4_PENDING),
+                              (ApprovalActionKind.MERGE_SQUASH, dict(T4_PENDING, state="SUCCESS",
+                                                                    description="t4-guard [t4-approved]"))):
+            rid = "t4_guard_pending" if action == ApprovalActionKind.APPROVE_T4 else "manual_merge_ready"
+            rule = ApprovalRuleConfig(rid, actions=(action,), execution_mode=ApprovalExecutionMode.AUTO_ON_ARCH_PASS,
+                                      require_ci_green=False, allow_empty_checks=True, require_mergeable=False)
+            raw = _pr_dict(statusCheckRollup=[green, guard])
+            for case, change, paths, repo in (
+                ("empty", {"statusCheckRollup": [guard]}, ["a.py"], "demo"),
+                ("failed", {"statusCheckRollup": [dict(green, conclusion="FAILURE"), guard]}, ["a.py"], "demo"),
+                ("stop", {"labels": [{"name": "hold"}]}, ["a.py"], "demo"),
+                ("no_paths", {}, None, "demo"),
+                ("workflow", {}, [".github/workflows/x.yml"], "demo"),
+                ("approval", {}, ["src/role_hub/core/pr_approval_policy.py"], "role-hub"),
+                ("execution", {}, ["src/role_hub/orchestrator/pr_approval_auto.py"], "role-hub"),
+                ("evidence", {}, ["src/role_hub/adapters/architecture_review.py"], "role-hub"),
+                ("guard", {}, ["rules/t4_guard.py"], "autopilot-hub"),
+                ("risk", {}, ["risk/templates.json"], "autopilot-hub"),
+                ("ops", {}, ["plugins/autopilot/references/maintainer-ops.md"], "autopilot-hub"),
+            ):
+                with self.subTest(case=case, action=action):
+                    snap = PrSnapshot.from_github_dict({**raw, **change}, repo=f"haigeerlab/{repo}")
+                    result = can_auto_execute_approval(snap, rule, policy, changed_paths=paths, arch_review_passed=True)
+                    self.assertFalse(result[0])
+            other = PrSnapshot.from_github_dict(raw, repo="haigeerlab/other")
+            paths = ["risk/templates.json"]
+            self.assertTrue(can_auto_execute_approval(other, rule, policy, changed_paths=paths,
+                                                      arch_review_passed=True)[0])
+
     def test_can_auto_execute_approval_matrix(self) -> None:
         policy = PrApprovalPolicy(enabled=True, allowed_base_refs=frozenset({"main"}))
         t4_rule = ApprovalRuleConfig(

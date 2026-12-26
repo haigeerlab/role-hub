@@ -69,6 +69,14 @@ class TestAdapters(unittest.TestCase):
         payload["statuses"][0]["state"] = "failure"
         self.assertFalse(gh.get_pr_with_status("org/proj", 3)["statusCheckRollup"][0].get("description"))
 
+        # List polling stays cheap. Only the live candidate lookup needs the successful guard reason.
+        status["state"] = "SUCCESS"
+        payload["statuses"][0].update(state="success", description="t4-guard [non-t4]")
+        result = gh.get_pr_with_status("org/proj", 3)
+        self.assertEqual(result["statusCheckRollup"][0].get("description"), "t4-guard [non-t4]")
+        payload["statuses"][0]["state"] = "pending"
+        self.assertFalse(gh.get_pr_with_status("org/proj", 3)["statusCheckRollup"][0].get("description"))
+
     def test_telegram_prefix_and_redaction(self) -> None:
         fake_tok = "12345678" + ":" + "mock_fake_tg_secret_987654"
         sent: list[dict[str, object]] = []

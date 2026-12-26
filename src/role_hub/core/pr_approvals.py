@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from role_hub.core.parsers import format_t4_approval_command, is_valid_sha40
 from role_hub.core.pr_approval_policy import (
+    AUTHORIZATION_PATHS,
     DEFAULT_AUTO_T4_TIMEOUT_SEC,
     DEFAULT_GRACE_PERIOD_SEC,
     DEFAULT_IGNORE_LABELS,
@@ -383,14 +384,14 @@ def find_blocked_auto_paths(
     patterns: tuple[str, ...] | list[str],
 ) -> tuple[bool, list[str], str]:
     """Fail-closed check against never_auto_approve_paths using immutable diff paths."""
-    if not patterns:
-        return True, [], "no_blacklist"
     if (
         not isinstance(changed_paths, (tuple, list))
         or not changed_paths
         or any(not isinstance(p, str) or not p.strip() for p in changed_paths)
     ):
         return False, [], "missing_changed_paths"
+    if not patterns:
+        return True, [], "no_blacklist"
     hits = match_glob_patterns(list(changed_paths), list(patterns))
     if hits:
         return False, hits, "blocked_path"
@@ -410,7 +411,7 @@ def can_auto_execute_approval(
     Returns (allowed, outcome_kind, reason) where outcome_kind is one of:
     'execute' | 'wait' | 'fallback_manual'.
     """
-    if rule.execution_mode != ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
+    if not policy.enabled or not rule.enabled or rule.execution_mode != ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
         return False, "fallback_manual", "manual_mode"
     if pr.state != "OPEN":
         return False, "fallback_manual", "pr_not_open"
@@ -418,7 +419,7 @@ def can_auto_execute_approval(
         return False, "fallback_manual", "pr_is_draft"
     if pr.is_cross_repository:
         return False, "fallback_manual", "cross_repository_pr"
-    if pr.labels & policy.ignore_labels:
+    if pr.labels & policy.ignore_labels or any(label.casefold() == "hold" for label in pr.labels):
         return False, "fallback_manual", "ignored_label"
     if not pr.base_ref or pr.base_ref not in policy.allowed_base_refs:
         return False, "fallback_manual", "base_ref_not_allowed"
@@ -428,43 +429,38 @@ def can_auto_execute_approval(
         return False, "fallback_manual", "changes_requested"
 
     if rule.rule_id == "t4_guard_pending":
+        if rule.actions != (ApprovalActionKind.APPROVE_T4,):
+            return False, "fallback_manual", "invalid_auto_action"
         if pr.has_auto_merge:
             return False, "fallback_manual", "t4_auto_merge_queued"
         if format_t4_approval_command(pr.base_ref, pr.head_sha) is None:
             return False, "fallback_manual", "invalid_t4_command"
         if t4_guard_state(pr) != "approval":
             return False, "wait", "t4_approval_unconfirmed"
-        if rule.require_ci_green:
-            ci_ok, ci_reason = evaluate_non_t4_ci_green(
-                pr.checks, allow_empty_checks=rule.allow_empty_checks
-            )
-            if not ci_ok:
-                return False, "wait", f"non_t4_ci:{ci_reason}"
     else:
-        if len(rule.actions) != 1 or rule.actions[0] not in MERGE_ACTION_METHODS:
+        if (rule.rule_id != "manual_merge_ready" or len(rule.actions) != 1
+                or rule.actions[0] not in MERGE_ACTION_METHODS):
             return False, "fallback_manual", "invalid_auto_action"
         guard = t4_guard_state(pr)
         if guard not in {"passed", "missing"}:
             return False, "wait", "t4_not_explicit_success"
         if guard == "missing" and any(r.enabled and r.rule_id == "t4_guard_pending" for r in policy.rules):
             return False, "wait", "t4_check_missing"
-        if rule.require_ci_green:
-            ci_ok, ci_reason = evaluate_ci_green(
-                pr.checks, allow_empty_checks=rule.allow_empty_checks
-            )
-            if not ci_ok:
-                return False, "wait", f"ci:{ci_reason}"
-        if rule.require_mergeable and (
-            pr.mergeable == "CONFLICTING"
-            or pr.merge_state_status not in ALLOWED_MERGE_STATE_STATUSES
-        ):
+        if (pr.has_auto_merge or pr.mergeable != "MERGEABLE"
+                or pr.merge_state_status not in ALLOWED_MERGE_STATE_STATUSES):
             return False, "wait", "not_mergeable"
 
+    # Only manual actions can relax CI requirements. The guard itself is not a CI test.
+    ci_ok, ci_reason = evaluate_non_t4_ci_green(pr.checks)
+    if not ci_ok:
+        prefix = "non_t4_ci" if rule.rule_id == "t4_guard_pending" else "ci"
+        return False, "wait", f"{prefix}:{ci_reason}"
     if not arch_review_passed:
         return False, "wait", "arch_review_pending"
 
+    protected = DEFAULT_NEVER_AUTO_APPROVE_PATHS + AUTHORIZATION_PATHS.get(pr.repo, ())
     paths_ok, hits, path_reason = find_blocked_auto_paths(
-        changed_paths, policy.never_auto_approve_paths
+        changed_paths, tuple(dict.fromkeys((*protected, *policy.never_auto_approve_paths)))
     )
     if not paths_ok:
         return False, "fallback_manual", f"blocked_path:{hits[0]}" if hits else path_reason

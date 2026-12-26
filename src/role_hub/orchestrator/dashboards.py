@@ -126,7 +126,7 @@ async def tick_active_dashboard(
                                 "title": snap.title,
                                 "reason": (match.reason_title if architecture_review.approval_review_passed(
                                     dispatcher, proj, raw_pr
-                                ) else "等待架构师 / AGY 审查"),
+                                ) else "等待架构师审查"),
                             }
                         )
             except Exception:

@@ -10,13 +10,14 @@ from role_hub.core.notifications import NotificationTarget
 from role_hub.core.parsers import redact_secrets
 from role_hub.core.pr_approvals import (
     MERGE_ACTION_METHODS,
+    T4_CONTEXT,
     ApprovalActionKind,
     ApprovalExecutionMode,
     ApprovalRuleConfig,
     PrSnapshot,
     can_auto_execute_approval,
 )
-from role_hub.orchestrator.architecture_review import get_passed_review_evidence
+from role_hub.orchestrator.architecture_review import get_passed_review_evidence, review_label
 from role_hub.orchestrator.pr_approval_actions import _METHOD_LABELS, _verify_live_pr
 
 
@@ -33,7 +34,8 @@ async def execute_auto_pr_approval(
     now_ts: int | None = None,
 ) -> dict[str, Any]:
     """Execute one auto_on_arch_pass action after live TOCTOU and blacklist re-verification."""
-    if not proj.requires_arch_review or rule.execution_mode != ApprovalExecutionMode.AUTO_ON_ARCH_PASS:
+    if (not proj.requires_arch_review or rule.execution_mode != ApprovalExecutionMode.AUTO_ON_ARCH_PASS
+            or not rule.enabled or rule not in proj.pr_approvals.rules):
         return {"status": "fallback_manual", "reason": "auto_not_enabled"}
     if len(rule.actions) != 1 or rule.actions[0] == ApprovalActionKind.NOTIFY_ONLY:
         return {"status": "fallback_manual", "reason": "invalid_auto_action"}
@@ -55,7 +57,8 @@ async def execute_auto_pr_approval(
     snap = PrSnapshot.from_github_dict(raw_pr, repo=proj.repo)
     url = snap.url or fallback_url or f"https://github.com/{proj.repo}/pull/{pr_number}"
     if (
-        snap.base_ref != expected_base
+        snap.number != pr_number
+        or snap.base_ref != expected_base
         or snap.base_sha != expected_base_sha
         or snap.head_sha != expected_head_sha
     ):
@@ -98,6 +101,13 @@ async def execute_auto_pr_approval(
         )
         return {"status": "fallback_manual", "reason": reason}
 
+    # The status context is unique and checked by can_auto_execute_approval above.
+    description = next((c.get("description") for c in snap.checks if c.get("context") == T4_CONTEXT), None)
+    if action_kind in MERGE_ACTION_METHODS and description not in ("t4-guard [t4-approved]", "t4-guard [non-t4]"):
+        return {"status": "fallback_manual", "reason": "unknown_guard_result"}
+    if description != "t4-guard [non-t4]" and evidence.get("cross_vendor_verified") is not True:
+        return {"status": "fallback_manual", "reason": "cross_vendor_unverified"}
+
     if action_kind == ApprovalActionKind.APPROVE_T4:
         try:
             await dispatcher.github.acomment_pr_review_once(
@@ -119,7 +129,7 @@ async def execute_auto_pr_approval(
             )
             return {"status": "fallback_manual", "reason": "t4_comment_failed"}
         dispatcher._audit(
-            "pr_auto_t4_approved",
+            "pr_auto_t4_sent",
             project=proj.project_id,
             pr=pr_number,
             base_ref=expected_base,
@@ -127,8 +137,8 @@ async def execute_auto_pr_approval(
         )
         dispatcher._enqueue_tg_alert(
             proj,
-            f"☑️【{proj.project_id} · T4 自动放行】PR #{pr_number} 已通过架构师 / AGY 审查，"
-            f"已自动评论 `{detail}`，等待门禁转绿。",
+            f"☑️【{proj.project_id} · T4 待确认】PR #{pr_number} 已通过{review_label(evidence)}审查，"
+            f"已根据预授权提交评论 `{detail}`，等待门禁转绿。",
             disable_notification=True,
             target=NotificationTarget.ANNOUNCE,
             detail_url=url or None,
@@ -181,7 +191,8 @@ async def execute_auto_pr_approval(
     )
     dispatcher._enqueue_tg_alert(
         proj,
-        f"✅【{proj.project_id} · 自动合并】PR #{pr_number} 已通过架构师 / AGY 审查并完成 {method_label} 合并。",
+        f"✅【{proj.project_id} · 自动合并】PR #{pr_number} 已通过{review_label(evidence)}审查，"
+        f"已完成 {method_label} 合并。",
         disable_notification=True,
         target=NotificationTarget.ANNOUNCE,
         detail_url=url or None,

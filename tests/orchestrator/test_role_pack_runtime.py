@@ -217,6 +217,7 @@ class TestRolePackRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_task(task)["status"], "PASS")
         deliver.assert_awaited_once()
         self.assertEqual(deliver.await_args.args[:5], (self.dispatcher, proj, 7, self.root, head))
+        self.assertEqual(self.store.get_poll_watermark(proj.project_id, "development_pr:7")["author_host"], "agy")
         self.assertEqual(self.store.get_poll_watermark(proj.project_id, "development_pr:7")["pr"], 11)
 
 

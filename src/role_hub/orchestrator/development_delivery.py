@@ -74,7 +74,8 @@ async def finish_delivery(
         pr = None
     if pr is not None:
         dispatcher.store.set_poll_watermark(proj.project_id, f"development_pr:{issue_id}", {
-            "pr": pr["number"], "head": head, "base": proj.staging_branch,
+            # This gateway delivery path runs exclusively through AgyRunner.
+            "pr": pr["number"], "head": head, "base": proj.staging_branch, "author_host": "agy",
         })
     if blocked(dispatcher, proj, issue_id) or (stop_event is not None and stop_event.is_set()):
         dispatcher.store.complete_task(task_id, TaskStatus.CANCELLED)

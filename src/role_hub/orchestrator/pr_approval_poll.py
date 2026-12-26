@@ -43,6 +43,8 @@ def _fallback_reason_text(reason: str) -> str:
         path = reason.split(":", 1)[1]
         return f"命中高危护栏黑名单 `{path}`，已降级为人工审批。"
     mapping = {
+        "unknown_guard_result": "缺少明确的门禁结果，已暂停自动合并，请人工核查。",
+        "cross_vendor_unverified": "异厂商终检未验证，已暂停自动执行，请人工处理。",
         "missing_changed_paths": "缺少不可变变更路径证据，按 Fail-Closed 降级为人工审批。",
         "t4_comment_failed": "自动评论 /t4-approve 失败，请人工处理。",
         "merge_failed": "自动合并失败，请核对 PR 状态后人工处理。",
@@ -201,6 +203,8 @@ async def tick_pr_approval_poll(
                 awaiting_result = guard in {"missing", "running"}
                 if guard == "passed":
                     auto_t4_sent.pop(t4_key, None)
+                    dispatcher._audit("pr_auto_t4_passed", project=proj.project_id, pr=snap.number,
+                                      base_ref=snap.base_ref, head_sha=snap.head_sha[:12])
                 elif (
                     t4_key not in notified
                     and (ts - int(auto_t4_sent[t4_key])) >= policy.auto_t4_timeout_sec
@@ -344,7 +348,8 @@ async def tick_pr_approval_poll(
                 reason = f"版本文件 PR · {reason}"
             detail_parts: list[str] = []
             if proj.requires_arch_review and not skip_arch_for_external:
-                detail_parts.append("架构师 / AGY 已审查。")
+                proof = architecture_review.get_passed_review_evidence(dispatcher, proj, raw_pr) or {}
+                detail_parts.append(f"{architecture_review.review_label(proof)}已审查。")
             if fallback_note:
                 detail_parts.append(fallback_note)
             detail_parts.append(match.reason_detail)

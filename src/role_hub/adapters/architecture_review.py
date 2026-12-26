@@ -1,4 +1,4 @@
-"""Read-only Delegate/AGY review of a fixed pull-request diff."""
+"""Read-only Delegate review of a fixed pull-request diff."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any
 from role_hub.adapters.git_worktree import inspect_git_repo_identity
 from role_hub.core.parsers import is_valid_sha40, redact_secrets
 
+VENDORS = {"agy": "google", "codex": "openai", "claude-code": "anthropic"}
 TRANSIENT_PREFLIGHT_DIAGNOSTICS = frozenset({"agy_version_probe_timeout", "agy_help_probe_timeout"})
 
 
@@ -64,10 +65,23 @@ def _read_report(raw_path: str) -> tuple[dict[str, Any], str]:
     return report, hashlib.sha256(data).hexdigest()
 
 
+def _cross_vendor(report: dict[str, Any], author_host: str | None) -> bool:
+    """Compare the configured author with the full report, never the invocation host."""
+    reviewer = report.get("reviewer")
+    backend = report.get("backend")
+    return (
+        author_host in VENDORS and backend in VENDORS and isinstance(reviewer, dict)
+        and reviewer.get("backend") == backend and reviewer.get("vendor") == VENDORS[backend]
+        and VENDORS[backend] != VENDORS[author_host] and reviewer.get("same_vendor") is False
+    )
+
+
 def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_digest: str = "",
-                    previous_count: int = 0, expected_paths: list[str] | None = None) -> dict[str, Any]:
-    if summary.get("execution_status") != "completed" or summary.get("backend") != "agy":
-        return {"state": "failed", "reason": "AGY review did not complete"}
+                    previous_count: int = 0, expected_paths: list[str] | None = None,
+                    author_host: str | None = None) -> dict[str, Any]:
+    backend = summary.get("backend")
+    if summary.get("execution_status") != "completed" or not isinstance(backend, str) or backend not in VENDORS:
+        return {"state": "failed", "reason": "Delegate review did not complete"}
     report_path = str(summary.get("report_path") or "")
     report, digest = _read_report(report_path)
     scope = report.get("scope", {})
@@ -76,7 +90,7 @@ def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_d
     paths = scope.get("fingerprint", {}).get("paths")
     findings = report.get("findings")
     counts = summary.get("counts") or {}
-    if (report.get("backend") != "agy" or report.get("execution_status") != "completed"
+    if (report.get("backend") != backend or report.get("execution_status") != "completed"
             or report.get("criteria") != "delivery-v2" or summary.get("criteria") != "delivery-v2"
             or baseline.get("from") != base or baseline.get("to") != head
             or report.get("unreviewed") != [] or not isinstance(reviewed, list) or not reviewed
@@ -114,13 +128,14 @@ def _review_summary(summary: dict[str, Any], base: str, head: str, *, previous_d
     changed_paths = sorted(str(p) for p in (expected_paths if expected_paths is not None else paths))
     return {"state": "passed" if blocking == 0 else "blocked", "blocking": blocking,
             "reviewed": len(report["reviewed"]), "suggestions": counts.get("suggestion", 0), "findings": details,
-            "changed_paths": changed_paths,
+            "changed_paths": changed_paths, "backend": backend, "author_host": author_host,
+            "cross_vendor_verified": _cross_vendor(report, author_host),
             "mode": "recheck" if previous_digest else "full", "report_path": report_path,
             "report_sha256": digest, "review_base": base, "unresolved": len(unresolved)}
 
 
 def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
-              previous: dict[str, Any] | None = None) -> dict[str, Any]:
+              previous: dict[str, Any] | None = None, *, author_host: str | None = None) -> dict[str, Any]:
     """Inspect the trusted local repository and review commit objects without checking out PR code."""
     if not is_valid_sha40(base_sha) or not is_valid_sha40(head_sha) or base_sha == head_sha:
         return {"state": "failed", "reason": "missing immutable PR target"}
@@ -130,7 +145,7 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
     repo = Path(str(identity["main_repo_root"]))
     runner = Path.home() / ".gemini/config/plugins/delegate/scripts/delegate-exec.sh"
     if not runner.is_file():
-        return {"state": "failed", "reason": "Delegate AGY reviewer unavailable"}
+        return {"state": "failed", "reason": "Delegate reviewer unavailable"}
     try:
         # Fetch object IDs only; no checkout, branch update, or execution of PR files.
         for sha in (base_sha, head_sha):
@@ -147,8 +162,10 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
         roots = sorted(set(filter(None, _git(repo, ["ls-tree", "--name-only", "-z", base]).split("\0")))
                        | {path.split("/", 1)[0] for path in paths})
         scope = {"include": roots, "exclude": []}
-        args = ["/bin/bash", str(runner), "review", "--backend", "agy", "--profile", "delivery", "--repo", str(repo),
+        args = ["/bin/bash", str(runner), "review", "--profile", "delivery", "--repo", str(repo),
                 "--base", base, "--head", head_sha, "--summary-only"]
+        if author_host in VENDORS:
+            args.extend(["--author-host", author_host])
         args.extend(f"--paths={root}" for root in roots)
         previous_digest = ""
         previous_count = 0
@@ -165,12 +182,16 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
                     old_report = None
                 if old_report is not None:
                     old_scope = old_report.get("scope", {})
-                    if (digest != previous.get("report_sha256") or old_report.get("backend") != "agy"
+                    if (digest != previous.get("report_sha256") or old_report.get("backend") not in VENDORS
+                            or old_report.get("backend") != previous.get("backend", "agy")
                             or old_report.get("execution_status") != "completed"
                             or old_scope.get("baseline", {}).get("from") != base
                             or old_scope.get("baseline", {}).get("to") != prior_head):
                         raise ValueError("previous review evidence changed")
-                    if old_scope.get("paths") == scope:
+                    compatible = previous.get("author_host") == author_host and (
+                        author_host is None or _cross_vendor(old_report, author_host)
+                    )
+                    if compatible and old_scope.get("paths") == scope:
                         previous_count = int(previous["blocking"])
                         if previous_count <= 0:
                             raise ValueError("previous review has no blocking findings")
@@ -194,8 +215,8 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
         if proc.returncode:
             if _is_verified_transient_preflight(proc.stdout, base, head_sha):
                 return {"state": "failed", "reason": "AGY preflight probe timeout", "transient": True}
-            return {"state": "failed", "reason": "AGY review unavailable"}
+            return {"state": "failed", "reason": "Delegate review unavailable"}
         return _review_summary(json.loads(proc.stdout), base, head_sha, previous_digest=previous_digest,
-                               previous_count=previous_count, expected_paths=paths)
+                               previous_count=previous_count, expected_paths=paths, author_host=author_host)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
-        return {"state": "failed", "reason": "AGY review evidence unavailable"}
+        return {"state": "failed", "reason": "Delegate review evidence unavailable"}
