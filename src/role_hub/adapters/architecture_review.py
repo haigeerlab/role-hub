@@ -12,6 +12,34 @@ from typing import Any
 from role_hub.adapters.git_worktree import inspect_git_repo_identity
 from role_hub.core.parsers import is_valid_sha40, redact_secrets
 
+TRANSIENT_PREFLIGHT_DIAGNOSTICS = frozenset({"agy_version_probe_timeout", "agy_help_probe_timeout"})
+
+
+def _is_verified_transient_preflight(stdout: str, base: str, head: str) -> bool:
+    """Confirm a non-zero Delegate exit came from an AGY preflight probe timeout on this exact diff."""
+    try:
+        summary = json.loads(stdout)
+        if not isinstance(summary, dict):
+            return False
+        report_path = summary.get("report_path")
+        if not isinstance(report_path, str) or not report_path.strip():
+            return False
+        report, _ = _read_report(report_path)
+        baseline = report.get("scope", {}).get("baseline", {})
+        diagnostics = report.get("diagnostics")
+        return (
+            report.get("backend") == "agy"
+            and report.get("execution_status") == "conditions_missing"
+            and report.get("backend_started") is False
+            and isinstance(baseline, dict)
+            and baseline.get("from") == base
+            and baseline.get("to") == head
+            and isinstance(diagnostics, list)
+            and any(isinstance(item, str) and item in TRANSIENT_PREFLIGHT_DIAGNOSTICS for item in diagnostics)
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
 
 def _git(repo: Path, args: list[str]) -> str:
     proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60, check=False)
@@ -164,6 +192,8 @@ def review_pr(repo_path: str, repo_slug: str, base_sha: str, head_sha: str,
             capture_output=True, text=True, timeout=600, check=False,
         )
         if proc.returncode:
+            if _is_verified_transient_preflight(proc.stdout, base, head_sha):
+                return {"state": "failed", "reason": "AGY preflight probe timeout", "transient": True}
             return {"state": "failed", "reason": "AGY review unavailable"}
         return _review_summary(json.loads(proc.stdout), base, head_sha, previous_digest=previous_digest,
                                previous_count=previous_count, expected_paths=paths)

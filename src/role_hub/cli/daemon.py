@@ -9,7 +9,8 @@ import os
 import signal
 import stat
 import sys
-from collections.abc import Awaitable
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,9 @@ from role_hub.orchestrator.dispatcher import RoleHubDispatcher, load_projects_co
 from role_hub.orchestrator.regression import RegressionCoordinator
 from role_hub.orchestrator.scheduler import RoleHubScheduler
 
+SLOW_POLL_INTERVAL_SEC = 120.0
+FAST_PR_POLL_INTERVAL_SEC = 20.0
+
 
 def _read_tg_token(state_dir: Path) -> str:
     env_tok = os.environ.get("ROLE_HUB_TG_TOKEN", "").strip()
@@ -39,6 +43,134 @@ def _read_tg_token(state_dir: Path) -> str:
 
 def _log_stderr(message: str, secrets: tuple[str, ...]) -> None:
     print(f"[role-hubd] {redact_secrets(message, secrets)}", file=sys.stderr, flush=True)
+
+
+class PrPollCoordinator:
+    """Dual-cadence polling: slow full sweep + fast polling for active/woken PR projects."""
+
+    def __init__(
+        self,
+        dispatcher: Any,
+        scheduler: Any,
+        projects: dict[str, Any],
+        secrets: tuple[str, ...] = (),
+        *,
+        slow_interval_sec: float = SLOW_POLL_INTERVAL_SEC,
+        fast_interval_sec: float = FAST_PR_POLL_INTERVAL_SEC,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._dispatcher = dispatcher
+        self._scheduler = scheduler
+        self._projects = projects
+        self._secrets = secrets
+        self.slow_interval_sec = slow_interval_sec
+        self.fast_interval_sec = fast_interval_sec
+        self._clock = clock
+        self.active_pr_projects: set[str] = set()
+        self.last_slow_poll_at: float | None = None
+        self.last_fast_pr_poll_at: float = 0.0
+        if not isinstance(getattr(dispatcher, "_pr_poll_wakeup_projects", None), set):
+            dispatcher._pr_poll_wakeup_projects = set()
+
+    def _wakeup_set(self) -> set[str]:
+        wakeup = getattr(self._dispatcher, "_pr_poll_wakeup_projects", None)
+        if not isinstance(wakeup, set):
+            wakeup = set()
+            self._dispatcher._pr_poll_wakeup_projects = wakeup
+        return wakeup
+
+    async def _run_slow_poll(self) -> None:
+        open_prs_cache: dict[str, list[dict[str, object]]] = {}
+        wakeup = self._wakeup_set()
+        for proj in self._projects.values():
+            if proj.pr_approvals.enabled:
+                try:
+                    prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
+                    open_prs_cache[proj.project_id] = prs
+                    if prs:
+                        self.active_pr_projects.add(proj.project_id)
+                    else:
+                        self.active_pr_projects.discard(proj.project_id)
+                except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                    _log_stderr(f"open_prs_fetch({proj.project_id}) failed: {exc}", self._secrets)
+            probes: list[tuple[str, Awaitable[Any]]] = [
+                ("release_poll", self._scheduler.tick_release_poll(proj)),
+                ("release_authorization", release_authorization.tick(self._dispatcher, proj)),
+                ("new_issue_poll", self._scheduler.tick_new_issue_poll(proj)),
+                ("daily_patrol", self._scheduler.tick_daily_patrol(proj)),
+            ]
+            if proj.pr_approvals.enabled and proj.project_id in open_prs_cache:
+                wakeup.discard(proj.project_id)
+                probes.append(
+                    (
+                        "pr_approval_poll",
+                        self._scheduler.tick_pr_approval_poll(
+                            proj, open_prs=open_prs_cache[proj.project_id]
+                        ),
+                    )
+                )
+            for probe_name, coro in probes:
+                try:
+                    await coro
+                except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                    _log_stderr(f"{probe_name}({proj.project_id}) failed: {exc}", self._secrets)
+        for cid in sorted({p.tg_chat_id for p in self._projects.values()}):
+            for dash_name, coro in (
+                ("assets_dashboard", self._scheduler.tick_assets_dashboard(cid)),
+                (
+                    "active_dashboard",
+                    self._scheduler.tick_active_dashboard(cid, open_prs_by_project=open_prs_cache),
+                ),
+            ):
+                try:
+                    await coro
+                except RuntimeError as exc:
+                    _log_stderr(f"{dash_name}({cid}) failed: {exc}", self._secrets)
+        done_at = self._clock()
+        self.last_slow_poll_at = done_at
+        self.last_fast_pr_poll_at = done_at
+
+    async def _run_fast_poll(self, target_pids: set[str], wakeup_targets: set[str] | None = None) -> None:
+        woken = wakeup_targets or set()
+        for pid in sorted(target_pids):
+            proj = self._projects.get(pid)
+            if proj is None or not proj.pr_approvals.enabled:
+                continue
+            try:
+                prs = await self._dispatcher.github.alist_open_prs_with_status(proj.repo, limit=50)
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                if pid in woken:
+                    self.active_pr_projects.add(pid)
+                _log_stderr(f"fast_open_prs_fetch({pid}) failed: {exc}", self._secrets)
+                continue
+            if prs:
+                self.active_pr_projects.add(pid)
+            else:
+                self.active_pr_projects.discard(pid)
+            try:
+                await self._scheduler.tick_pr_approval_poll(proj, open_prs=prs)
+            except (RuntimeError, ValueError, TypeError, OSError) as exc:
+                _log_stderr(f"fast_pr_approval_poll({pid}) failed: {exc}", self._secrets)
+        self.last_fast_pr_poll_at = self._clock()
+
+    async def run_tick(self) -> str:
+        now = self._clock()
+        if self.last_slow_poll_at is None or (now - self.last_slow_poll_at) >= self.slow_interval_sec:
+            await self._run_slow_poll()
+            return "slow"
+        wakeup = self._wakeup_set()
+        wakeup_pids = set(wakeup)
+        wakeup.clear()
+        fast_candidates = {
+            pid
+            for pid in (self.active_pr_projects | wakeup_pids)
+            if pid in self._projects and self._projects[pid].pr_approvals.enabled
+        }
+        wakeup_targets = wakeup_pids & fast_candidates
+        if wakeup_targets or (fast_candidates and (now - self.last_fast_pr_poll_at) >= self.fast_interval_sec):
+            await self._run_fast_poll(fast_candidates, wakeup_targets)
+            return "fast"
+        return "idle"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             _log_stderr(f"set_my_commands failed: {exc}", secrets)
         tick = 0
+        coordinator = PrPollCoordinator(dispatcher, scheduler, projects, secrets)
         try:
             while not stop_event.is_set():
                 offset = store.get_tg_cursor(dispatcher.bot_id) + 1
@@ -116,48 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                             await scheduler.tick_deploy_poll(proj)
                         except RuntimeError as exc:
                             _log_stderr(f"deploy_poll({proj.project_id}) failed: {exc}", secrets)
-                if tick % 30 == 0:
-                    open_prs_cache: dict[str, list[dict[str, object]]] = {}
-                    for proj in projects.values():
-                        if proj.pr_approvals.enabled:
-                            try:
-                                open_prs_cache[proj.project_id] = await dispatcher.github.alist_open_prs_with_status(
-                                    proj.repo, limit=50
-                                )
-                            except (RuntimeError, ValueError, TypeError, OSError) as exc:
-                                _log_stderr(f"open_prs_fetch({proj.project_id}) failed: {exc}", secrets)
-                        probes: list[tuple[str, Awaitable[Any]]] = [
-                            ("release_poll", scheduler.tick_release_poll(proj)),
-                            ("release_authorization", release_authorization.tick(dispatcher, proj)),
-                            ("new_issue_poll", scheduler.tick_new_issue_poll(proj)),
-                            ("daily_patrol", scheduler.tick_daily_patrol(proj)),
-                        ]
-                        if proj.pr_approvals.enabled and proj.project_id in open_prs_cache:
-                            probes.append(
-                                (
-                                    "pr_approval_poll",
-                                    scheduler.tick_pr_approval_poll(
-                                        proj, open_prs=open_prs_cache[proj.project_id]
-                                    ),
-                                )
-                            )
-                        for probe_name, coro in probes:
-                            try:
-                                await coro
-                            except (RuntimeError, ValueError, TypeError, OSError) as exc:
-                                _log_stderr(f"{probe_name}({proj.project_id}) failed: {exc}", secrets)
-                    for cid in sorted({p.tg_chat_id for p in projects.values()}):
-                        for dash_name, coro in (
-                            ("assets_dashboard", scheduler.tick_assets_dashboard(cid)),
-                            (
-                                "active_dashboard",
-                                scheduler.tick_active_dashboard(cid, open_prs_by_project=open_prs_cache),
-                            ),
-                        ):
-                            try:
-                                await coro
-                            except RuntimeError as exc:
-                                _log_stderr(f"{dash_name}({cid}) failed: {exc}", secrets)
+                await coordinator.run_tick()
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=2.0)
