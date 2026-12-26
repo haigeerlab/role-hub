@@ -560,14 +560,12 @@ projects:
         self.assertFalse(any(c[1:3] == ["pr", "comment"] for c in self.gh_calls))
 
         # Round-3 Fix #1 & #2: merge-only auto rule stays unseeded at 50 PRs; external merge PR notifies on tick 1
-        merge_only = ProjectConfig(
-            project_id="mo-cold", tg_chat_id=-100555, repo="haigeerlab/mo-cold", local_path=str(self.root),
-            worktree_root=str(self.root / "wt"), deploy_workflow="", announce_thread_id=1,
-            owner_tg_ids=frozenset({100}), release_flow=False,
-            pr_approvals=PrApprovalPolicy(
-                enabled=True, cold_start_seed=True, grace_period_sec=0, allowed_base_refs=frozenset({"main"}),
-                require_arch_review=True, rules=(self.proj.pr_approvals.rules[1],),
-            ),
+        from dataclasses import replace
+
+        merge_only = replace(
+            self.proj, project_id="mo-cold", repo="haigeerlab/mo-cold", release_flow=False,
+            pr_approvals=replace(self.proj.pr_approvals, cold_start_seed=True,
+                                 rules=(self.proj.pr_approvals.rules[1],)),
         )
         self.dispatcher.projects["mo-cold"] = merge_only
         ext_merge = self._ready_pr(number=90, isCrossRepository=True)
@@ -588,3 +586,15 @@ projects:
         mo_wm_after = self.store.get_poll_watermark("mo-cold", "pr_approval") or {}
         self.assertIn("manual_merge_ready", mo_wm_after.get("seeded_rules", []))
         self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in self.gh_calls))
+        # Manual merge rule silently seeds existing external PR across both ticks
+        from dataclasses import replace
+
+        man_proj = replace(
+            self.proj, project_id="man-ext", repo="haigeerlab/man-ext", release_flow=False,
+            pr_approvals=PrApprovalPolicy(
+                enabled=True, cold_start_seed=True, grace_period_sec=0, allowed_base_refs=frozenset({"main"}),
+                rules=(ApprovalRuleConfig("manual_merge_ready", actions=(ApprovalActionKind.MERGE_SQUASH,)),)),
+        )
+        self.open_prs = [self._ready_pr(number=91, isCrossRepository=True)]
+        self.assertEqual(await self.sched.tick_pr_approval_poll(man_proj, now_ts=4000), [])
+        self.assertEqual(await self.sched.tick_pr_approval_poll(man_proj, now_ts=4060), [])

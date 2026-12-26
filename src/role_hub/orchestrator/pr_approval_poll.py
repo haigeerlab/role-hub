@@ -175,10 +175,15 @@ async def tick_pr_approval_poll(
             if evidence.get("state") == "blocked" and evidence.get("head") == snap.head_sha:
                 await architecture_remediation.schedule_remediation(dispatcher, proj, raw_pr, evidence)
 
-        if cold_start_rules and raw_pr.get("isCrossRepository") is False:
+        if cold_start_rules:
             seed_res = evaluate_pr_approvals(snap, policy, now_ts=ts, ignore_grace_period=True)
             for match in seed_res.matches:
-                if match.rule_id in cold_start_rules and not proj.release_flow:
+                skip_ext_auto_seed = (
+                    proj.requires_arch_review
+                    and match.rule_id in cold_start_auto_rules
+                    and raw_pr.get("isCrossRepository") is not False
+                )
+                if match.rule_id in cold_start_rules and not proj.release_flow and not skip_ext_auto_seed:
                     notified[_match_dedupe_key(match.dedupe_key, raw_pr, proj)] = ts
 
         if snap.state == "OPEN":
